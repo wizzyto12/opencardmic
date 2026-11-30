@@ -1,44 +1,39 @@
 name: Build OpenCardMic
 
+# macOS runner minutes are expensive: build only when the app changes, cancel superseded runs,
+# and run the simulator tests only on demand (workflow_dispatch with tests=true).
 on:
   push:
+    paths:
+      - 'app/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+    inputs:
+      tests:
+        description: 'Also run unit tests on the simulator'
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Generate Xcode project
         run: |
           set -euo pipefail
           cd app
           xcodegen generate
-
-      - name: Unit tests (simulator)
-        run: |
-          set -euo pipefail
-          cd app
-          xcrun simctl list devices available
-          UDID=$(xcrun simctl list devices available | grep -E 'iPhone 16 \(' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
-          if [ -z "$UDID" ]; then
-            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
-          fi
-          if [ -z "$UDID" ]; then
-            echo "No iPhone simulator available"
-            exit 1
-          fi
-          echo "Using simulator $UDID"
-          xcodebuild test \
-            -project OpenCardMic.xcodeproj \
-            -scheme OpenCardMic \
-            -destination "id=$UDID" \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
 
       - name: Build unsigned Release for device
         run: |
@@ -71,6 +66,27 @@ jobs:
         with:
           name: OpenCardMic-ipa
           path: app/OpenCardMic.ipa
+
+      - name: Unit tests (simulator)
+        if: ${{ inputs.tests }}
+        run: |
+          set -euo pipefail
+          cd app
+          xcrun simctl list devices available
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone 16 \(' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          fi
+          if [ -z "$UDID" ]; then
+            echo "No iPhone simulator available"
+            exit 1
+          fi
+          echo "Using simulator $UDID"
+          xcodebuild test \
+            -project OpenCardMic.xcodeproj \
+            -scheme OpenCardMic \
+            -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
 
       - name: Upload logs
         if: always()

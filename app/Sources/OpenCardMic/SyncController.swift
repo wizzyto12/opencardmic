@@ -106,8 +106,10 @@ final class SyncController: ObservableObject {
     // MARK: timer
 
     func setForeground(_ value: Bool) {
+        let cameForward = value && !foreground
         foreground = value
         updateTimer()
+        if cameForward && autoSync { syncNow() }
     }
 
     private func updateTimer() {
@@ -123,6 +125,7 @@ final class SyncController: ObservableObject {
 
     func syncNow() {
         if running { return }
+        running = true
         Task { await runSync() }
     }
 

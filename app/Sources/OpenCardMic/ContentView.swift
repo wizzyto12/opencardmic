@@ -62,6 +62,9 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             controller.setForeground(phase == .active)
         }
+        .onAppear {
+            if controller.autoSync { controller.syncNow() }
+        }
     }
 
     private func formatSize(_ bytes: Int) -> String {
