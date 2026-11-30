@@ -1,0 +1,231 @@
+import Foundation
+
+/// Thrown by `CardProtocol.validate` for any command that is not allowlisted.
+struct ForbiddenCommand: Error, CustomStringConvertible {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var description: String { message }
+}
+
+struct FileEntry: Equatable {
+    let index: Int
+    let durationS: Int
+    let name: String
+    let size: Int?
+
+    /// Fallback when the card does not report a size: duration * 4000.
+    var estimatedSize: Int { durationS * 4000 }
+}
+
+struct FileListPage {
+    let count: Int
+    var entries: [FileEntry]
+    var truncated: Bool
+}
+
+struct DeviceInfo {
+    let wifiOn: Bool
+    let usbOn: Bool
+    let recState: Int
+    let battery: Int
+    let charging: Int
+    let tailText: String
+    let version: String?
+
+    /// 1 = on charger; 2 / 0 = off charger (PROTOCOL.md §4 op 24).
+    var isCharging: Bool { charging == 1 }
+}
+
+struct Advertised: Equatable {
+    let clientId: String
+    let serial: String
+    var known: Bool { CardProtocol.knownClientIds.contains(clientId) }
+}
+
+/// Pure protocol helpers (no CoreBluetooth). All frames are `[UInt8]`; parsers take
+/// the payload, i.e. the notification with the leading opcode byte already removed.
+enum CardProtocol {
+    static let serviceUUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+
+    /// 2 = notify (responses), 3 = write (commands), 4 = live stream, 6 = file bytes, 7 = log.
+    static func char(_ n: Int) -> String {
+        return "6E40000\(n)-B5A3-F393-E0A9-E50E24DCCA9E"
+    }
+
+    static let knownClientIds = ["dNCPdSgm", "SZDJiang"]
+
+    static let opRecordState: UInt8 = 0x00
+    static let opList: UInt8 = 0x03
+    static let opFetch: UInt8 = 0x04
+    static let opChannel: UInt8 = 0x0A
+    static let opBind: UInt8 = 0x0B
+    static let opDeviceInfo: UInt8 = 0x24
+    static let opBattery: UInt8 = 0xE1
+    static let opRtc: UInt8 = 0xE5
+
+    static let pageSize = 10
+
+    // MARK: SAFETY - the single choke point for every outgoing command
+
+    // This client only READS from the card. Several opcodes are destructive or
+    // irreversible: 05 (delete a recording), 06 (rename), 01/02 (start/stop recording),
+    // 09 (reboot), 0B 00 (unbind), E9 (factory reset / wipe files) and E6/F6 (firmware
+    // OTA, can brick the card). Everything that is not explicitly listed below throws
+    // ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to
+    // characteristic 6e400003, and nothing in the app writes to any other characteristic.
+    //
+    // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1
+    @discardableResult
+    static func validate(_ frame: [UInt8]) throws -> [UInt8] {
+        guard let op = frame.first else {
+            throw ForbiddenCommand("empty command")
+        }
+        let payload = Array(frame.dropFirst())
+        let ok: Bool
+        switch op {
+        case opBind:
+            ok = payload == [0x01]
+        case opRtc:
+            ok = payload.count == 4
+        case opList:
+            ok = payload.isEmpty
+        case opFetch:
+            ok = payload.count >= 2 && Int(payload[0]) == payload.count - 1
+        case opChannel:
+            ok = payload == [0x00]
+        case opDeviceInfo:
+            ok = payload.isEmpty
+        case opBattery:
+            ok = payload.isEmpty
+        default:
+            throw ForbiddenCommand(String(format: "opcode 0x%02X is not on the allowlist", Int(op)))
+        }
+        if !ok {
+            throw ForbiddenCommand("opcode \(hex([op])) with payload \(hex(payload)) is not allowed")
+        }
+        return frame
+    }
+
+    // MARK: Encoders
+
+    static func encodeBind() -> [UInt8] { return [opBind, 0x01] }
+
+    static func encodeRtc(_ epoch: UInt32) -> [UInt8] {
+        let b0 = UInt8((epoch >> 24) & 0xFF)
+        let b1 = UInt8((epoch >> 16) & 0xFF)
+        let b2 = UInt8((epoch >> 8) & 0xFF)
+        let b3 = UInt8(epoch & 0xFF)
+        return [opRtc, b0, b1, b2, b3]
+    }
+
+    static func encodeList() -> [UInt8] { return [opList] }
+
+    static func encodeChannelBle() -> [UInt8] { return [opChannel, 0x00] }
+
+    static func encodeSimple(_ opcode: UInt8) -> [UInt8] { return [opcode] }
+
+    static func encodeFetch(_ name: String) throws -> [UInt8] {
+        let raw = Array(name.utf8)
+        if raw.isEmpty || raw.count > 255 {
+            throw ForbiddenCommand("file name must be 1..255 bytes")
+        }
+        return [opFetch, UInt8(raw.count)] + raw
+    }
+
+    // MARK: Parsers
+
+    static func parseFileListPage(_ payload: [UInt8]) -> FileListPage {
+        if payload.isEmpty {
+            return FileListPage(count: 0, entries: [], truncated: true)
+        }
+        let count = Int(payload[0])
+        var pos = 1
+        var entries: [FileEntry] = []
+        var truncated = false
+        for _ in 0..<count {
+            if pos + 4 > payload.count {
+                truncated = true
+                break
+            }
+            let index = Int(payload[pos])
+            let hi = Int(payload[pos + 1])
+            let lo = Int(payload[pos + 2])
+            let dur = (hi << 8) | lo
+            let nlen = Int(payload[pos + 3])
+            pos += 4
+            if pos + nlen > payload.count {
+                truncated = true
+                break
+            }
+            let raw = Array(payload[pos..<(pos + nlen)])
+            pos += nlen
+            var size: Int? = nil
+            if pos + 4 <= payload.count {
+                let a = Int(payload[pos]) << 24
+                let b = Int(payload[pos + 1]) << 16
+                let c = Int(payload[pos + 2]) << 8
+                let d = Int(payload[pos + 3])
+                size = a | b | c | d
+                pos += 4
+            } else {
+                truncated = true
+            }
+            let name = String(decoding: raw, as: UTF8.self)
+            entries.append(FileEntry(index: index, durationS: dur, name: name, size: size))
+            if truncated { break }
+        }
+        return FileListPage(count: count, entries: entries, truncated: truncated)
+    }
+
+    /// 0x24: 7 fixed bytes [wifiOn][usbOn][recState][batt%][charging][micMain][micMcu], then ASCII.
+    static func parseDeviceInfo(_ payload: [UInt8]) -> DeviceInfo? {
+        if payload.count < 7 { return nil }
+        let tailBytes = Array(payload[7...])
+        let text = String(decoding: tailBytes, as: UTF8.self)
+            .replacingOccurrences(of: "\u{0}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var version: String? = nil
+        if let r = text.range(of: "[vV][0-9]{2}\\.[0-9]{2}\\.[0-9]{2}", options: .regularExpression) {
+            version = String(text[r])
+        }
+        return DeviceInfo(wifiOn: payload[0] != 0,
+                          usbOn: payload[1] != 0,
+                          recState: Int(payload[2]),
+                          battery: Int(payload[3]),
+                          charging: Int(payload[4]),
+                          tailText: text,
+                          version: version)
+    }
+
+    /// `FF AA <len u16 LE> <ASCII>` button/tag frame -> its text, else nil.
+    static func parseButtonFrame(_ data: [UInt8]) -> String? {
+        if data.count < 4 || data[0] != 0xFF || data[1] != 0xAA { return nil }
+        let n = Int(data[2]) | (Int(data[3]) << 8)
+        let end = min(data.count, 4 + n)
+        return String(decoding: Array(data[4..<end]), as: UTF8.self)
+    }
+
+    /// iOS `kCBAdvDataManufacturerData` starts with the 2 company-id bytes, which for this
+    /// card are the first 2 ASCII chars, so the whole blob decodes as ASCII:
+    /// chars 0..7 = clientId, chars 8..23 = serial.
+    static func decodeManufacturer(_ data: [UInt8]) -> Advertised? {
+        if data.count < 8 { return nil }
+        for b in data where b >= 0x80 { return nil }
+        let chars: [Character] = data.map { Character(UnicodeScalar($0)) }
+        let clientId = String(chars[0..<8])
+        let serialEnd = min(24, chars.count)
+        let serial = String(chars[8..<serialEnd])
+        return Advertised(clientId: clientId, serial: serial)
+    }
+
+    // MARK: Formatting
+
+    static func hex(_ bytes: [UInt8]) -> String {
+        if bytes.isEmpty { return "<empty>" }
+        return bytes.map { String(format: "%02x", Int($0)) }.joined(separator: " ")
+    }
+
+    static func formatDuration(_ seconds: Int) -> String {
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}

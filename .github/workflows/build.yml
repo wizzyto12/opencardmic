@@ -1,0 +1,83 @@
+name: Build OpenCardMic
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          cd app
+          xcodegen generate
+
+      - name: Unit tests (simulator)
+        run: |
+          set -euo pipefail
+          cd app
+          xcrun simctl list devices available
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone 16 \(' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          fi
+          if [ -z "$UDID" ]; then
+            echo "No iPhone simulator available"
+            exit 1
+          fi
+          echo "Using simulator $UDID"
+          xcodebuild test \
+            -project OpenCardMic.xcodeproj \
+            -scheme OpenCardMic \
+            -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
+
+      - name: Build unsigned Release for device
+        run: |
+          set -euo pipefail
+          cd app
+          xcodebuild \
+            -project OpenCardMic.xcodeproj \
+            -scheme OpenCardMic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package ipa
+        run: |
+          set -euo pipefail
+          cd app
+          rm -rf Payload OpenCardMic.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/OpenCardMic.app Payload/
+          zip -qry OpenCardMic.ipa Payload
+          ls -la OpenCardMic.ipa
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCardMic-ipa
+          path: app/OpenCardMic.ipa
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCardMic-logs
+          path: |
+            app/test.log
+            app/build.log
+          if-no-files-found: ignore
