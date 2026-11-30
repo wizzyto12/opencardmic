@@ -65,6 +65,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(page.entries[0].index, 0)
     }
 
+    func testParseFileListPageMissingSizeBytesIsTruncated() {
+        let name = Array("20261028_220510.asr".utf8)
+        let payload: [UInt8] = [0x01, 0x00, 0x03, 0x8A, 0x13] + name + [0x00, 0x37]
+        let page = CardProtocol.parseFileListPage(payload)
+        XCTAssertTrue(page.truncated)
+        XCTAssertEqual(page.count, 1)
+    }
+
     func testParseFileListEmptyAndTruncated() {
         let empty = CardProtocol.parseFileListPage([0x00])
         XCTAssertEqual(empty.count, 0)

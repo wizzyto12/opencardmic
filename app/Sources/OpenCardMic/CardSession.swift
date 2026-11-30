@@ -24,6 +24,8 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private var stepCont: CheckedContinuation<Void, Error>?
     private var stepToken = 0
+    private var terminalError: Error?
+    private var seenAdvertised = Set<UUID>()
 
     private var scanCont: CheckedContinuation<CBPeripheral?, Never>?
     private var scanToken = 0
@@ -56,6 +58,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     // MARK: single pending step (power-on, connect, discovery, subscribe, write)
 
     private func step(_ what: String, timeout: Double, _ start: () -> Void) async throws {
+        if let e = terminalError { throw e }
         stepToken += 1
         let token = stepToken
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -65,7 +68,9 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard let self = self, self.stepToken == token, let k = self.stepCont else { return }
                 self.stepCont = nil
-                k.resume(throwing: SyncFailure("Изтече времето: \(what)"))
+                let error = SyncFailure("Изтече времето: \(what)")
+                self.terminalError = error
+                k.resume(throwing: error)
             }
         }
     }
@@ -145,6 +150,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         scanPreferred = preferred
         scanFallback = nil
         scanSeen = 0
+        seenAdvertised = []
         scanToken += 1
         let token = scanToken
         let found: CBPeripheral? = await withCheckedContinuation { (c: CheckedContinuation<CBPeripheral?, Never>) in
@@ -178,6 +184,13 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         scanSeen += 1
         let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = localName ?? peripheral.name
+        let mdData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let nameText = [localName, peripheral.name].compactMap { $0 }.joined(separator: " ")
+        if (nameText.contains("Note") || mdData != nil), !seenAdvertised.contains(peripheral.identifier) {
+            seenAdvertised.insert(peripheral.identifier)
+            let hex = mdData.map { CardProtocol.hex([UInt8]($0.prefix(40))) } ?? "—"
+            log("Реклама: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
+        }
         var matched = false
         var serial = ""
         if let md = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
@@ -214,14 +227,33 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             } catch {
                 last = error
                 log("Опитът \(i) е неуспешен: \(error.localizedDescription)")
-                central?.cancelPeripheralConnection(p)
                 failAllWaiters()
+                try await cancelAndWait(p)
+                // The link is confirmed down, so no late callback from it can arrive: a timeout no longer
+                // poisons the next attempt.
+                terminalError = nil
                 if i < attempts {
-                    await pause(3)
+                    await pause(1)
                 }
             }
         }
         throw last
+    }
+
+    private func cancelAndWait(_ p: CBPeripheral) async throws {
+        if p.state == .disconnected {
+            disconnected = true
+            return
+        }
+        disconnected = false
+        central?.cancelPeripheralConnection(p)
+        let deadline = Date().addingTimeInterval(5)
+        while !disconnected && p.state != .disconnected {
+            if Date() > deadline {
+                throw SyncFailure("Изтече времето: прекъсване на връзката")
+            }
+            await pause(0.05)
+        }
     }
 
     private func connectOnce(_ p: CBPeripheral) async throws {
@@ -260,11 +292,12 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     p.setNotifyValue(true, for: ch)
                 }
             } catch {
-                if required { throw error }
+                if required || terminalError != nil || disconnected { throw error }
                 log("Незадължителна 000\(n) не е абонирана: \(error.localizedDescription)")
             }
         }
 
+        log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
         drain(CardProtocol.opBind)
         try await send(CardProtocol.encodeBind())
         if await wait(CardProtocol.opBind, timeout: 3) == nil {
@@ -283,13 +316,21 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             central?.cancelPeripheralConnection(p)
         }
         failAllWaiters()
-        await pause(0.3)
+        if let p = peripheral, p.state != .disconnected, !disconnected {
+            let deadline = Date().addingTimeInterval(3)
+            while !disconnected && Date() < deadline {
+                await pause(0.05)
+            }
+        } else {
+            await pause(0.1)
+        }
         log("Прекъсната връзка с картата")
     }
 
     // MARK: sending (the only path to characteristic 0003)
 
     private func send(_ frame: [UInt8]) async throws {
+        if let e = terminalError { throw e }
         try CardProtocol.validate(frame)
         guard let p = peripheral, let ch = chars[CardProtocol.char(3)] else {
             throw SyncFailure("Няма връзка за запис")
@@ -309,16 +350,36 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         log("-> \(CardProtocol.hex(frame))")
         for (i, writeType) in order.enumerated() {
             do {
+                // Fetch frames are 21 bytes ("04 13 <19-char name>"); with ATT MTU 23 the unacknowledged limit is 20,
+                // so only the chosen write type's own limit applies (a with-response write may use a long write).
+                let limit = p.maximumWriteValueLength(for: writeType)
+                if frame.count > p.maximumWriteValueLength(for: .withoutResponse) {
+                    log("Внимание: кадър \(frame.count) B > лимита без отговор \(p.maximumWriteValueLength(for: .withoutResponse)) B")
+                }
+                if frame.count > limit {
+                    throw SyncFailure("Кадърът (\(frame.count) байта) е над лимита за запис (\(limit))")
+                }
                 if writeType == .withResponse {
                     try await step("запис", timeout: 3) {
                         p.writeValue(Data(frame), for: ch, type: .withResponse)
                     }
                 } else {
+                    let deadline = Date().addingTimeInterval(3)
+                    while !p.canSendWriteWithoutResponse {
+                        if disconnected || p.state != .connected {
+                            throw SyncFailure("Връзката с картата прекъсна")
+                        }
+                        if Date() > deadline {
+                            throw SyncFailure("Изтече времето: опашката за запис е пълна")
+                        }
+                        await pause(0.01)
+                    }
                     p.writeValue(Data(frame), for: ch, type: .withoutResponse)
                     await pause(0.05)
                 }
                 return
             } catch {
+                if terminalError != nil || disconnected { throw error }
                 if i == order.count - 1 { throw error }
                 log("Записът не успя (\(error.localizedDescription)), опитвам другия тип")
             }
@@ -348,9 +409,12 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         var entries: [FileEntry] = []
         while true {
             let page = CardProtocol.parseFileListPage(payload)
+            log("Списък 03: \(payload.count) байта, записи \(page.count), пресечен \(page.truncated)")
+            guard !page.truncated else {
+                throw SyncFailure("Пресечен списък 03 (\(payload.count) байта); вероятно BLE MTU")
+            }
             entries.append(contentsOf: page.entries)
-            if page.count < CardProtocol.pageSize || page.truncated {
-                if page.truncated { log("Страница от списъка е пресечена") }
+            if page.count < CardProtocol.pageSize {
                 break
             }
             guard let next = await wait(CardProtocol.opList, timeout: 0.8) else { break }
@@ -385,6 +449,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
         let fh = try FileHandle(forWritingTo: part)
         let state = TransferState()
+        let startedAt = Date()
         fileSink = { bytes in
             do {
                 try fh.write(contentsOf: Data(bytes))
@@ -437,6 +502,9 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             try? fm.removeItem(at: part)
             throw e
         }
+        let elapsed = max(0.001, Date().timeIntervalSince(startedAt))
+        let kbps = Double(state.received) / 1024.0 / elapsed
+        log("Fetch край: получени \(state.received) B, очаквани \(expectedSize.map { String($0) } ?? "?"), \(String(format: "%.1f", elapsed)) s, \(String(format: "%.1f", kbps)) KB/s")
         if let expected = expectedSize, state.received != expected {
             try? fm.removeItem(at: part)
             throw SyncFailure("Грешен размер: получени \(state.received), очаквани \(expected)")
@@ -469,6 +537,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        disconnected = true
         completeStep(.failure(error ?? SyncFailure("Неуспешно свързване")))
     }
 

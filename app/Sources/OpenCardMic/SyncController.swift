@@ -46,7 +46,12 @@ final class SyncController: ObservableObject {
     static let defaultServer = "http://100.64.0.10:8791"
 
     @Published var serverURL: String {
-        didSet { defaults.set(serverURL, forKey: "serverURL") }
+        didSet {
+            defaults.set(serverURL, forKey: "serverURL")
+            if serverURL != oldValue {
+                defaults.removeObject(forKey: "uploadedNames")
+            }
+        }
     }
     @Published var autoSync: Bool {
         didSet {
@@ -94,8 +99,8 @@ final class SyncController: ObservableObject {
         let line = SyncController.timeFormatter.string(from: Date()) + " " + message
         print(line)
         logLines.append(line)
-        if logLines.count > 100 {
-            logLines.removeFirst(logLines.count - 100)
+        if logLines.count > 400 {
+            logLines.removeFirst(logLines.count - 400)
         }
     }
 
@@ -174,6 +179,10 @@ final class SyncController: ObservableObject {
         running = true
         UIApplication.shared.isIdleTimerDisabled = true
         log("=== Синхронизация ===")
+        let info = Bundle.main.infoDictionary
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        log("Версия на приложението: \(shortVersion) (\(build))")
         let result = await performSync()
         UIApplication.shared.isIdleTimerDisabled = false
         running = false
@@ -336,6 +345,8 @@ final class SyncController: ObservableObject {
                 outcome.failed += 1
                 updateRow(f.name, .failed(error.localizedDescription))
                 log("Грешка при \(f.name): \(error.localizedDescription)")
+                log("Спирам свалянето след грешка; останалите при следващата синхронизация")
+                break
             }
         }
         return outcome

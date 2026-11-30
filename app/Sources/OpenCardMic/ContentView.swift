@@ -8,6 +8,7 @@ struct ContentView: View {
         List {
             Section(header: Text("Сървър")) {
                 TextField("http://100.64.0.10:8791", text: $controller.serverURL)
+                    .disabled(controller.running)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
