@@ -39,7 +39,7 @@ final class SyncController: ObservableObject {
     @Published private(set) var cardMissing = false
 
     @Published private(set) var runMode: RunMode?
-    @Published private(set) var status = "Готово"
+    @Published private(set) var status = "Done"
     @Published private(set) var transfer: TransferProgress?
     @Published private(set) var rows: [RecordingRow] = []
     @Published private(set) var pendingUploadCount = 0
@@ -218,7 +218,7 @@ final class SyncController: ObservableObject {
             return setServer(cfg)
         case .failure(let error):
             setupError = error.localizedDescription
-            log("Настройка отхвърлена: \(error.localizedDescription)")
+            log("Setup rejected: \(error.localizedDescription)")
             return false
         }
     }
@@ -236,8 +236,12 @@ final class SyncController: ObservableObject {
 
     @discardableResult
     func setServer(_ cfg: ServerConfig) -> Bool {
+        if running {
+            setupError = "Wait for the current sync to finish"
+            return false
+        }
         guard KeychainStore.write(cfg.token, account: SyncController.tokenAccount) else {
-            setupError = "Не мога да запиша ключа в Keychain"
+            setupError = "Couldn't save the key to the Keychain"
             return false
         }
         let old = serverConfig
@@ -249,7 +253,7 @@ final class SyncController: ObservableObject {
         }
         setupError = nil
         serverStatus = .checking
-        log("Сървър: \(cfg.name) \(cfg.url)")
+        log("Server: \(cfg.name) \(cfg.url)")
         Task { [weak self] in
             await self?.checkAndFlush()
         }
@@ -309,7 +313,7 @@ final class SyncController: ObservableObject {
         }
         if token == serverCheckToken && serverConfig == cfg {
             serverStatus = result
-            log("Сървър: \(result)")
+            log("Server: \(result)")
         }
         return result
     }
@@ -369,6 +373,9 @@ final class SyncController: ObservableObject {
         }
         if previous != bluetooth {
             log("Bluetooth: \(bluetooth)")
+        }
+        if bluetoothUnavailable && addPhase != nil {
+            cancelAddCard()
         }
         if bluetooth == .ready && (previous == .off || previous == .denied)
             && !pairedCards.isEmpty && foreground && autoSync {
@@ -465,7 +472,7 @@ final class SyncController: ObservableObject {
             }
         } catch {
             guard token == addToken else { return }
-            log("Търсене на карта: \(error.localizedDescription)")
+            log("Device search: \(error.localizedDescription)")
             if bluetoothUnavailable {
                 addPhase = nil
             } else {
@@ -507,12 +514,12 @@ final class SyncController: ObservableObject {
             rows = []
             mergePendingRows()
             addPhase = nil
-            log("Добавена карта \(card.name) SN \(card.serial)")
+            log("Added device \(card.name) SN \(card.serial)")
             if autoSync { syncNow() }
         } catch {
             await session.disconnect()
             guard token == addToken else { return }
-            log("Добавяне на карта неуспешно: \(error.localizedDescription)")
+            log("Adding device failed: \(error.localizedDescription)")
             addPhase = .error(error.localizedDescription)
         }
     }
@@ -551,7 +558,7 @@ final class SyncController: ObservableObject {
         }
         savePaired()
         saveMeta()
-        log("Картата \(serial) е забравена")
+        log("Forgot device \(serial)")
         return true
     }
 
@@ -572,7 +579,7 @@ final class SyncController: ObservableObject {
         guard let i = pairedCards.firstIndex(where: { $0.serial == serial }) else { return }
         pairedCards[i].peripheralUUID = uuid
         savePaired()
-        log("Обновен идентификатор на периферията за \(serial)")
+        log("Updated peripheral ID for \(serial)")
     }
 
     private func touchLastSeen(_ serial: String) {
@@ -720,11 +727,11 @@ final class SyncController: ObservableObject {
 
     private func runSync(mode: RunMode) async {
         UIApplication.shared.isIdleTimerDisabled = true
-        log(mode == .sync ? "=== Синхронизация ===" : "=== Качване на чакащи ===")
+        log(mode == .sync ? "=== Sync ===" : "=== Uploading pending ===")
         let info = Bundle.main.infoDictionary
         let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        log("Версия на приложението: \(shortVersion) (\(build))")
+        log("App version: \(shortVersion) (\(build))")
         cardMissing = false
         transfer = nil
         uploadOK = 0
@@ -732,7 +739,7 @@ final class SyncController: ObservableObject {
         uploadsAborted = false
 
         var outcome = SyncOutcome()
-        status = "Проверка на сървъра"
+        status = "Checking server…"
         let serverState = await checkServer()
         var uploader: Uploader? = nil
         if serverState.isOK, let cfg = serverConfig {
@@ -743,14 +750,14 @@ final class SyncController: ObservableObject {
                 enqueue(url)
             }
         } else {
-            log("Качването е пропуснато: сървърът не е готов")
+            log("Upload skipped: server isn't ready")
         }
 
         if mode == .sync, let card = selectedCard {
             outcome = await bleStage(card: card, uploader: uploader)
         }
 
-        status = "Качвам файлове"
+        status = "Uploading to server"
         await finishUploads()
         refreshPending()
         transfer = nil
@@ -759,23 +766,23 @@ final class SyncController: ObservableObject {
         var parts: [String] = []
         if mode == .sync {
             if !outcome.cardFound {
-                parts.append("картата не е намерена")
+                parts.append("device not found")
             }
-            if let e = outcome.bleError { parts.append("BLE грешка: \(e)") }
-            parts.append("свалени \(outcome.downloaded)")
-            if outcome.failed > 0 { parts.append("неуспешни \(outcome.failed)") }
+            if let e = outcome.bleError { parts.append("BLE error: \(e)") }
+            parts.append("downloaded \(outcome.downloaded)")
+            if outcome.failed > 0 { parts.append("failed \(outcome.failed)") }
         }
-        parts.append("качени \(uploadOK)")
-        if uploadFail > 0 { parts.append("неуспешни качвания \(uploadFail)") }
-        if pendingUploadCount > 0 { parts.append("чакат \(pendingUploadCount)") }
+        parts.append("uploaded \(uploadOK)")
+        if uploadFail > 0 { parts.append("upload failures \(uploadFail)") }
+        if pendingUploadCount > 0 { parts.append("\(pendingUploadCount) pending") }
         switch serverStatus {
-        case .unauthorized: parts.append("грешен ключ")
-        case .unreachable: parts.append("сървърът не е достъпен")
-        case .notConfigured: parts.append("няма сървър")
+        case .unauthorized: parts.append("wrong server key")
+        case .unreachable: parts.append("server unavailable")
+        case .notConfigured: parts.append("no server")
         default: break
         }
         let summary = parts.joined(separator: ", ")
-        log("Резултат: \(summary)")
+        log("Result: \(summary)")
 
         let ok = mode == .uploadsOnly
             ? (uploadFail == 0 && pendingUploadCount == 0)
@@ -788,7 +795,7 @@ final class SyncController: ObservableObject {
             defaults.set(ok, forKey: "lastSyncOK")
         }
         lastSyncText = summary
-        status = ok ? "Готово" : summary
+        status = ok ? "Done" : summary
         runMode = nil
     }
 
@@ -799,13 +806,13 @@ final class SyncController: ObservableObject {
         startBluetooth()
         if bluetoothUnavailable {
             o.bleSkipped = true
-            o.bleError = "Bluetooth не е наличен"
-            log("BLE пропуснат: Bluetooth не е наличен (\(bluetooth))")
+            o.bleError = "Bluetooth is unavailable"
+            log("BLE skipped: Bluetooth is unavailable (\(bluetooth))")
             return o
         }
         session.resetForNewOperation()
         do {
-            status = "Търся \(card.name)"
+            status = "Looking for device…"
             try await session.ensurePoweredOn()
             var kind = CardMatch.noMatch
             let found = try await session.scan(timeout: SyncController.scanSeconds) { hit in
@@ -819,7 +826,7 @@ final class SyncController: ObservableObject {
             guard let id = found else {
                 o.cardFound = false
                 cardMissing = true
-                log("Картата \(card.name) (\(card.serial)) не е намерена")
+                log("Device \(card.name) (\(card.serial)) not found")
                 await session.disconnect()
                 return o
             }
@@ -829,28 +836,28 @@ final class SyncController: ObservableObject {
             touchLastSeen(card.serial)
             try session.select(id)
 
-            status = "Свързвам се с картата"
+            status = "Connecting…"
             try await session.connectAndOpen()
 
-            status = "Информация за картата"
+            status = "Connecting…"
             let info = try await session.deviceInfo()
             cardMeta[card.serial] = CardMeta(battery: info.battery,
                                              charging: info.isCharging,
                                              firmware: info.version,
                                              lastSeen: Date())
             saveMeta()
-            log("Карта \(card.name) SN \(card.serial) батерия \(info.battery)% (\(info.tailText))")
+            log("Device \(card.name) SN \(card.serial) battery \(info.battery)% (\(info.tailText))")
 
-            status = "Списък със записи"
+            status = "Checking recordings…"
             let files = try await session.listFiles()
-            log("Файлове на картата: \(files.count)")
+            log("Files on device: \(files.count)")
             try await session.selectBleChannel()
 
             await transferFiles(files: files, card: card, uploader: uploader, outcome: &o)
         } catch {
             o.bleError = error.localizedDescription
             if bluetoothUnavailable { o.bleSkipped = true }
-            log("BLE грешка: \(error.localizedDescription)")
+            log("BLE error: \(error.localizedDescription)")
         }
         await session.disconnect()
         return o
@@ -867,20 +874,20 @@ final class SyncController: ObservableObject {
 
         var neededNames: Set<String>? = nil
         if let up = uploader, !uploadsAborted {
-            status = "Питам сървъра кои липсват"
+            status = "Checking recordings…"
             do {
                 let list = ordered.map { (name: $0.name, size: $0.size ?? $0.estimatedSize) }
                 let missing = try await up.missing(files: list)
                 neededNames = Set(missing)
-                log("Сървърът няма \(missing.count) от \(ordered.count)")
+                log("Server is missing \(missing.count) of \(ordered.count)")
             } catch ServerError.unauthorized {
                 uploadsAborted = true
                 serverStatus = .unauthorized
-                log("/v1/missing: грешен ключ")
+                log("/v1/missing: wrong server key")
             } catch {
                 uploadsAborted = true
                 serverStatus = .unreachable
-                log("/v1/missing не успя (\(error.localizedDescription)), работя офлайн")
+                log("/v1/missing failed (\(error.localizedDescription)), working offline")
             }
         }
 
@@ -902,20 +909,20 @@ final class SyncController: ObservableObject {
         let count = needed.count
         for (i, f) in needed.enumerated() {
             if session.disconnected {
-                log("Връзката е прекъсната, спирам сваляне")
-                o.bleError = o.bleError ?? "Връзката с картата прекъсна"
+                log("Connection lost, stopping downloads")
+                o.bleError = o.bleError ?? "The device disconnected"
                 break
             }
             let dest = dir.appendingPathComponent(f.name)
             let expected = f.size
             let total = max(1, expected ?? f.estimatedSize)
             if let existing = fileSize(dest), existing == total {
-                log("\(f.name) вече е свален и чака качване")
+                log("\(f.name) already downloaded, waiting to upload")
                 updateRow(f.name, .pendingUpload)
                 enqueue(dest)
                 continue
             }
-            status = "Свалям \(f.name) (\(i + 1)/\(count))"
+            status = "Downloading from device"
             updateRow(f.name, .downloading(0))
             rate.reset()
             rate.add(bytes: 0, at: Date().timeIntervalSinceReferenceDate)
@@ -939,13 +946,13 @@ final class SyncController: ObservableObject {
                 o.downloaded += 1
                 updateRow(f.name, .pendingUpload)
                 refreshPending()
-                log("Свален \(f.name)")
+                log("Downloaded \(f.name)")
                 enqueue(dest)
             } catch {
                 o.failed += 1
                 updateRow(f.name, .failed(error.localizedDescription))
-                log("Грешка при \(f.name): \(error.localizedDescription)")
-                log("Спирам свалянето след грешка; останалите при следващата синхронизация")
+                log("Error on \(f.name): \(error.localizedDescription)")
+                log("Stopping downloads after an error; the rest on the next sync")
                 break
             }
         }
@@ -1013,26 +1020,26 @@ final class SyncController: ObservableObject {
                 markUploaded(url)
                 updateRow(name, .uploaded)
                 uploadOK += 1
-                log("Качен \(name)")
+                log("Uploaded \(name)")
             case .conflict:
-                updateRow(name, .failed("конфликт (409)"))
+                updateRow(name, .failed("conflict (409)"))
                 uploadFail += 1
-                log("Конфликт при \(name) (409), файлът остава локално")
+                log("Conflict on \(name) (409), file stays local")
             case .unauthorized:
                 uploadsAborted = true
                 serverStatus = .unauthorized
                 updateRow(name, .pendingUpload)
-                log("Качването на \(name): грешен ключ (401)")
+                log("Upload of \(name): wrong server key (401)")
             case .failed(let code):
                 updateRow(name, .failed("HTTP \(code)"))
                 uploadFail += 1
-                log("Качването на \(name) върна HTTP \(code)")
+                log("Upload of \(name) returned HTTP \(code)")
             }
         } catch {
             uploadsAborted = true
             serverStatus = .unreachable
             updateRow(name, .pendingUpload)
-            log("Качването на \(name) не успя: \(error.localizedDescription)")
+            log("Upload of \(name) failed: \(error.localizedDescription)")
         }
         refreshPending()
     }

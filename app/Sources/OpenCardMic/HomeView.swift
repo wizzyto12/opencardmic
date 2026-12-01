@@ -1,0 +1,389 @@
+import SwiftUI
+
+struct HomeView: View {
+    @ObservedObject var controller: SyncController
+    var openSetup: () -> Void
+
+    var body: some View {
+        List {
+            bannerSection
+            primarySection
+            recordingsSection
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    @ViewBuilder
+    private var bannerSection: some View {
+        if let kind = HomeLogic.banner(status: controller.serverStatus,
+                                       pending: controller.pendingUploadCount,
+                                       running: controller.running) {
+            Section {
+                ServerBanner(kind: kind, controller: controller, openSetup: openSetup)
+            }
+        }
+    }
+
+    private var primarySection: some View {
+        Section {
+            primaryContent
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+        }
+    }
+
+    @ViewBuilder
+    private var primaryContent: some View {
+        switch controller.homeState {
+        case .idle, .syncing:
+            HeroView(controller: controller)
+        case .noCard:
+            RecoveryTile(icon: .device, title: "No device added", line: nil) {
+                Button { controller.startAddCard() } label: {
+                    Label("Add Device", systemImage: "plus")
+                }
+                .buttonStyle(TileProminentStyle())
+            }
+        case .adding(let phase):
+            AddingTile(controller: controller, phase: phase)
+        case .bluetoothOff:
+            RecoveryTile(icon: .symbol("antenna.radiowaves.left.and.right.slash"),
+                         title: "Bluetooth is off",
+                         line: "Turn it on in Settings → Bluetooth.") {
+                Button("Settings") { controller.openAppSettings() }
+                    .buttonStyle(TileProminentStyle())
+            }
+        case .bluetoothDenied:
+            if controller.bluetoothRestricted {
+                RecoveryTile(icon: .symbol("lock"), title: "Bluetooth access is restricted", line: nil) {
+                    EmptyView()
+                }
+            } else {
+                RecoveryTile(icon: .symbol("lock"), title: "Bluetooth access is off", line: nil) {
+                    Button("Allow in Settings") { controller.openAppSettings() }
+                        .buttonStyle(TileProminentStyle())
+                }
+            }
+        case .bluetoothUnsupported:
+            RecoveryTile(icon: .symbol("antenna.radiowaves.left.and.right.slash"),
+                         title: "Bluetooth isn't supported",
+                         line: nil) {
+                EmptyView()
+            }
+        case .preparing:
+            RecoveryTile(icon: .spinner, title: "Preparing Bluetooth…", line: nil) {
+                EmptyView()
+            }
+        case .cardMissing(let name):
+            RecoveryTile(icon: .device,
+                         title: "\(name) isn't nearby",
+                         line: "Another device may be connected to it.") {
+                Button("Search Again") { controller.syncNow() }
+                    .buttonStyle(TileProminentStyle())
+                    .disabled(controller.running || controller.addPhase != nil)
+            }
+        }
+    }
+
+    private var showsRecordings: Bool {
+        if controller.rows.isEmpty { return false }
+        switch controller.homeState {
+        case .idle, .syncing, .cardMissing:
+            return true
+        case .noCard, .adding, .bluetoothOff, .bluetoothDenied, .bluetoothUnsupported, .preparing:
+            return false
+        }
+    }
+
+    private var recordingsTitle: String {
+        if case .cardMissing = controller.homeState { return "Last seen" }
+        return "Recordings"
+    }
+
+    @ViewBuilder
+    private var recordingsSection: some View {
+        if showsRecordings {
+            let states = controller.rows.map { $0.state }
+            Section {
+                ForEach(controller.rows) { row in
+                    RecordingRowView(row: row)
+                }
+            } header: {
+                RecordingsHeader(title: recordingsTitle,
+                                 caption: HomeLogic.recordingsCaption(states: states, running: controller.running))
+            }
+        }
+    }
+}
+
+struct RecordingsHeader: View {
+    var title: String
+    var caption: String
+
+    var body: some View {
+        ViewThatFits {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.title2.bold())
+                Spacer(minLength: 8)
+                Text(caption).font(.caption).foregroundColor(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.title2.bold())
+                Text(caption).font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .foregroundColor(.primary)
+        .textCase(nil)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct HeroView: View {
+    @ObservedObject var controller: SyncController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            identity
+            if let t = controller.transfer {
+                DownloadProgressView(transfer: t)
+            } else if controller.running {
+                runningView
+            } else {
+                idleView
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .heroSurface()
+    }
+
+    private var identity: some View {
+        HStack(spacing: 13) {
+            DeviceGlyph()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(controller.selectedCard?.name ?? "")
+                    .font(.headline)
+                batteryLabel
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var batteryLabel: some View {
+        if let battery = controller.selectedMeta?.battery {
+            let charging = controller.selectedMeta?.charging == true
+            Label("\(battery)%", systemImage: charging ? "battery.100.bolt" : "battery.100")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .accessibilityLabel("Battery at last connection: \(battery) percent")
+        }
+    }
+
+    private var runningView: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(runningText)
+                .font(.title3.weight(.semibold))
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var runningText: String {
+        if controller.runMode == .uploadsOnly { return "Uploading to server" }
+        return controller.status
+    }
+
+    private var headline: IdleHeadline {
+        return HomeLogic.idleHeadline(states: controller.rows.map { $0.state },
+                                      pending: controller.pendingUploadCount,
+                                      lastSyncOK: controller.lastSyncOK,
+                                      serverOK: controller.serverStatus.isOK,
+                                      hasLastSync: controller.lastSync != nil)
+    }
+
+    private var idleView: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(headline.text)
+                    .font(.title3.weight(.semibold))
+                if let date = controller.lastSync {
+                    TimelineView(.periodic(from: Date(), by: 60)) { context in
+                        Text(lastSyncText(date, now: context.date))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            Button { controller.syncNow() } label: {
+                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 12))
+            .controlSize(.large)
+            .tint(.blue)
+            .disabled(controller.running || controller.selectedCard == nil || controller.addPhase != nil)
+        }
+    }
+
+    private func lastSyncText(_ date: Date, now: Date) -> String {
+        let relative = Fmt.relative(date, now: now)
+        return controller.lastSyncOK ? "Last synced \(relative)" : "Last attempt \(relative)"
+    }
+}
+
+struct DownloadProgressView: View {
+    var transfer: TransferProgress
+
+    private var percentText: String {
+        return "\(Fmt.percent(transfer.fraction))%"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Downloading from device")
+                    .font(.title3.weight(.semibold))
+                Spacer(minLength: 8)
+                Text(percentText)
+                    .font(.title3.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundColor(.blue)
+            }
+            .accessibilityHidden(true)
+            Text(transfer.fileName)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .accessibilityHidden(true)
+            ProgressView(value: transfer.fraction)
+                .tint(.blue)
+                .accessibilityLabel("Downloading from device")
+                .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
+                .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
+            speedLine
+        }
+    }
+
+    @ViewBuilder
+    private var speedLine: some View {
+        let speed = Fmt.speed(transfer.bytesPerSecond)
+        let eta = Fmt.eta(transfer.etaSeconds)
+        if speed != nil || eta != nil {
+            ViewThatFits {
+                HStack {
+                    speedText(speed)
+                    Spacer(minLength: 8)
+                    etaText(eta)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    speedText(speed)
+                    etaText(eta)
+                }
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .monospacedDigit()
+        } else {
+            Text("Measuring speed…")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func speedText(_ speed: String?) -> some View {
+        if let speed = speed { Text(speed) }
+    }
+
+    @ViewBuilder
+    private func etaText(_ eta: String?) -> some View {
+        if let eta = eta { Text(eta) }
+    }
+}
+
+struct RecordingRowView: View {
+    var row: RecordingRow
+
+    private var title: String {
+        if let date = row.date { return Fmt.rowDate(date) }
+        return row.name
+    }
+
+    private var metaText: String {
+        return "\(Fmt.duration(row.durationS)) · \(Fmt.size(row.size))"
+    }
+
+    private var failureMessage: String? {
+        if case .failed(let message) = row.state { return message }
+        return nil
+    }
+
+    var body: some View {
+        HStack(spacing: 13) {
+            Image(systemName: "waveform")
+                .frame(width: 25)
+                .foregroundColor(.primary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                Text(metaText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if let message = failureMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            RecordingStateView(state: row.state)
+                .frame(minWidth: 26)
+                .accessibilityHidden(true)
+        }
+        .frame(minHeight: 52)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title), \(Fmt.spokenDuration(row.durationS)), \(Fmt.size(row.size)), \(HomeLogic.stateAccessibility(row.state))")
+    }
+}
+
+struct RecordingStateView: View {
+    var state: RecordingState
+
+    var body: some View {
+        switch state {
+        case .onServer, .uploaded:
+            Image(systemName: "checkmark.circle")
+                .font(.title3)
+                .foregroundColor(.secondary)
+        case .waiting:
+            Image(systemName: "arrow.down.circle")
+                .font(.title3)
+                .foregroundColor(.secondary)
+        case .downloading(let progress):
+            ProgressRing(value: progress)
+        case .pendingUpload:
+            Image(systemName: "arrow.up.circle")
+                .font(.title3)
+                .foregroundColor(.secondary)
+        case .uploading:
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.title3)
+                .foregroundColor(.blue)
+        case .failed:
+            Image(systemName: "exclamationmark.circle")
+                .font(.title3)
+                .foregroundColor(.red)
+        }
+    }
+}

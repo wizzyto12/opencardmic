@@ -12,7 +12,7 @@ enum ServerError: Error, LocalizedError {
     case unauthorized
 
     var errorDescription: String? {
-        return "Грешен ключ"
+        return "Wrong server key"
     }
 }
 
@@ -44,7 +44,7 @@ struct Uploader {
             b.removeLast()
         }
         guard let url = URL(string: b + path) else {
-            throw SyncFailure("Невалиден адрес на сървъра")
+            throw SyncFailure("Invalid server address")
         }
         return url
     }
@@ -97,17 +97,17 @@ struct Uploader {
         req.httpBody = try JSONSerialization.data(withJSONObject: ["files": list])
         let (data, resp) = try await Uploader.session.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
-            throw SyncFailure("/v1/missing: няма HTTP отговор")
+            throw SyncFailure("/v1/missing: no HTTP response")
         }
         if http.statusCode == 401 {
             throw ServerError.unauthorized
         }
         guard http.statusCode == 200 else {
-            throw SyncFailure("/v1/missing върна HTTP \(http.statusCode)")
+            throw SyncFailure("/v1/missing returned HTTP \(http.statusCode)")
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let names = obj["missing"] as? [String] else {
-            throw SyncFailure("/v1/missing: невалиден JSON")
+            throw SyncFailure("/v1/missing: invalid JSON")
         }
         return names
     }
@@ -121,7 +121,7 @@ struct Uploader {
         authorize(&req)
         let (_, resp) = try await Uploader.session.upload(for: req, fromFile: fileURL)
         guard let http = resp as? HTTPURLResponse else {
-            throw SyncFailure("Няма HTTP отговор")
+            throw SyncFailure("No HTTP response")
         }
         switch http.statusCode {
         case 200: return .exists

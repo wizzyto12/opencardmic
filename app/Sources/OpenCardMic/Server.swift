@@ -26,9 +26,9 @@ enum SetupURIError: Error, Equatable, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notSetupURI: return "Това не е QR код за настройка на OpenCardMic"
-        case .invalidURL: return "Невалиден адрес на сървъра"
-        case .missingToken: return "Липсва ключ за достъп"
+        case .notSetupURI: return "This isn't an OpenCardMic setup QR code"
+        case .invalidURL: return "Invalid server address"
+        case .missingToken: return "Missing access key"
         }
     }
 }

@@ -1,5 +1,4 @@
 import Foundation
-import AVFoundation
 
 // MARK: cards
 
@@ -115,13 +114,13 @@ enum RecordingState: Equatable {
 
     var label: String {
         switch self {
-        case .onServer: return "на сървъра"
-        case .waiting: return "чака"
-        case .downloading(let p): return "сваля се \(Int(p * 100))%"
-        case .pendingUpload: return "чака качване"
-        case .uploading: return "качва се"
-        case .uploaded: return "качен"
-        case .failed(let msg): return "грешка: \(msg)"
+        case .onServer: return "On server"
+        case .waiting: return "Waiting"
+        case .downloading(let p): return "Downloading \(Int(p * 100))%"
+        case .pendingUpload: return "Waiting to upload"
+        case .uploading: return "Uploading"
+        case .uploaded: return "Uploaded"
+        case .failed(let msg): return "Error: \(msg)"
         }
     }
 }
@@ -220,24 +219,5 @@ struct TransferRate {
         let bps = bytesPerSecond
         if bps <= 0 { return nil }
         return Double(max(0, remaining)) / bps
-    }
-}
-
-// MARK: camera
-
-enum CameraAccess: Equatable {
-    case notDetermined
-    case authorized
-    case denied
-    case unavailable
-
-    static var current: CameraAccess {
-        if AVCaptureDevice.default(for: .video) == nil { return .unavailable }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: return .authorized
-        case .notDetermined: return .notDetermined
-        case .denied, .restricted: return .denied
-        @unknown default: return .denied
-        }
     }
 }

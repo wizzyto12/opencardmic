@@ -68,7 +68,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         stepToken += 1
         if let k = stepCont {
             stepCont = nil
-            k.resume(throwing: SyncFailure("Прекъснато"))
+            k.resume(throwing: SyncFailure("Cancelled"))
         }
         failAllWaiters()
         queues = [:]
@@ -87,7 +87,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     /// Chooses the peripheral (seen in the last scan) that `connectAndOpen` will use.
     func select(_ id: UUID) throws {
         guard let p = discovered[id] else {
-            throw SyncFailure("Картата вече не е в обхват")
+            throw SyncFailure("The device is no longer in range")
         }
         peripheral = p
         p.delegate = self
@@ -114,7 +114,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard let self = self, self.stepToken == token, let k = self.stepCont else { return }
                 self.stepCont = nil
-                let error = SyncFailure("Изтече времето: \(what)")
+                let error = SyncFailure("Timed out: \(what)")
                 self.terminalError = error
                 k.resume(throwing: error)
             }
@@ -180,7 +180,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     func ensurePoweredOn() async throws {
         startManager()
         guard let c = central else {
-            throw SyncFailure("Bluetooth не е наличен")
+            throw SyncFailure("Bluetooth is unavailable")
         }
         switch c.state {
         case .poweredOn:
@@ -188,13 +188,13 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         case .unknown, .resetting:
             try await step("Bluetooth", timeout: 8) {}
         case .poweredOff:
-            throw SyncFailure("Bluetooth е изключен")
+            throw SyncFailure("Bluetooth is off")
         case .unauthorized:
-            throw SyncFailure("Няма разрешение за Bluetooth (Настройки → OpenCardMic)")
+            throw SyncFailure("Bluetooth access is off (Settings → OpenCardMic)")
         case .unsupported:
-            throw SyncFailure("Bluetooth LE не се поддържа")
+            throw SyncFailure("Bluetooth LE isn't supported")
         @unknown default:
-            throw SyncFailure("Bluetooth не е готов")
+            throw SyncFailure("Bluetooth isn't ready")
         }
     }
 
@@ -222,7 +222,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             }
         }
         scanHandler = nil
-        log("Сканиране приключи, видени устройства: \(scanSeen)")
+        log("Scan finished, devices seen: \(scanSeen)")
         return found
     }
 
@@ -245,7 +245,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         if (nameText.contains("Note") || mdData != nil), !seenAdvertised.contains(peripheral.identifier) {
             seenAdvertised.insert(peripheral.identifier)
             let hex = mdData.map { CardProtocol.hex([UInt8]($0.prefix(40))) } ?? "—"
-            log("Реклама: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
+            log("Advert: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
         }
         guard scanCont != nil, let handler = scanHandler else { return }
         var serial: String? = nil
@@ -261,7 +261,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                           serial: serial,
                           rssi: rssiValue)
         if handler(hit) {
-            log("Избрано устройство \(hit.name) SN \(serial ?? "—") rssi \(rssiValue) id \(peripheral.identifier.uuidString)")
+            log("Selected device \(hit.name) SN \(serial ?? "—") rssi \(rssiValue) id \(peripheral.identifier.uuidString)")
             finishScan(peripheral.identifier)
         }
     }
@@ -269,17 +269,17 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     // MARK: connect + open
 
     func connectAndOpen(attempts: Int = 3) async throws {
-        guard let p = peripheral else { throw SyncFailure("Няма избрана карта") }
-        var last: Error = SyncFailure("Няма връзка с картата")
+        guard let p = peripheral else { throw SyncFailure("No device selected") }
+        var last: Error = SyncFailure("No connection to the device")
         for i in 1...attempts {
             do {
-                log("Свързване, опит \(i)/\(attempts)")
+                log("Connecting, attempt \(i)/\(attempts)")
                 try await connectOnce(p)
                 try await openSession(p)
                 return
             } catch {
                 last = error
-                log("Опитът \(i) е неуспешен: \(error.localizedDescription)")
+                log("Attempt \(i) failed: \(error.localizedDescription)")
                 failAllWaiters()
                 try await cancelAndWait(p)
                 // The link is confirmed down, so no late callback from it can arrive: a timeout no longer
@@ -303,7 +303,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let deadline = Date().addingTimeInterval(5)
         while !disconnected && p.state != .disconnected {
             if Date() > deadline {
-                throw SyncFailure("Изтече времето: прекъсване на връзката")
+                throw SyncFailure("Timed out: disconnecting")
             }
             await pause(0.05)
         }
@@ -313,40 +313,40 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         disconnected = false
         chars = [:]
         queues = [:]
-        try await step("свързване", timeout: 10) {
+        try await step("connecting", timeout: 10) {
             self.central?.connect(p, options: nil)
         }
-        log("Свързан")
+        log("Connected")
     }
 
     private func openSession(_ p: CBPeripheral) async throws {
         let svcUUID = CBUUID(string: CardProtocol.serviceUUID)
-        try await step("откриване на услуги", timeout: 6) {
+        try await step("discovering services", timeout: 6) {
             p.discoverServices([svcUUID])
         }
         guard let svc = p.services?.first(where: { $0.uuid == svcUUID }) else {
-            throw SyncFailure("Не е намерена услугата 6e400001")
+            throw SyncFailure("Service 6e400001 not found")
         }
-        try await step("откриване на характеристики", timeout: 6) {
+        try await step("discovering characteristics", timeout: 6) {
             p.discoverCharacteristics(nil, for: svc)
         }
         for key in [2, 3, 6] where chars[CardProtocol.char(key)] == nil {
-            throw SyncFailure("Липсва характеристика 6e40000\(key)")
+            throw SyncFailure("Missing characteristic 6e40000\(key)")
         }
 
         let plan: [(Int, Bool)] = [(2, true), (6, true), (4, false), (7, false)]
         for (n, required) in plan {
             guard let ch = chars[CardProtocol.char(n)] else {
-                if required { throw SyncFailure("Липсва характеристика 6e40000\(n)") }
+                if required { throw SyncFailure("Missing characteristic 6e40000\(n)") }
                 continue
             }
             do {
-                try await step("абониране 000\(n)", timeout: 4) {
+                try await step("subscribing 000\(n)", timeout: 4) {
                     p.setNotifyValue(true, for: ch)
                 }
             } catch {
                 if required || terminalError != nil || disconnected { throw error }
-                log("Незадължителна 000\(n) не е абонирана: \(error.localizedDescription)")
+                log("Optional 000\(n) not subscribed: \(error.localizedDescription)")
             }
         }
 
@@ -354,9 +354,9 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         drain(CardProtocol.opBind)
         try await send(CardProtocol.encodeBind())
         if await wait(CardProtocol.opBind, timeout: 3) == nil {
-            throw SyncFailure("Няма отговор на bind (0B 01)")
+            throw SyncFailure("No response to bind (0B 01)")
         }
-        log("Bind отговор получен")
+        log("Bind response received")
         await pause(0.5)
         try await send(CardProtocol.encodeRtc(UInt32(Date().timeIntervalSince1970)))
     }
@@ -377,7 +377,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         } else {
             await pause(0.1)
         }
-        log("Прекъсната връзка с картата")
+        log("Disconnected from device")
     }
 
     // MARK: sending (the only path to characteristic 0003)
@@ -386,7 +386,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         if let e = terminalError { throw e }
         try CardProtocol.validate(frame)
         guard let p = peripheral, let ch = chars[CardProtocol.char(3)] else {
-            throw SyncFailure("Няма връзка за запис")
+            throw SyncFailure("No connection for writing")
         }
         let wantNoResponse = frame[0] == CardProtocol.opBind || frame[0] == CardProtocol.opRtc
         let canResp = ch.properties.contains(.write)
@@ -399,7 +399,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             if canResp { order.append(.withResponse) }
             if canNoResp { order.append(.withoutResponse) }
         }
-        if order.isEmpty { throw SyncFailure("Характеристика 0003 не поддържа запис") }
+        if order.isEmpty { throw SyncFailure("Characteristic 0003 doesn't support writes") }
         log("-> \(CardProtocol.hex(frame))")
         for (i, writeType) in order.enumerated() {
             do {
@@ -407,23 +407,23 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 // so only the chosen write type's own limit applies (a with-response write may use a long write).
                 let limit = p.maximumWriteValueLength(for: writeType)
                 if frame.count > p.maximumWriteValueLength(for: .withoutResponse) {
-                    log("Внимание: кадър \(frame.count) B > лимита без отговор \(p.maximumWriteValueLength(for: .withoutResponse)) B")
+                    log("Warning: frame \(frame.count) B > no-response limit \(p.maximumWriteValueLength(for: .withoutResponse)) B")
                 }
                 if frame.count > limit {
-                    throw SyncFailure("Кадърът (\(frame.count) байта) е над лимита за запис (\(limit))")
+                    throw SyncFailure("The frame (\(frame.count) bytes) exceeds the write limit (\(limit))")
                 }
                 if writeType == .withResponse {
-                    try await step("запис", timeout: 3) {
+                    try await step("write", timeout: 3) {
                         p.writeValue(Data(frame), for: ch, type: .withResponse)
                     }
                 } else {
                     let deadline = Date().addingTimeInterval(3)
                     while !p.canSendWriteWithoutResponse {
                         if disconnected || p.state != .connected {
-                            throw SyncFailure("Връзката с картата прекъсна")
+                            throw SyncFailure("The device disconnected")
                         }
                         if Date() > deadline {
-                            throw SyncFailure("Изтече времето: опашката за запис е пълна")
+                            throw SyncFailure("Timed out: write queue is full")
                         }
                         await pause(0.01)
                     }
@@ -434,7 +434,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             } catch {
                 if terminalError != nil || disconnected { throw error }
                 if i == order.count - 1 { throw error }
-                log("Записът не успя (\(error.localizedDescription)), опитвам другия тип")
+                log("Write failed (\(error.localizedDescription)), trying the other type")
             }
         }
     }
@@ -445,10 +445,10 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         drain(CardProtocol.opDeviceInfo)
         try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
         guard let payload = await wait(CardProtocol.opDeviceInfo, timeout: 3) else {
-            throw SyncFailure("Няма отговор на 24 (информация за картата)")
+            throw SyncFailure("No response to 24 (device info)")
         }
         guard let info = CardProtocol.parseDeviceInfo(payload) else {
-            throw SyncFailure("Прекалено къс отговор на 24: \(CardProtocol.hex(payload))")
+            throw SyncFailure("Response to 24 too short: \(CardProtocol.hex(payload))")
         }
         return info
     }
@@ -457,14 +457,14 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         drain(CardProtocol.opList)
         try await send(CardProtocol.encodeList())
         guard var payload = await wait(CardProtocol.opList, timeout: 3) else {
-            throw SyncFailure("Няма отговор на 03 (списък файлове)")
+            throw SyncFailure("No response to 03 (file list)")
         }
         var entries: [FileEntry] = []
         while true {
             let page = CardProtocol.parseFileListPage(payload)
-            log("Списък 03: \(payload.count) байта, записи \(page.count), пресечен \(page.truncated)")
+            log("List 03: \(payload.count) bytes, entries \(page.count), truncated \(page.truncated)")
             guard !page.truncated else {
-                throw SyncFailure("Пресечен списък 03 (\(payload.count) байта); вероятно BLE MTU")
+                throw SyncFailure("Truncated list 03 (\(payload.count) bytes); probably BLE MTU")
             }
             entries.append(contentsOf: page.entries)
             if page.count < CardProtocol.pageSize {
@@ -480,7 +480,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         drain(CardProtocol.opChannel)
         try await send(CardProtocol.encodeChannelBle())
         if await wait(CardProtocol.opChannel, timeout: 2) == nil {
-            log("Няма отговор на 0A 00 (продължавам)")
+            log("No response to 0A 00 (continuing)")
         }
     }
 
@@ -498,7 +498,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let part = dest.appendingPathExtension("part")
         try? fm.removeItem(at: part)
         guard fm.createFile(atPath: part.path, contents: nil) else {
-            throw SyncFailure("Не мога да създам файл \(part.lastPathComponent)")
+            throw SyncFailure("Couldn't create file \(part.lastPathComponent)")
         }
         let fh = try FileHandle(forWritingTo: part)
         let state = TransferState()
@@ -518,10 +518,10 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             drain(CardProtocol.opFetch)
             try await send(try CardProtocol.encodeFetch(name))
             guard let first = await wait(CardProtocol.opFetch, timeout: 3), let firstStatus = first.first else {
-                throw SyncFailure("Няма отговор на 04")
+                throw SyncFailure("No response to 04")
             }
             if firstStatus == 0 {
-                throw SyncFailure("Картата отказа файла (04 00)")
+                throw SyncFailure("The device refused the file (04 00)")
             }
             state.last = Date()
             var done = firstStatus == 2
@@ -529,15 +529,15 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 if let r = await wait(CardProtocol.opFetch, timeout: 0.5) {
                     let status = r.first ?? 0
                     if status == 0 {
-                        throw SyncFailure("Картата съобщи грешка (04 00) след \(state.received) байта")
+                        throw SyncFailure("The device reported an error (04 00) after \(state.received) bytes")
                     }
                     if status == 2 { done = true }
                 } else {
                     if disconnected {
-                        throw SyncFailure("Връзката прекъсна след \(state.received) байта")
+                        throw SyncFailure("Connection lost after \(state.received) bytes")
                     }
                     if Date().timeIntervalSince(state.last) > 5 {
-                        throw SyncFailure("Прехвърлянето заседна: 5 s без данни след \(state.received) байта")
+                        throw SyncFailure("Transfer stalled: no data for 5 s after \(state.received) bytes")
                     }
                 }
                 if let e = state.writeError { throw e }
@@ -557,10 +557,10 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
         let elapsed = max(0.001, Date().timeIntervalSince(startedAt))
         let kbps = Double(state.received) / 1024.0 / elapsed
-        log("Fetch край: получени \(state.received) B, очаквани \(expectedSize.map { String($0) } ?? "?"), \(String(format: "%.1f", elapsed)) s, \(String(format: "%.1f", kbps)) KB/s")
+        log("Fetch done: received \(state.received) B, expected \(expectedSize.map { String($0) } ?? "?"), \(String(format: "%.1f", elapsed)) s, \(String(format: "%.1f", kbps)) KB/s")
         if let expected = expectedSize, state.received != expected {
             try? fm.removeItem(at: part)
-            throw SyncFailure("Грешен размер: получени \(state.received), очаквани \(expected)")
+            throw SyncFailure("Wrong size: received \(state.received), expected \(expected)")
         }
         try? fm.removeItem(at: dest)
         try fm.moveItem(at: part, to: dest)
@@ -574,11 +574,11 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         case .poweredOn:
             completeStep(.success(()))
         case .unauthorized:
-            completeStep(.failure(SyncFailure("Няма разрешение за Bluetooth (Настройки → OpenCardMic)")))
+            completeStep(.failure(SyncFailure("Bluetooth access is off (Settings → OpenCardMic)")))
         case .poweredOff:
-            completeStep(.failure(SyncFailure("Bluetooth е изключен")))
+            completeStep(.failure(SyncFailure("Bluetooth is off")))
         case .unsupported:
-            completeStep(.failure(SyncFailure("Bluetooth LE не се поддържа")))
+            completeStep(.failure(SyncFailure("Bluetooth LE isn't supported")))
         default:
             break
         }
@@ -592,15 +592,15 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
         disconnected = true
-        completeStep(.failure(error ?? SyncFailure("Неуспешно свързване")))
+        completeStep(.failure(error ?? SyncFailure("Couldn't connect")))
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
         disconnected = true
-        log("BLE връзката прекъсна\(error.map { ": \($0.localizedDescription)" } ?? "")")
-        completeStep(.failure(SyncFailure("Връзката с картата прекъсна")))
+        log("BLE link dropped\(error.map { ": \($0.localizedDescription)" } ?? "")")
+        completeStep(.failure(SyncFailure("The device disconnected")))
         failAllWaiters()
     }
 
@@ -651,7 +651,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         if let error = error {
-            log("Грешка при нотификация: \(error.localizedDescription)")
+            log("Notification error: \(error.localizedDescription)")
             return
         }
         let bytes = [UInt8](characteristic.value ?? Data())
@@ -670,7 +670,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private func handleFeedback(_ bytes: [UInt8]) {
         if bytes.isEmpty { return }
         if let text = CardProtocol.parseButtonFrame(bytes) {
-            log("<- бутон: \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+            log("<- button: \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
             return
         }
         let op = bytes[0]
