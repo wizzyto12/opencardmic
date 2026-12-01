@@ -219,6 +219,15 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_DELETE
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            log.info("client %s closed the connection: %s", client_address[0], exc)
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default=os.environ.get("OCM_HOST", "100.64.0.10"))
@@ -237,7 +246,7 @@ def main():
 
     while True:
         try:
-            srv = ThreadingHTTPServer((a.host, a.port), Handler)
+            srv = Server((a.host, a.port), Handler)
             break
         except OSError as e:
             if e.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.ENODEV):
