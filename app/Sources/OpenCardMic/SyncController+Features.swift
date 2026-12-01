@@ -81,7 +81,7 @@ extension SyncController {
         }
     }
 
-    private func saveCallMeta() {
+    func saveCallMeta() {
         if let data = try? JSONEncoder().encode(callMeta) { defaults.set(data, forKey: "call.meta") }
     }
 
