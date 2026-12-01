@@ -253,4 +253,4 @@ Discuss new hardware support or API changes in an [issue](https://github.com/wiz
 
 ## License
 
-No license has been selected yet. This repository does not currently include a `LICENSE` file.
+[MIT](LICENSE). Not affiliated with the maker of the device.
