@@ -1,9 +1,9 @@
 # OpenCardMic server
 
-A small self-hosted server that receives recordings from the OpenCardMic iPhone app and keeps them in one folder. For every recording `YYYYMMDD_HHMMSS.asr` it also writes a playable `YYYYMMDD_HHMMSS.ogg` (Ogg Opus, converted by pure Python code, no ffmpeg). Other programs can pick the files up from that folder.
+A small self-hosted server that receives recordings from the OpenCardMic iPhone app and keeps them in one folder. For every recording `YYYYMMDD_HHMMSS.asr` it also writes a playable `YYYYMMDD_HHMMSS.ogg` (Ogg Opus, converted by pure Python code, no ffmpeg). Desktop apps (for example a transcription app) fetch new recordings through the read-only consumer API, with long-poll notifications, so the desktop needs no open port.
 
 - Two files, `server.py` and `catalog.py`, Python 3.9+ standard library only. Docker image included.
-- Auth is a single secret token (`Authorization: Bearer ...`). No accounts.
+- Auth is by Bearer tokens, no accounts: one upload token for the phone, and separate read-only consumer tokens (`server.py consumer add`) for desktop apps.
 - The app is paired by scanning a QR code that carries the server URL and the token.
 
 ## Quick start
@@ -119,7 +119,8 @@ Cloudflare Tunnel: `cloudflared tunnel --url http://localhost:8791` (quick tunne
 
 ## Security notes
 
-- The token is the only credential. Anyone who has it can upload recordings and read the server name and free disk space. Recordings cannot be listed or downloaded through the API.
+- The upload token lets the phone upload recordings, check which ones are missing and read their status. It cannot list or download recordings.
+- Consumer tokens can list and download recordings and acknowledge them, but cannot upload. Issue one per desktop app and revoke it with `server.py consumer revoke`.
 - The token travels in a header and the pairing QR contains it: use HTTPS on the internet, and do not post the QR or the setup URI.
 - To rotate the token, delete `<dir>/.opencardmic/token` (or change `OCM_TOKEN`), restart, and pair the app again.
 - File names are strictly validated, so nothing can be written outside the recordings folder.
