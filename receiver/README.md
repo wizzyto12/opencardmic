@@ -16,7 +16,7 @@ docker run -d --name opencardmic --restart unless-stopped \
   -p 8791:8791 -v "$PWD/recordings:/data" \
   -e OCM_PUBLIC_URL=https://rec.example.com \
   opencardmic
-docker logs opencardmic        # shows the pairing QR code
+docker exec -it opencardmic python3 /app/server.py qr --dir /data   # shows the pairing QR code
 ```
 
 or `docker compose up -d` with [docker-compose.yml](docker-compose.yml). The container runs as uid 10001; either `chown 10001 recordings` or set `user: "1000:1000"` in compose.

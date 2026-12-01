@@ -1279,8 +1279,12 @@ def main():
                 raise
     log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s, server_id=%s", VERSION, a.host,
              a.port, Config.dir, Config.ogg, Config.catalog.server_id)
-    print("\nScan this in the OpenCardMic app (Settings > Server > Scan QR code):\n", flush=True)
-    print(pairing_text(uri, a.qr_invert), flush=True)
+    if sys.stdout.isatty():
+        print("\nScan this in the OpenCardMic app (Settings > Server > Scan QR code):\n", flush=True)
+        print(pairing_text(uri, a.qr_invert), flush=True)
+    else:
+        log.info("pairing QR not logged (it contains the upload token); show it with: server.py qr --dir <dir> "
+                 "(Docker: docker exec -it <container> python3 /app/server.py qr --dir /data)")
     start_maintenance()
     try:
         srv.serve_forever()
