@@ -60,6 +60,8 @@ final class SyncController: ObservableObject {
     @Published var cleanup = CleanupSettings()
     @Published var diagnosticBusy = false
     var callMachine = CallRecordingMachine()
+    var callTracker = CallTracker()
+    var callMeta = CallMetaStore()
     var callTask: Task<Void, Never>?
     var limitTask: Task<Void, Never>?
     var callDirty = false
@@ -200,6 +202,7 @@ final class SyncController: ObservableObject {
 
         loadFeatureSettings()
         callMonitor.onChange = { [weak self] in
+            self?.trackCalls()
             self?.evaluateCallSoon()
         }
         callMonitor.onLog = { [weak self] message in
@@ -1395,9 +1398,14 @@ final class SyncController: ObservableObject {
             return
         }
         do {
-            let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size, sha256: sha)
+            let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size, sha256: sha,
+                                                   call: callMeta.info(for: id.key))
             switch result {
             case .stored, .exists:
+                if callMeta.info(for: id.key) != nil {
+                    callMeta.remove(key: id.key)
+                    saveCallMeta()
+                }
                 receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size, sha256: sha)
                 scheduleReceiptSave()
                 if inventory.complete(job) {

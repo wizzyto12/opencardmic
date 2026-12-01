@@ -30,6 +30,12 @@ extension SyncController {
         if let data = d.data(forKey: "call.app"),
            let app = try? JSONDecoder().decode(AppRecording.self, from: data) {
             callMachine = CallRecordingMachine(app: app)
+            callTracker.restore(app.call)
+        }
+        if let data = d.data(forKey: "call.meta"),
+           var store = try? JSONDecoder().decode(CallMetaStore.self, from: data) {
+            store.prune(now: Date())
+            callMeta = store
         }
     }
 
@@ -75,6 +81,27 @@ extension SyncController {
         }
     }
 
+    private func saveCallMeta() {
+        if let data = try? JSONEncoder().encode(callMeta) { defaults.set(data, forKey: "call.meta") }
+    }
+
+    /// Feeds the counted calls to the tracker and keeps the app-started recording's call info current.
+    func trackCalls() {
+        let ended = callTracker.observe(callMonitor.countedCalls, now: Date())
+        let before = callMachine.app?.call
+        callMachine.attachCall(ended ?? callTracker.current)
+        if callMachine.app?.call != before { saveCallApp() }
+    }
+
+    /// Moves the finished call info to the pending map, keyed like the uploaded file, before the recording is forgotten.
+    private func archiveCall(_ app: AppRecording?, now: Date = Date()) {
+        guard let app = app, let raw = app.filename, var info = app.call else { return }
+        let name = (raw as NSString).lastPathComponent
+        if info.callEndedAt == nil { info.callEndedAt = max(now, info.callStartedAt) }
+        callMeta.add(key: RecordingID(cardSerial: app.serial, name: name).key, info: info, now: now)
+        saveCallMeta()
+    }
+
     // MARK: persistent connection
 
     var persistentWanted: Bool {
@@ -118,10 +145,12 @@ extension SyncController {
 
     /// The device pushed `01 01 <state> <filename>` (its own 5 h cap, or any stop it announces on its own).
     func deviceStoppedRecording(_ reply: StartRecordReply) {
+        let snapshot = callMachine.app
         guard callMachine.deviceStopped(filename: reply.filename) else {
             log("Device stopped a recording that this app didn't start; leaving it alone")
             return
         }
+        archiveCall(snapshot)
         saveCallApp()
         updateLimitWatchdog()
         log("The device stopped the call recording on its own")
@@ -246,7 +275,7 @@ extension SyncController {
         let settings = callSettings
         let serial = callMachine.app?.serial ?? selectedSerial
         guard let card = pairedCards.first(where: { $0.serial == serial }) else {
-            if callMachine.app != nil { callMachine.finished(); saveCallApp() }
+            if callMachine.app != nil { archiveCall(callMachine.app); callMachine.finished(); saveCallApp() }
             return
         }
         let released = releasedSerials.contains(card.serial)
@@ -258,6 +287,7 @@ extension SyncController {
                                        limitExpired: expired)
             if a == .forget {
                 log("Call recording: released device left alone; it stops at its safety limit")
+                archiveCall(callMachine.app)
                 callMachine.finished()
                 saveCallApp()
             }
@@ -301,6 +331,7 @@ extension SyncController {
                 let reply = try await s.startRecording()
                 if let r = reply, r.ok {
                     callMachine.started(serial: card.serial, filename: r.filename, at: Date(), limitSec: settings.limitSec)
+                    callMachine.attachCall(callTracker.current)
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording started (limit \(settings.hours) h)")
@@ -313,6 +344,8 @@ extension SyncController {
             case .stop:
                 let verdict = try await s.stopRecording()
                 if verdict == .stopped {
+                    trackCalls()
+                    archiveCall(callMachine.app)
                     callMachine.finished()
                     saveCallApp()
                     updateLimitWatchdog()
@@ -325,6 +358,7 @@ extension SyncController {
                 }
             case .forget:
                 log("Call recording: the device is already idle")
+                archiveCall(callMachine.app)
                 callMachine.finished()
                 saveCallApp()
                 updateLimitWatchdog()

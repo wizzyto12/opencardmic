@@ -19,6 +19,7 @@ struct AppRecording: Codable, Equatable {
     var filename: String?
     var startedAt: Date
     var limitSec: Int? = nil
+    var call: CallInfo? = nil
 
     func deadline(fallbackLimitSec: Int) -> Date {
         return startedAt.addingTimeInterval(TimeInterval(limitSec ?? fallbackLimitSec))
@@ -155,6 +156,15 @@ struct CallRecordingMachine {
         app = nil
         starting = false
         return true
+    }
+
+    /// Attaches the call episode to the app-started recording. An episode that already ended is kept
+    /// (a later call may begin before the recording is stopped).
+    mutating func attachCall(_ info: CallInfo?) {
+        guard var a = app, let info = info else { return }
+        if let existing = a.call, existing.callEndedAt != nil { return }
+        a.call = info
+        app = a
     }
 
     mutating func startFailed() {

@@ -98,13 +98,15 @@ struct Uploader {
     }
 
     /// Cancelling the calling task cancels the request; that surfaces as `CancellationError`.
-    func upload(fileURL: URL, name: String, size: Int, sha256: String) async throws -> UploadResult {
+    func upload(fileURL: URL, name: String, size: Int, sha256: String,
+                call: CallInfo? = nil) async throws -> UploadResult {
         guard let digest = DigestHeader.value(sha256) else { throw SyncFailure("Invalid digest") }
         var req = URLRequest(url: try makeURL(["v1", "recordings", name], query: [("size", String(size))]))
         req.httpMethod = "PUT"
         req.timeoutInterval = 120
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(digest, forHTTPHeaderField: DigestHeader.name)
+        if let meta = call?.headerValue() { req.setValue(meta, forHTTPHeaderField: CallInfo.headerName) }
         authorize(&req)
         do {
             let (data, resp) = try await Uploader.session.upload(for: req, fromFile: fileURL, delegate: Uploader.originGuard)

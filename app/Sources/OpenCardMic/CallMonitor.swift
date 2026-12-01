@@ -13,11 +13,13 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
         observer.setDelegate(self, queue: DispatchQueue.main)
     }
 
-    var activeConnectedCount: Int {
+    var countedCalls: [CountedCall] {
         return observer.calls.filter {
             CallCounting.counts(outgoing: $0.isOutgoing, connected: $0.hasConnected, ended: $0.hasEnded)
-        }.count
+        }.map { CountedCall(id: $0.uuid.uuidString, outgoing: $0.isOutgoing) }
     }
+
+    var activeConnectedCount: Int { return countedCalls.count }
 
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         let line = "Call event: id \(call.uuid.uuidString.prefix(8)) outgoing \(call.isOutgoing) "
