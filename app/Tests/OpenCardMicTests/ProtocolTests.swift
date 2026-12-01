@@ -110,6 +110,13 @@ final class ProtocolTests: XCTestCase {
         let other = CardProtocol.decodeManufacturer(Array("ARP301163A39\r\n".utf8))
         XCTAssertEqual(other?.known, false)
 
+        let rebranded = CardProtocol.decodeManufacturer(Array("Kx7Q2mPaRP301010B0099999".utf8))
+        XCTAssertEqual(rebranded?.clientId, "Kx7Q2mPa")
+        XCTAssertEqual(rebranded?.known, true)
+
+        let shortSerial = CardProtocol.decodeManufacturer(Array("Kx7Q2mPaRP30".utf8))
+        XCTAssertEqual(shortSerial?.known, false)
+
         XCTAssertNil(CardProtocol.decodeManufacturer([0xFF, 0xFE, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]))
         XCTAssertNil(CardProtocol.decodeManufacturer([0x41, 0x42]))
     }

@@ -71,7 +71,13 @@ struct StorageInfo: Equatable, Codable {
 struct Advertised: Equatable {
     let clientId: String
     let serial: String
-    var known: Bool { CardProtocol.knownClientIds.contains(clientId) }
+    /// Rebranded cards on the same module may use their own 8-char clientId,
+    /// so any alphanumeric clientId with a serial is accepted, not only the known ones.
+    var known: Bool {
+        if CardProtocol.knownClientIds.contains(clientId) { return true }
+        let alnum = { (s: String) in !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } }
+        return clientId.count == 8 && alnum(clientId) && serial.count >= 8 && alnum(serial)
+    }
 }
 
 /// Pure protocol helpers (no CoreBluetooth). All frames are `[UInt8]`; parsers take
