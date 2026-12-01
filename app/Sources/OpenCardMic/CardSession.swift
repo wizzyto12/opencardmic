@@ -279,7 +279,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         discovered[peripheral.identifier] = peripheral
         let rssiValue = RSSI.intValue == 127 ? -127 : RSSI.intValue
         let hit = ScanHit(id: peripheral.identifier,
-                          name: name ?? "AI Note",
+                          name: name ?? "Recording device",
                           serial: serial,
                           rssi: rssiValue)
         if handler(hit) {
