@@ -1,0 +1,1 @@
+../../../app/Sources/OpenCardMic/SHA256.swift

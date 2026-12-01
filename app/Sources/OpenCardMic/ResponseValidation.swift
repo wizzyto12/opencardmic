@@ -10,6 +10,7 @@ enum UploadResult: Equatable {
     case serverError(Int)
     case failed(Int)
     case malformed
+    case digestMismatch
 }
 
 enum ServerError: Error, LocalizedError {
@@ -39,6 +40,8 @@ enum ResponseValidator {
             return object(body)?["status"] as? String == "exists" ? .exists : .malformed
         case 201:
             return object(body)?["status"] as? String == "stored" ? .stored : .malformed
+        case 400:
+            return object(body)?["error"] as? String == "digest_mismatch" ? .digestMismatch : .failed(400)
         case 401: return .unauthorized
         case 403: return .forbidden
         case 409: return .conflict
@@ -89,6 +92,7 @@ enum ResponseValidator {
         case .serverError(let code): return "Server error (HTTP \(code)); will retry"
         case .failed(let code): return "HTTP \(code)"
         case .malformed: return "Unexpected response from the server"
+        case .digestMismatch: return "The server received different bytes (digest mismatch); will retry"
         default: return nil
         }
     }

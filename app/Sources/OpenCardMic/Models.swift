@@ -21,6 +21,7 @@ struct CardMeta: Codable, Equatable {
     var firmware: String?
     var lastSeen: Date?
     var storage: StorageSnapshot?
+    var cleanupDeleted: Int?
 }
 
 struct Candidate: Identifiable, Equatable {

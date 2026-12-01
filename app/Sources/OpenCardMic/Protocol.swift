@@ -108,8 +108,11 @@ enum CardProtocol {
     // characteristic 6e400003, and nothing in the app writes to any other characteristic.
     //
     // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
+    // Opcodes 01/02 (record start, stop `02 00` only) are allowed only with scope `.recording`, used by the call
+    // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
+    // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. Everything else stays forbidden.
     @discardableResult
-    static func validate(_ frame: [UInt8]) throws -> [UInt8] {
+    static func validate(_ frame: [UInt8], scope: CommandScope = .read) throws -> [UInt8] {
         guard let op = frame.first else {
             throw ForbiddenCommand("empty command")
         }
@@ -132,6 +135,14 @@ enum CardProtocol {
             ok = payload.isEmpty
         case opStorage:
             ok = payload.isEmpty
+        case opStartRecord:
+            ok = scope == .recording && payload.count == 2
+                && RecordingLimit.isValidSeconds((Int(payload[0]) << 8) | Int(payload[1]))
+        case opRecordControl:
+            ok = scope == .recording && payload == [0x00]
+        case opDelete:
+            ok = scope == .cleanup && payload.count >= 2 && Int(payload[0]) == payload.count - 1
+                && RecordingFilename.isValid(String(decoding: payload.dropFirst(), as: UTF8.self))
         default:
             throw ForbiddenCommand(String(format: "opcode 0x%02X is not on the allowlist", Int(op)))
         }
