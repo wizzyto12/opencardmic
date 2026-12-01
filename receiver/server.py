@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""OpenCardMic server: receives .asr recordings from the OpenCardMic iPhone app
+and keeps them (plus a converted .ogg) in one folder.
+
+Single file, Python 3.9+ standard library only.
+
+  python3 server.py [--dir ./recordings] [--port 8791] [--public-url https://rec.example.com]
+  python3 server.py qr        # print the pairing QR code and exit
+
+See README.md for the API, pairing and HTTPS setup.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import hmac
+import html
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import sys
+import time
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlsplit
+
+VERSION = "1.0.0"
+API = 1
+
+NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
+MAX_BODY = 500 * 1024 * 1024
+CHUNK = 256 * 1024
+MAX_JSON = 4 * 1024 * 1024
+STATE_DIR = ".opencardmic"
+
+log = logging.getLogger("opencardmic")
+
+
+class Config:
+    dir = "./recordings"
+    token = ""
+    name = "OpenCardMic"
+    ogg = True
+
+
+# ===========================================================================
+# Raw card file -> Ogg Opus (pure Python).
+# ===========================================================================
+DEFAULT_PACKET_SIZE = 80
+INPUT_RATE = 16000
+VENDOR = b"wisdomnote"
+
+_FRAME_SAMPLES_48K = {
+    "silk": (480, 960, 1920, 2880),
+    "hybrid": (480, 960),
+    "celt": (120, 240, 480, 960),
+}
+
+
+def split_packets(data: bytes, packet_size: int = DEFAULT_PACKET_SIZE) -> tuple[list[bytes], bytes]:
+    """Return (full packets, leftover bytes shorter than packet_size)."""
+    if packet_size <= 0:
+        raise ValueError("packet_size must be positive")
+    n = len(data) // packet_size
+    packets = [data[i * packet_size:(i + 1) * packet_size] for i in range(n)]
+    return packets, data[n * packet_size:]
+
+
+@dataclass
+class Toc:
+    config: int
+    stereo: bool
+    code: int
+    frames: int
+    frame_samples_48k: int
+
+    @property
+    def samples_48k(self) -> int:
+        return self.frames * self.frame_samples_48k
+
+    @property
+    def mode(self) -> str:
+        return "silk" if self.config < 12 else "hybrid" if self.config < 16 else "celt"
+
+
+def parse_toc(packet: bytes) -> Toc:
+    if not packet:
+        raise ValueError("empty packet")
+    toc = packet[0]
+    config, stereo, code = toc >> 3, bool((toc >> 2) & 1), toc & 3
+    mode = "silk" if config < 12 else "hybrid" if config < 16 else "celt"
+    fs = _FRAME_SAMPLES_48K[mode][config % 4 if mode != "hybrid" else config % 2]
+    if code == 0:
+        frames = 1
+    elif code in (1, 2):
+        frames = 2
+    else:
+        if len(packet) < 2:
+            raise ValueError("code-3 packet without frame count byte")
+        frames = packet[1] & 0x3F
+    return Toc(config, stereo, code, frames, fs)
+
+
+def packet_samples_48k(packet: bytes) -> int:
+    n = parse_toc(packet).samples_48k
+    if n <= 0 or n > 5760:
+        raise ValueError(f"invalid packet duration {n} samples")
+    return n
+
+
+def _make_crc_table() -> list[int]:
+    table = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            r = ((r << 1) ^ 0x04C11DB7) if r & 0x80000000 else (r << 1)
+            r &= 0xFFFFFFFF
+        table.append(r)
+    return table
+
+
+_CRC = _make_crc_table()
+
+
+def ogg_crc(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _CRC[((crc >> 24) & 0xFF) ^ b]
+    return crc
+
+
+def _lacing(length: int) -> bytes:
+    return bytes([255] * (length // 255) + [length % 255])
+
+
+def ogg_page(serial: int, seq: int, granule: int, flags: int, packets: list[bytes]) -> bytes:
+    segs = b"".join(_lacing(len(p)) for p in packets)
+    if len(segs) > 255:
+        raise ValueError("too many segments for one Ogg page")
+    header = (b"OggS" + bytes([0, flags]) + struct.pack("<qIII", granule, serial, seq, 0)
+              + bytes([len(segs)]) + segs)
+    body = b"".join(packets)
+    crc = ogg_crc(header + body)
+    return header[:22] + struct.pack("<I", crc) + header[26:] + body
+
+
+def opus_head(channels: int, pre_skip: int = 0, input_rate: int = INPUT_RATE) -> bytes:
+    return b"OpusHead" + struct.pack("<BBHIhB", 1, channels, pre_skip, input_rate, 0, 0)
+
+
+def opus_tags(vendor: bytes = VENDOR) -> bytes:
+    return b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", 0)
+
+
+def build_ogg_opus(packets: list[bytes], *, serial: int = 0x57444E54, pre_skip: int = 0,
+                   max_packets_per_page: int = 50) -> bytes:
+    """Build a complete Ogg Opus stream. Channels come from the first packet's TOC."""
+    channels = 2 if packets and parse_toc(packets[0]).stereo else 1
+    out = [ogg_page(serial, 0, 0, 0x02, [opus_head(channels, pre_skip)]),
+           ogg_page(serial, 1, 0, 0x00, [opus_tags()])]
+    seq, granule = 2, 0
+    groups: list[list[bytes]] = []
+    cur: list[bytes] = []
+    segs = 0
+    for p in packets:
+        need = len(p) // 255 + 1
+        if cur and (len(cur) >= max_packets_per_page or segs + need > 255):
+            groups.append(cur)
+            cur, segs = [], 0
+        cur.append(p)
+        segs += need
+    if cur or not groups:
+        groups.append(cur)
+    for i, grp in enumerate(groups):
+        granule += sum(packet_samples_48k(p) for p in grp)
+        flags = 0x04 if i == len(groups) - 1 else 0x00
+        out.append(ogg_page(serial, seq, granule, flags, grp))
+        seq += 1
+    return b"".join(out)
+
+
+def raw_to_ogg(raw: bytes, packet_size: int = DEFAULT_PACKET_SIZE) -> tuple[bytes, int, int]:
+    """Return (ogg bytes, packet count, leftover byte count)."""
+    packets, leftover = split_packets(raw, packet_size)
+    return build_ogg_opus(packets), len(packets), len(leftover)
+
+
+def convert_file_to_ogg(src: str, dst: str) -> tuple[int, int]:
+    with open(src, "rb") as f:
+        raw = f.read()
+    ogg, n, left = raw_to_ogg(raw)
+    tmp = dst + ".part"
+    with open(tmp, "wb") as f:
+        f.write(ogg)
+    os.replace(tmp, dst)
+    return n, left
+
+
+# ===========================================================================
+# Minimal QR code encoder (byte mode, ECC L/M, versions 1-10).
+# ===========================================================================
+# (ec codewords per block, [(block count, data codewords per block), ...])
+_QR_BLOCKS = {
+    "L": {1: (7, [(1, 19)]), 2: (10, [(1, 34)]), 3: (15, [(1, 55)]), 4: (20, [(1, 80)]),
+          5: (26, [(1, 108)]), 6: (18, [(2, 68)]), 7: (20, [(2, 78)]), 8: (24, [(2, 97)]),
+          9: (30, [(2, 116)]), 10: (18, [(2, 68), (2, 69)])},
+    "M": {1: (10, [(1, 16)]), 2: (16, [(1, 28)]), 3: (26, [(1, 44)]), 4: (18, [(2, 32)]),
+          5: (24, [(2, 43)]), 6: (16, [(4, 27)]), 7: (18, [(4, 31)]), 8: (22, [(2, 38), (2, 39)]),
+          9: (22, [(3, 36), (2, 37)]), 10: (26, [(4, 43), (1, 44)])},
+}
+_QR_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+             7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50]}
+_QR_FORMAT_BITS = {"L": 1, "M": 0}
+
+
+def _gf_mul(x: int, y: int) -> int:
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z & 0xFF
+
+
+def _rs_divisor(degree: int) -> list[int]:
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 2)
+    return result
+
+
+def _rs_remainder(data: list[int], divisor: list[int]) -> list[int]:
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def _qr_capacity(ecl: str, version: int) -> int:
+    ec, groups = _QR_BLOCKS[ecl][version]
+    return sum(n * d for n, d in groups)
+
+
+def _qr_codewords(data: bytes, version: int, ecl: str) -> list[int]:
+    cap = _qr_capacity(ecl, version)
+    bits: list[int] = []
+
+    def put(val: int, n: int) -> None:
+        bits.extend((val >> i) & 1 for i in range(n - 1, -1, -1))
+
+    put(0b0100, 4)
+    put(len(data), 8 if version < 10 else 16)
+    for b in data:
+        put(b, 8)
+    put(0, min(4, cap * 8 - len(bits)))
+    put(0, -len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(words) < cap:
+        words.append(pad)
+        pad ^= 0xEC ^ 0x11
+    ec_len, groups = _QR_BLOCKS[ecl][version]
+    divisor = _rs_divisor(ec_len)
+    blocks, ecs, pos = [], [], 0
+    for n, d in groups:
+        for _ in range(n):
+            blk = words[pos:pos + d]
+            pos += d
+            blocks.append(blk)
+            ecs.append(_rs_remainder(blk, divisor))
+    out = []
+    for i in range(max(len(b) for b in blocks)):
+        for b in blocks:
+            if i < len(b):
+                out.append(b[i])
+    for i in range(ec_len):
+        for e in ecs:
+            out.append(e[i])
+    return out
+
+
+class _QR:
+    def __init__(self, version: int, ecl: str, codewords: list[int]):
+        self.version, self.ecl = version, ecl
+        self.size = size = version * 4 + 17
+        self.m = [[False] * size for _ in range(size)]
+        self.fn = [[False] * size for _ in range(size)]
+        self._draw_function_patterns()
+        self._draw_codewords(codewords)
+        best, best_mask = None, 0
+        for mask in range(8):
+            self._apply_mask(mask)
+            self._draw_format(mask)
+            score = self._penalty()
+            if best is None or score < best:
+                best, best_mask = score, mask
+            self._apply_mask(mask)  # undo (xor)
+        self._apply_mask(best_mask)
+        self._draw_format(best_mask)
+
+    def _set(self, x: int, y: int, dark: bool) -> None:
+        self.m[y][x] = dark
+        self.fn[y][x] = True
+
+    def _draw_function_patterns(self) -> None:
+        s = self.size
+        for i in range(s):
+            self._set(6, i, i % 2 == 0)
+            self._set(i, 6, i % 2 == 0)
+        for cx, cy in ((3, 3), (s - 4, 3), (3, s - 4)):
+            for dy in range(-4, 5):
+                for dx in range(-4, 5):
+                    x, y = cx + dx, cy + dy
+                    if 0 <= x < s and 0 <= y < s:
+                        self._set(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+        pos = _QR_ALIGN[self.version]
+        n = len(pos)
+        for i in range(n):
+            for j in range(n):
+                if (i == 0 and j == 0) or (i == 0 and j == n - 1) or (i == n - 1 and j == 0):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        self._set(pos[i] + dx, pos[j] + dy, max(abs(dx), abs(dy)) != 1)
+        self._draw_format(0)
+        if self.version >= 7:
+            rem = self.version
+            for _ in range(12):
+                rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+            bits = self.version << 12 | rem
+            for i in range(18):
+                b = (bits >> i) & 1 == 1
+                a, c = s - 11 + i % 3, i // 3
+                self._set(a, c, b)
+                self._set(c, a, b)
+
+    def _draw_format(self, mask: int) -> None:
+        s = self.size
+        data = _QR_FORMAT_BITS[self.ecl] << 3 | mask
+        rem = data
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        bits = (data << 10 | rem) ^ 0x5412
+
+        def bit(i: int) -> bool:
+            return (bits >> i) & 1 == 1
+
+        for i in range(6):
+            self._set(8, i, bit(i))
+        self._set(8, 7, bit(6))
+        self._set(8, 8, bit(7))
+        self._set(7, 8, bit(8))
+        for i in range(9, 15):
+            self._set(14 - i, 8, bit(i))
+        for i in range(8):
+            self._set(s - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            self._set(8, s - 15 + i, bit(i))
+        self._set(8, s - 8, True)
+
+    def _draw_codewords(self, data: list[int]) -> None:
+        s, i = self.size, 0
+        total = len(data) * 8
+        for right in range(s - 1, 0, -2):
+            if right == 6:
+                right = 5
+            for vert in range(s):
+                for j in range(2):
+                    x = right - j
+                    upward = ((right + 1) & 2) == 0
+                    y = s - 1 - vert if upward else vert
+                    if not self.fn[y][x] and i < total:
+                        self.m[y][x] = (data[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                        i += 1
+
+    def _apply_mask(self, mask: int) -> None:
+        for y in range(self.size):
+            for x in range(self.size):
+                if self.fn[y][x]:
+                    continue
+                if mask == 0: inv = (x + y) % 2 == 0
+                elif mask == 1: inv = y % 2 == 0
+                elif mask == 2: inv = x % 3 == 0
+                elif mask == 3: inv = (x + y) % 3 == 0
+                elif mask == 4: inv = (x // 3 + y // 2) % 2 == 0
+                elif mask == 5: inv = x * y % 2 + x * y % 3 == 0
+                elif mask == 6: inv = (x * y % 2 + x * y % 3) % 2 == 0
+                else: inv = ((x + y) % 2 + x * y % 3) % 2 == 0
+                if inv:
+                    self.m[y][x] = not self.m[y][x]
+
+    def _penalty(self) -> int:
+        s, m = self.size, self.m
+        score = 0
+        lines = [row for row in m] + [[m[y][x] for y in range(s)] for x in range(s)]
+        pat_a = [True, False, True, True, True, False, True, False, False, False, False]
+        pat_b = pat_a[::-1]
+        for line in lines:
+            run = 1
+            for i in range(1, s):
+                if line[i] == line[i - 1]:
+                    run += 1
+                else:
+                    if run >= 5:
+                        score += run - 2
+                    run = 1
+            if run >= 5:
+                score += run - 2
+            for i in range(s - 10):
+                seg = line[i:i + 11]
+                if seg == pat_a or seg == pat_b:
+                    score += 40
+        for y in range(s - 1):
+            for x in range(s - 1):
+                if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                    score += 3
+        dark = sum(sum(row) for row in m)
+        k = (abs(dark * 20 - s * s * 10) + s * s - 1) // (s * s) - 1
+        return score + max(k, 0) * 10
+
+
+def qr_encode(text: str) -> list[list[bool]]:
+    """Return the QR module matrix (True = dark), without quiet zone."""
+    data = text.encode("utf-8")
+    for ecl in ("M", "L"):
+        for version in range(1, 11):
+            need = 4 + (8 if version < 10 else 16) + 8 * len(data)
+            if need <= _qr_capacity(ecl, version) * 8:
+                return _QR(version, ecl, _qr_codewords(data, version, ecl)).m
+    raise ValueError("text too long for the built-in QR encoder (max ~270 bytes)")
+
+
+def qr_terminal(matrix: list[list[bool]], invert: bool = False) -> str:
+    """Render with Unicode half blocks and a 4-module quiet zone.
+
+    Default suits a dark terminal: light modules are drawn filled, dark modules
+    are left as terminal background. invert=True suits a light terminal.
+    """
+    q = 4
+    n = len(matrix) + 2 * q
+
+    def dark(x: int, y: int) -> bool:
+        x, y = x - q, y - q
+        return 0 <= x < len(matrix) and 0 <= y < len(matrix) and matrix[y][x]
+
+    def filled(x: int, y: int) -> bool:
+        return dark(x, y) if invert else not dark(x, y)
+
+    rows = []
+    for y in range(0, n, 2):
+        line = []
+        for x in range(n):
+            top, bot = filled(x, y), filled(x, y + 1)
+            line.append("█" if top and bot else "▀" if top else "▄" if bot else " ")
+        rows.append("".join(line))
+    return "\n".join(rows)
+
+
+def qr_svg(matrix: list[list[bool]]) -> str:
+    q, n = 4, len(matrix)
+    total = n + 2 * q
+    d = "".join(f"M{x + q},{y + q}h1v1h-1z" for y in range(n) for x in range(n) if matrix[y][x])
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" '
+            f'shape-rendering="crispEdges"><rect width="{total}" height="{total}" fill="#fff"/>'
+            f'<path d="{d}" fill="#000"/></svg>')
+
+
+# ===========================================================================
+# Config / pairing helpers
+# ===========================================================================
+def setup_uri(public_url: str, token: str, name: str) -> str:
+    return (f"opencardmic://setup?url={quote(public_url, safe='')}"
+            f"&token={quote(token, safe='')}&name={quote(name, safe='')}")
+
+
+def load_or_create_token(directory: str) -> str:
+    state = os.path.join(directory, STATE_DIR)
+    path = os.path.join(state, "token")
+    os.makedirs(state, exist_ok=True)
+    try:
+        with open(path) as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except FileNotFoundError:
+        pass
+    tok = secrets.token_urlsafe(24)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(path, 0o600)
+    log.info("generated a new token, stored in %s", path)
+    return tok
+
+
+def guess_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))  # UDP connect sends nothing
+        ip = s.getsockname()[0]
+        s.close()
+        if not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def resolve_public_url(public_url: str | None, host: str, port: int) -> str:
+    if public_url:
+        return public_url.rstrip("/")
+    ip = host if host not in ("0.0.0.0", "::", "") else guess_ip()
+    url = f"http://{ip}:{port}"
+    log.warning("no --public-url given; guessing %s. Set --public-url (OCM_PUBLIC_URL) to the "
+                "address your phone can reach, ideally an https:// one.", url)
+    return url
+
+
+PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "x-forwarded-host")
+
+
+def is_local_request(client_ip: str, headers) -> bool:
+    """True only for a direct loopback connection (not via a local reverse proxy)."""
+    try:
+        if not ipaddress.ip_address(client_ip.split("%")[0]).is_loopback:
+            return False
+    except ValueError:
+        return False
+    return not any(headers.get(h) for h in PROXY_HEADERS)
+
+
+def pairing_text(uri: str, invert: bool) -> str:
+    return f"{qr_terminal(qr_encode(uri), invert)}\n\nSetup URI:\n{uri}\n"
+
+
+# ===========================================================================
+# Storage helpers
+# ===========================================================================
+def file_size(path):
+    try:
+        return os.stat(path).st_size
+    except FileNotFoundError:
+        return None
+
+
+def ogg_ok(path):
+    return bool(file_size(path))
+
+
+def ensure_ogg(asr_path):
+    """Return (ogg_ok, error_or_None)."""
+    if not Config.ogg:
+        return False, None
+    ogg_path = asr_path[:-4] + ".ogg"
+    if ogg_ok(ogg_path):
+        return True, None
+    try:
+        convert_file_to_ogg(asr_path, ogg_path)
+        return True, None
+    except Exception as e:  # asr stays safe
+        log.exception("ogg conversion failed for %s", os.path.basename(asr_path))
+        try:
+            os.unlink(ogg_path + ".part")
+        except OSError:
+            pass
+        return False, f"{type(e).__name__}: {e}"
+
+
+# ===========================================================================
+# HTTP
+# ===========================================================================
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "opencardmic"
+
+    def log_message(self, fmt, *args):  # silence default access log
+        pass
+
+    def _send(self, code, obj, close=False):
+        body = json.dumps(obj).encode()
+        self._send_raw(code, "application/json", body, close)
+
+    def _send_raw(self, code, ctype, body, close=False):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(body)
+        self._status = code
+
+    def _done(self, name, size, t0):
+        log.info("%s %s name=%s size=%s -> %s in %.2fs", self.command,
+                 urlsplit(self.path).path, name, size, getattr(self, "_status", "?"),
+                 time.monotonic() - t0)
+
+    def _drain(self, remaining):
+        while remaining > 0:
+            b = self.rfile.read(min(CHUNK, remaining))
+            if not b:
+                self.close_connection = True
+                return
+            remaining -= len(b)
+
+    def _authed(self) -> bool:
+        h = self.headers.get("Authorization", "")
+        if h[:7].lower() != "bearer ":
+            return False
+        return hmac.compare_digest(h[7:].strip().encode(), Config.token.encode())
+
+    def _require_auth(self, t0) -> bool:
+        if self._authed():
+            return True
+        self._send(401, {"error": "unauthorized"}, close=True)
+        self._done("-", "-", t0)
+        return False
+
+    def do_GET(self):
+        t0 = time.monotonic()
+        parts = urlsplit(self.path)
+        path = parts.path
+        if path == "/v1/ping":
+            self._send(200, {"ok": True, "app": "opencardmic", "api": API})
+        elif path == "/setup":
+            self._setup(parts)
+        elif path == "/v1/health":
+            if not self._require_auth(t0):
+                return
+            try:
+                free = shutil.disk_usage(Config.dir).free
+            except OSError:
+                free = 0
+            self._send(200, {"ok": True, "api": API, "name": Config.name, "version": VERSION,
+                             "dir_writable": os.path.isdir(Config.dir) and os.access(Config.dir, os.W_OK),
+                             "free_bytes": free})
+        elif path == "/v1/missing" or path.startswith("/v1/recordings/"):
+            if not self._require_auth(t0):
+                return
+            self._send(405, {"error": "method not allowed"})
+        else:
+            self._send(404, {"error": "not found"})
+        self._done("-", "-", t0)
+
+    def _setup(self, parts):
+        tok = parse_qs(parts.query).get("token", [""])[0]
+        ok = is_local_request(self.client_address[0], self.headers) or (
+            bool(tok) and hmac.compare_digest(tok.encode(), Config.token.encode()))
+        if not ok:
+            return self._send(404, {"error": "not found"})
+        uri = setup_uri(Config.public_url, Config.token, Config.name)
+        svg = qr_svg(qr_encode(uri))
+        page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>OpenCardMic setup</title>"
+                "<body style='font-family:sans-serif;max-width:28rem;margin:2rem auto;padding:0 1rem'>"
+                f"<h1>OpenCardMic: {html.escape(Config.name)}</h1>"
+                "<p>In the app choose <b>Scan QR code</b>.</p>"
+                f"<div style='width:20rem;max-width:100%'>{svg}</div>"
+                f"<p style='word-break:break-all'><code>{html.escape(uri)}</code></p>")
+        self._send_raw(200, "text/html; charset=utf-8", page.encode())
+
+    def do_POST(self):
+        t0 = time.monotonic()
+        path = urlsplit(self.path).path
+        if path != "/v1/missing":
+            self._send(405 if path.startswith("/v1/recordings/") else 404,
+                       {"error": "not found"}, close=True)
+            return self._done("-", "-", t0)
+        if not self._require_auth(t0):
+            return
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._send(400, {"error": "Content-Length required"}, close=True)
+            return self._done("-", "-", t0)
+        if n < 0 or n > MAX_JSON:
+            self._send(413, {"error": "body too large"}, close=True)
+            return self._done("-", "-", t0)
+        raw = self.rfile.read(n)
+        try:
+            files = json.loads(raw)["files"]
+            if not isinstance(files, list):
+                raise ValueError
+        except Exception:
+            self._send(400, {"error": "expected {\"files\":[{name,size},...]}"})
+            return self._done("-", "-", t0)
+        missing = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            name, size = f.get("name"), f.get("size")
+            if not isinstance(name, str) or not NAME_RE.match(name):
+                continue
+            if file_size(os.path.join(Config.dir, name)) != size:
+                missing.append(name)
+        self._send(200, {"missing": missing})
+        self._done(f"{len(files)} files", f"{len(missing)} missing", t0)
+
+    def do_PUT(self):
+        t0 = time.monotonic()
+        parts = urlsplit(self.path)
+        prefix = "/v1/recordings/"
+        if not parts.path.startswith(prefix):
+            self._send(404, {"error": "not found"}, close=True)
+            return self._done("-", "-", t0)
+        if not self._require_auth(t0):
+            return
+        name = parts.path[len(prefix):]
+        size = None
+        tmp = None
+        try:
+            if not NAME_RE.match(name):
+                return self._send(400, {"error": "bad name"}, close=True)
+            try:
+                size = int(parse_qs(parts.query).get("size", [""])[0])
+                clen = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._send(400, {"error": "size query and Content-Length required"}, close=True)
+            if size <= 0 or clen != size:
+                return self._send(400, {"error": "size must be > 0 and equal Content-Length"}, close=True)
+            if size > MAX_BODY:
+                return self._send(413, {"error": "too large"}, close=True)
+
+            final = os.path.join(Config.dir, name)
+            local = file_size(final)
+            if local is not None and local != size:
+                self._drain(size)
+                return self._send(409, {"status": "conflict", "local_size": local})
+            if local == size:
+                self._drain(size)
+                ensure_ogg(final)
+                return self._send(200, {"status": "exists"})
+
+            tmp = os.path.join(Config.dir, f"{name}.upload-{secrets.token_hex(6)}.part")
+            got = 0
+            with open(tmp, "wb") as f:
+                while got < size:
+                    b = self.rfile.read(min(CHUNK, size - got))
+                    if not b:
+                        break
+                    f.write(b)
+                    got += len(b)
+                f.flush()
+                os.fsync(f.fileno())
+            if got != size:
+                self.close_connection = True
+                return self._send(400, {"error": "short body", "received": got}, close=True)
+            if file_size(final) == size:
+                ensure_ogg(final)
+                return self._send(200, {"status": "exists"})
+            if file_size(final) is not None:
+                return self._send(409, {"status": "conflict", "local_size": file_size(final)})
+            os.replace(tmp, final)
+            tmp = None
+            ok, err = ensure_ogg(final)
+            resp = {"status": "stored", "ogg": ok}
+            if err:
+                resp["ogg_error"] = err
+            self._send(201, resp)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
+            self._status = "client-error"
+            self.close_connection = True
+            log.warning("client error on %s: %s", name, e)
+        except Exception:
+            log.exception("upload failed for %s", name)
+            try:
+                self._send(500, {"error": "internal error"}, close=True)
+            except Exception:
+                self.close_connection = True
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            self._done(name, size, t0)
+
+    def do_DELETE(self):
+        self._send(405, {"error": "method not allowed"}, close=True)
+
+    do_PATCH = do_DELETE
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            log.info("client %s closed the connection: %s", client_address[0], exc)
+            return
+        super().handle_error(request, client_address)
+
+
+def env_bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", choices=["serve", "qr"], default="serve",
+                    help="serve (default) or qr: print the pairing QR code and exit")
+    ap.add_argument("--host", default=os.environ.get("OCM_HOST", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("OCM_PORT", "8791")))
+    ap.add_argument("--dir", default=os.environ.get("OCM_DIR", "./recordings"))
+    ap.add_argument("--token", default=os.environ.get("OCM_TOKEN"),
+                    help="secret token (default: generated once and stored in <dir>/.opencardmic/token)")
+    ap.add_argument("--public-url", default=os.environ.get("OCM_PUBLIC_URL"),
+                    help="URL the phone uses to reach this server")
+    ap.add_argument("--name", default=os.environ.get("OCM_NAME") or socket.gethostname())
+    ap.add_argument("--no-ogg", action="store_true", default=not env_bool("OCM_OGG", True),
+                    help="do not convert recordings to .ogg (env OCM_OGG=0)")
+    ap.add_argument("--qr-invert", action="store_true",
+                    help="terminal QR for light-background terminals")
+    a = ap.parse_args()
+
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    Config.dir = os.path.abspath(a.dir)
+    Config.name = a.name
+    Config.ogg = not a.no_ogg
+    os.makedirs(Config.dir, exist_ok=True)
+    Config.token = a.token or load_or_create_token(Config.dir)
+    Config.public_url = resolve_public_url(a.public_url, a.host, a.port)
+    uri = setup_uri(Config.public_url, Config.token, Config.name)
+
+    if a.command == "qr":
+        print(pairing_text(uri, a.qr_invert))
+        return
+
+    while True:
+        try:
+            srv = Server((a.host, a.port), Handler)
+            break
+        except OSError as e:
+            if e.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.ENODEV):
+                log.warning("cannot bind %s:%d (%s); retrying in 5s", a.host, a.port, e)
+                time.sleep(5)
+            else:
+                raise
+    log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s", VERSION, a.host, a.port,
+             Config.dir, Config.ogg)
+    print("\nScan this in the OpenCardMic app (Settings > Server > Scan QR code):\n", flush=True)
+    print(pairing_text(uri, a.qr_invert), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+Config.public_url = ""
+
+if __name__ == "__main__":
+    main()

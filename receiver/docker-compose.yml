@@ -1,0 +1,13 @@
+services:
+  opencardmic:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8791:8791"
+    environment:
+      OCM_PUBLIC_URL: "https://rec.example.com"   # what the phone connects to
+      # OCM_TOKEN: "choose-a-long-random-secret"   # optional; otherwise generated in ./recordings/.opencardmic/token
+      OCM_NAME: "My recorder"
+    volumes:
+      - ./recordings:/data
+    # user: "1000:1000"   # uncomment to write files as your own user

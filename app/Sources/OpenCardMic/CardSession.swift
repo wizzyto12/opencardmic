@@ -7,15 +7,19 @@ struct SyncFailure: Error, LocalizedError {
     var errorDescription: String? { return message }
 }
 
-struct FoundCard {
+/// One advertisement seen while scanning. `serial` is set only when the manufacturer data decodes to a
+/// known client id AND carries a valid serial; a name alone never produces a serial.
+struct ScanHit {
     let id: UUID
     let name: String
-    let serial: String
+    let serial: String?
+    let rssi: Int
 }
 
 @MainActor
 final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private let logger: @MainActor (String) -> Void
+    private let onState: @MainActor (CBManagerState) -> Void
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
@@ -27,12 +31,11 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var terminalError: Error?
     private var seenAdvertised = Set<UUID>()
 
-    private var scanCont: CheckedContinuation<CBPeripheral?, Never>?
+    private var scanCont: CheckedContinuation<UUID?, Never>?
     private var scanToken = 0
-    private var scanPreferred: UUID?
-    private var scanFallback: CBPeripheral?
     private var scanSeen = 0
-    private var foundInfo: [UUID: FoundCard] = [:]
+    private var scanHandler: (@MainActor (ScanHit) -> Bool)?
+    private var discovered: [UUID: CBPeripheral] = [:]
 
     private var queues: [UInt8: [[UInt8]]] = [:]
     private var waiters: [UInt8: (id: Int, cont: CheckedContinuation<[UInt8]?, Never>)] = [:]
@@ -42,9 +45,52 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var liveBytes = 0
     private var logBytes = 0
 
-    init(log: @escaping @MainActor (String) -> Void) {
+    init(log: @escaping @MainActor (String) -> Void,
+         onState: @escaping @MainActor (CBManagerState) -> Void) {
         self.logger = log
+        self.onState = onState
         super.init()
+    }
+
+    var hasManager: Bool { return central != nil }
+    var managerState: CBManagerState? { return central?.state }
+
+    /// Creates the CBCentralManager (this is what triggers the Bluetooth permission prompt).
+    func startManager() {
+        if central == nil {
+            central = CBCentralManager(delegate: self, queue: DispatchQueue.main, options: nil)
+        }
+    }
+
+    /// Clears everything that belongs to a previous operation (the manager is kept).
+    func resetForNewOperation() {
+        terminalError = nil
+        stepToken += 1
+        if let k = stepCont {
+            stepCont = nil
+            k.resume(throwing: SyncFailure("Прекъснато"))
+        }
+        failAllWaiters()
+        queues = [:]
+        fileSink = nil
+        chars = [:]
+        peripheral = nil
+        disconnected = false
+        finishScan(nil)
+    }
+
+    /// Stops a running scan; `scan` then returns nil.
+    func cancelScan() {
+        finishScan(nil)
+    }
+
+    /// Chooses the peripheral (seen in the last scan) that `connectAndOpen` will use.
+    func select(_ id: UUID) throws {
+        guard let p = discovered[id] else {
+            throw SyncFailure("Картата вече не е в обхват")
+        }
+        peripheral = p
+        p.delegate = self
     }
 
     private func log(_ s: String) {
@@ -131,50 +177,60 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     // MARK: Bluetooth power
 
-    private func ensurePoweredOn() async throws {
-        if central == nil {
-            try await step("Bluetooth", timeout: 8) {
-                self.central = CBCentralManager(delegate: self, queue: DispatchQueue.main, options: nil)
-            }
-            return
+    func ensurePoweredOn() async throws {
+        startManager()
+        guard let c = central else {
+            throw SyncFailure("Bluetooth не е наличен")
         }
-        if central?.state != .poweredOn {
-            throw SyncFailure("Bluetooth не е включен")
+        switch c.state {
+        case .poweredOn:
+            return
+        case .unknown, .resetting:
+            try await step("Bluetooth", timeout: 8) {}
+        case .poweredOff:
+            throw SyncFailure("Bluetooth е изключен")
+        case .unauthorized:
+            throw SyncFailure("Няма разрешение за Bluetooth (Настройки → OpenCardMic)")
+        case .unsupported:
+            throw SyncFailure("Bluetooth LE не се поддържа")
+        @unknown default:
+            throw SyncFailure("Bluetooth не е готов")
         }
     }
 
     // MARK: scan
 
-    func findCard(preferred: UUID?, timeout: Double = 10) async throws -> FoundCard? {
+    /// Scans until `onHit` returns true (the matching peripheral's id is returned), the timeout passes,
+    /// or `cancelScan` is called (both return nil). Every discovered peripheral is retained for `select`.
+    func scan(timeout: Double, onHit: @escaping @MainActor (ScanHit) -> Bool) async throws -> UUID? {
         try await ensurePoweredOn()
-        scanPreferred = preferred
-        scanFallback = nil
+        finishScan(nil)
+        scanHandler = onHit
         scanSeen = 0
         seenAdvertised = []
+        discovered = [:]
         scanToken += 1
         let token = scanToken
-        let found: CBPeripheral? = await withCheckedContinuation { (c: CheckedContinuation<CBPeripheral?, Never>) in
+        let found: UUID? = await withCheckedContinuation { (c: CheckedContinuation<UUID?, Never>) in
             self.scanCont = c
             self.central?.scanForPeripherals(withServices: nil,
                                              options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard let self = self, self.scanToken == token else { return }
-                self.finishScan(self.scanFallback)
+                self.finishScan(nil)
             }
         }
+        scanHandler = nil
         log("Сканиране приключи, видени устройства: \(scanSeen)")
-        guard let p = found else { return nil }
-        peripheral = p
-        p.delegate = self
-        return foundInfo[p.identifier]
+        return found
     }
 
-    private func finishScan(_ p: CBPeripheral?) {
+    private func finishScan(_ id: UUID?) {
         guard let c = scanCont else { return }
         scanCont = nil
         central?.stopScan()
-        c.resume(returning: p)
+        c.resume(returning: id)
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -191,25 +247,22 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             let hex = mdData.map { CardProtocol.hex([UInt8]($0.prefix(40))) } ?? "—"
             log("Реклама: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
         }
-        var matched = false
-        var serial = ""
-        if let md = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+        guard scanCont != nil, let handler = scanHandler else { return }
+        var serial: String? = nil
+        if let md = mdData,
            let adv = CardProtocol.decodeManufacturer([UInt8](md)),
            adv.known {
-            matched = true
-            serial = adv.serial
+            serial = CardMatcher.normalizeSerial(adv.serial)
         }
-        if let n = name, n.hasPrefix("AI Note") {
-            matched = true
-        }
-        if !matched { return }
-        let card = FoundCard(id: peripheral.identifier, name: name ?? "AI Note", serial: serial)
-        foundInfo[peripheral.identifier] = card
-        log("Намерена карта \(card.name) SN \(serial) rssi \(RSSI) id \(peripheral.identifier.uuidString)")
-        if scanPreferred == nil || scanPreferred == peripheral.identifier {
-            finishScan(peripheral)
-        } else if scanFallback == nil {
-            scanFallback = peripheral
+        discovered[peripheral.identifier] = peripheral
+        let rssiValue = RSSI.intValue == 127 ? -127 : RSSI.intValue
+        let hit = ScanHit(id: peripheral.identifier,
+                          name: name ?? "AI Note",
+                          serial: serial,
+                          rssi: rssiValue)
+        if handler(hit) {
+            log("Избрано устройство \(hit.name) SN \(serial ?? "—") rssi \(rssiValue) id \(peripheral.identifier.uuidString)")
+            finishScan(peripheral.identifier)
         }
     }
 
@@ -516,6 +569,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     // MARK: CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        onState(central.state)
         switch central.state {
         case .poweredOn:
             completeStep(.success(()))

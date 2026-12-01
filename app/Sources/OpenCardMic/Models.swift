@@ -1,0 +1,243 @@
+import Foundation
+import AVFoundation
+
+// MARK: cards
+
+struct PairedCard: Codable, Identifiable, Equatable, Hashable {
+    var serial: String
+    var name: String
+    var peripheralUUID: UUID
+    var id: String { return serial }
+}
+
+/// Last values read from a card; never live data.
+struct CardMeta: Codable, Equatable {
+    var battery: Int?
+    var charging: Bool?
+    var firmware: String?
+    var lastSeen: Date?
+}
+
+struct Candidate: Identifiable, Equatable {
+    let serial: String
+    let name: String
+    let peripheralUUID: UUID
+    let rssi: Int
+    var id: String { return serial }
+}
+
+enum AddPhase: Equatable {
+    case scanning
+    case candidates([Candidate])
+    case connecting
+    case noneFound
+    case error(String)
+}
+
+enum BluetoothStatus: Equatable {
+    case notStarted
+    case preparing
+    case ready
+    case off
+    case denied
+    case unsupported
+}
+
+enum HomeState: Equatable {
+    case noCard
+    case adding(AddPhase)
+    case bluetoothOff
+    case bluetoothDenied
+    case bluetoothUnsupported
+    case preparing
+    case cardMissing(String)
+    case idle
+    case syncing
+}
+
+enum RunMode: Equatable {
+    case sync
+    case uploadsOnly
+}
+
+enum CardMatch: Equatable {
+    case exact
+    case exactNewUUID
+    case uuidFallback
+    case noMatch
+
+    var isMatch: Bool { return self != .noMatch }
+}
+
+enum CardMatcher {
+    /// Strips protocol padding (whitespace, control characters, NUL). Returns nil when nothing usable is left
+    /// or when a remaining character is not an ASCII letter, digit, "-" or "_".
+    static func normalizeSerial(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        var scalars = Array(raw.unicodeScalars)
+        func isPadding(_ s: Unicode.Scalar) -> Bool {
+            return s.value < 0x21 || s.value == 0x7F
+        }
+        while let f = scalars.first, isPadding(f) { scalars.removeFirst() }
+        while let l = scalars.last, isPadding(l) { scalars.removeLast() }
+        if scalars.isEmpty { return nil }
+        for s in scalars {
+            let v = s.value
+            let ok = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D || v == 0x5F
+            if !ok { return nil }
+        }
+        var out = ""
+        out.unicodeScalars.append(contentsOf: scalars)
+        return out
+    }
+
+    /// Exact serial first; the saved peripheral UUID counts only when the advert has no usable serial.
+    static func decide(advertSerial: String?, advertID: UUID, paired: PairedCard) -> CardMatch {
+        if let serial = normalizeSerial(advertSerial) {
+            if serial != paired.serial { return .noMatch }
+            return advertID == paired.peripheralUUID ? .exact : .exactNewUUID
+        }
+        return advertID == paired.peripheralUUID ? .uuidFallback : .noMatch
+    }
+}
+
+// MARK: recordings
+
+enum RecordingState: Equatable {
+    case onServer
+    case waiting
+    case downloading(Double)
+    case pendingUpload
+    case uploading
+    case uploaded
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .onServer: return "на сървъра"
+        case .waiting: return "чака"
+        case .downloading(let p): return "сваля се \(Int(p * 100))%"
+        case .pendingUpload: return "чака качване"
+        case .uploading: return "качва се"
+        case .uploaded: return "качен"
+        case .failed(let msg): return "грешка: \(msg)"
+        }
+    }
+}
+
+struct RecordingRow: Identifiable, Equatable {
+    let name: String
+    let date: Date?
+    let durationS: Int
+    let size: Int
+    var state: RecordingState
+    var id: String { return name }
+}
+
+struct TransferProgress: Equatable {
+    var fileName: String
+    var receivedBytes: Int
+    var totalBytes: Int
+    var bytesPerSecond: Double
+    var etaSeconds: Double?
+    var fileIndex: Int
+    var fileCount: Int
+
+    var fraction: Double {
+        if totalBytes <= 0 { return 0 }
+        return min(1, max(0, Double(receivedBytes) / Double(totalBytes)))
+    }
+}
+
+enum RecordingName {
+    /// "YYYYMMDD_HHMMSS[.ext]" in the calendar's time zone; nil when malformed or not a real date.
+    static func date(from name: String, calendar: Calendar = Calendar.current) -> Date? {
+        let base = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? name
+        let chars = Array(base)
+        guard chars.count == 15, chars[8] == "_" else { return nil }
+        for (i, ch) in chars.enumerated() where i != 8 {
+            if !(ch.isASCII && ch.isNumber) { return nil }
+        }
+        func num(_ from: Int, _ to: Int) -> Int? {
+            return Int(String(chars[from..<to]))
+        }
+        guard let y = num(0, 4), let mo = num(4, 6), let d = num(6, 8),
+              let h = num(9, 11), let mi = num(11, 13), let s = num(13, 15) else { return nil }
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = calendar.timeZone
+        comps.year = y
+        comps.month = mo
+        comps.day = d
+        comps.hour = h
+        comps.minute = mi
+        comps.second = s
+        guard let date = calendar.date(from: comps) else { return nil }
+        let back = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        if back.year != y || back.month != mo || back.day != d || back.hour != h || back.minute != mi || back.second != s {
+            return nil
+        }
+        return date
+    }
+}
+
+// MARK: transfer speed / ETA
+
+struct TransferRate {
+    var window: Double = 3
+    private var anchors: [(t: Double, bytes: Int)] = []
+    private var latest: (t: Double, bytes: Int)?
+
+    mutating func reset() {
+        anchors = []
+        latest = nil
+    }
+
+    mutating func add(bytes: Int, at t: Double) {
+        if let l = latest, t < l.t { return }
+        latest = (t: t, bytes: bytes)
+        if let last = anchors.last {
+            if t - last.t >= 0.1 {
+                anchors.append((t: t, bytes: bytes))
+            }
+        } else {
+            anchors.append((t: t, bytes: bytes))
+        }
+        while anchors.count > 1 && t - anchors[1].t >= window {
+            anchors.removeFirst()
+        }
+    }
+
+    var bytesPerSecond: Double {
+        guard let first = anchors.first, let l = latest else { return 0 }
+        let span = l.t - first.t
+        if span < 0.25 { return 0 }
+        return max(0, Double(l.bytes - first.bytes) / span)
+    }
+
+    func eta(remaining: Int) -> Double? {
+        let bps = bytesPerSecond
+        if bps <= 0 { return nil }
+        return Double(max(0, remaining)) / bps
+    }
+}
+
+// MARK: camera
+
+enum CameraAccess: Equatable {
+    case notDetermined
+    case authorized
+    case denied
+    case unavailable
+
+    static var current: CameraAccess {
+        if AVCaptureDevice.default(for: .video) == nil { return .unavailable }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return .authorized
+        case .notDetermined: return .notDetermined
+        case .denied, .restricted: return .denied
+        @unknown default: return .denied
+        }
+    }
+}
