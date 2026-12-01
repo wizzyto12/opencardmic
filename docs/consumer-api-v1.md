@@ -91,6 +91,8 @@ Successful downloads return `200` with `Content-Length`, `Content-Type` and `ETa
 
 Downloads always return the full file. Version 1 ignores the Range header. An unknown ID or format gets `404`.
 
+The phone user can delete a recording from the server. A deleted recording disappears from the list, a download or acknowledgment for its ID returns `410 {"error":"gone"}`, and its sequence number is never reused, so cursors stay valid. Treat `410` as "drop this item": delete any local copy you no longer need and do not retry. Consumers are not told in advance; a recording you already downloaded or processed is unaffected on your side.
+
 ## Acknowledge
 
 `PUT /v1/recordings/<id>/ack` with JSON:
@@ -117,6 +119,15 @@ The phone calls `GET /v1/recordings/<name>/status`, where `<name>` is the upload
 
 The phone can also send `X-Content-SHA256` and, for recordings it started because of a call, `X-OpenCardMic-Call` (compact JSON, at most 1024 bytes; an invalid value gets `400 {"error":"bad_call_meta"}` and nothing is stored) on `PUT /v1/recordings/<name>`. The first valid value is kept; a later upload never overwrites it. See the [receiver guide](../receiver/README.md) for both endpoints.
 
+## Phone API: browse, play, delete (upload token)
+
+Additive to v1 and only for the upload token (consumer tokens get `403`). All responses are `no-store` JSON unless noted.
+
+- `GET /v1/phone/recordings?limit=50&cursor=<opaque>`: every live recording on the server, newest first (`limit` 1..200). Response: `{"items": [...], "next_cursor": "<opaque>" | null, "has_more": bool}`. Each item has `id`, `name`, `stem`, `recorded_at_local`, `size` (raw file bytes), `duration_sec`, `ogg_ready`, `audio_ready`, `call` (object or `null`) and `consumers` (`{"downloaded": n, "processed": n}`, distinct consumers). The server does not learn which device a recording came from, so there is no device field.
+- `GET /v1/phone/recordings/<id>/audio`: the recording as Opus in a CAF container (`audio/x-caf`, played by AVPlayer/AVAudioPlayer on iOS 11 and later; Ogg is not reliably playable before iOS 18.4). It is built on first request and cached next to the raw file. Supports `Range` (single range, `206`/`416`), `HEAD`, `If-None-Match` (`304`) and `ETag`. `?format=ogg` returns the Ogg Opus file instead, once it is ready. Use the CAF for in-app playback and for sharing a file that opens on an iPhone or Mac; use `?format=ogg` for sharing with other platforms.
+- `DELETE /v1/phone/recordings/<id>`: removes the raw, Ogg and CAF files and keeps a tombstone row. Idempotent: `200 {"status":"deleted"}` again for a deleted ID, `404` for an unknown ID. The tombstone remembers the content digest: if the phone later uploads the same name with the same content (it may still hold the file), the server answers `200 {"status":"exists"}` and stores nothing, so the recording stays deleted. A different content under the same name is stored as a new recording with a new ID.
+- Audio of a deleted recording returns `410 {"error":"gone"}`.
+
 ## Errors
 
 Errors return `{"error": "<code>"}`:
@@ -126,6 +137,8 @@ Errors return `{"error": "<code>"}`:
 | `unauthorized` | 401 |
 | `forbidden` | 403 |
 | `not_found` | 404 |
+| `gone` | 410 |
+| `unplayable` | 422 |
 | `bad_request` | 400 |
 | `cursor_reset_required` | 409 |
 | `digest_mismatch` | 409 |

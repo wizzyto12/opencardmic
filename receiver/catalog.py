@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS recordings (
   seq INTEGER UNIQUE,
   ready_at TEXT,
   created_at TEXT NOT NULL,
-  call_meta TEXT
+  call_meta TEXT,
+  deleted_at TEXT
 );
 CREATE TABLE IF NOT EXISTS consumers (
   id TEXT PRIMARY KEY,
@@ -95,8 +96,9 @@ class Catalog:
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
         cols = [r[1] for r in self._db.execute("PRAGMA table_info(recordings)").fetchall()]
-        if "call_meta" not in cols:
-            self._db.execute("ALTER TABLE recordings ADD COLUMN call_meta TEXT")
+        for col in ("call_meta", "deleted_at"):
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE recordings ADD COLUMN {col} TEXT")
         with self._tx() as db:
             row = db.execute("SELECT value FROM meta WHERE key='server_id'").fetchone()
             if row is None:
@@ -153,7 +155,7 @@ class Catalog:
                     "INSERT INTO recordings (id,name,stem,asr_size,asr_sha256,created_at) "
                     "VALUES (?,?,?,?,?,?)",
                     (str(uuid.uuid4()), name, stem, asr_size, asr_sha256, utcnow()))
-            elif row["seq"] is None:
+            elif row["seq"] is None and row["deleted_at"] is None:
                 db.execute("UPDATE recordings SET asr_size=?, asr_sha256=? WHERE name=?",
                            (asr_size, asr_sha256, name))
         return self.get_by_name(name)
@@ -167,8 +169,8 @@ class Catalog:
     def mark_ready(self, name: str, ogg_size: int, ogg_sha256: str):
         """Assign the next ready seq (only now) and commit. Returns seq (None if already ready)."""
         with self._tx() as db:
-            row = db.execute("SELECT seq FROM recordings WHERE name=?", (name,)).fetchone()
-            if row is None or row["seq"] is not None:
+            row = db.execute("SELECT seq, deleted_at FROM recordings WHERE name=?", (name,)).fetchone()
+            if row is None or row["seq"] is not None or row["deleted_at"] is not None:
                 return None
             seq = int(db.execute("SELECT value FROM meta WHERE key='next_seq'").fetchone()[0])
             db.execute("UPDATE meta SET value=? WHERE key='next_seq'", (str(seq + 1),))
@@ -182,15 +184,37 @@ class Catalog:
     def mark_failed(self, name: str, error: str) -> None:
         with self._tx() as db:
             db.execute("UPDATE recordings SET conv_state='failed', conv_error=?, attempted_at=? "
-                       "WHERE name=? AND seq IS NULL", (error[:500], utcnow(), name))
+                       "WHERE name=? AND seq IS NULL AND deleted_at IS NULL", (error[:500], utcnow(), name))
 
     def notify(self) -> None:
         with self.cond:
             self.cond.notify_all()
 
     def list_ready(self, after_seq: int, limit: int) -> list:
-        return self._q("SELECT * FROM recordings WHERE seq > ? ORDER BY seq LIMIT ?",
-                       (after_seq, limit))
+        return self._q("SELECT * FROM recordings WHERE seq > ? AND deleted_at IS NULL "
+                       "ORDER BY seq LIMIT ?", (after_seq, limit))
+
+    def list_phone(self, before_name, limit: int) -> list:
+        """All live recordings, newest first (names sort by recording time)."""
+        if before_name is None:
+            return self._q("SELECT * FROM recordings WHERE deleted_at IS NULL "
+                           "ORDER BY name DESC LIMIT ?", (limit,))
+        return self._q("SELECT * FROM recordings WHERE deleted_at IS NULL AND name < ? "
+                       "ORDER BY name DESC LIMIT ?", (before_name, limit))
+
+    def mark_deleted(self, rid: str) -> None:
+        with self._tx() as db:
+            db.execute("UPDATE recordings SET deleted_at=COALESCE(deleted_at, ?) WHERE id=?",
+                       (utcnow(), rid))
+
+    def purge_row(self, name: str) -> None:
+        """Forget a tombstone so the same name can be stored as a new recording."""
+        with self._tx() as db:
+            row = db.execute("SELECT id FROM recordings WHERE name=? AND deleted_at IS NOT NULL",
+                             (name,)).fetchone()
+            if row:
+                db.execute("DELETE FROM acks WHERE recording_id=?", (row["id"],))
+                db.execute("DELETE FROM recordings WHERE id=?", (row["id"],))
 
     def parse_cursor(self, cursor: str) -> int:
         try:
@@ -265,6 +289,8 @@ class Catalog:
                              (recording_id,)).fetchone()
             if rec is None:
                 return 404, {"error": "not_found"}
+            if rec["deleted_at"] is not None:
+                return 410, {"error": "gone"}
             if asr_sha256 != rec["asr_sha256"] or ogg_sha256 != rec["ogg_sha256"]:
                 return 409, {"error": "digest_mismatch"}
             cur = db.execute("SELECT * FROM acks WHERE consumer_id=? AND recording_id=?",

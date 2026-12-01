@@ -354,6 +354,243 @@ class CallMeta(Base):
         self.assertEqual(self.cat.get_by_name("20261201_100000.asr")["call_meta"], "{}")
 
 
+def parse_caf(data):
+    """Minimal CAF reader: returns (desc dict, packet sizes, payload)."""
+    import struct
+    assert data[:8] == b"caff\x00\x01\x00\x00"
+    pos, chunks = 8, {}
+    while pos < len(data):
+        kind = data[pos:pos + 4]
+        (size,) = struct.unpack(">q", data[pos + 4:pos + 12])
+        chunks[kind] = data[pos + 12:pos + 12 + size]
+        assert len(chunks[kind]) == size
+        pos += 12 + size
+    assert pos == len(data)
+    rate, fmt, flags, bpp, fpp, ch, bits = struct.unpack(">dIIIIII", chunks[b"desc"])
+    desc = {"rate": rate, "fmt": fmt, "bpp": bpp, "fpp": fpp, "ch": ch}
+    n, frames, prime, rem = struct.unpack(">qqii", chunks[b"pakt"][:24])
+    table, sizes, i = chunks[b"pakt"][24:], [], 0
+    for _ in range(n):
+        v = 0
+        while True:
+            b = table[i]
+            i += 1
+            v = (v << 7) | (b & 0x7F)
+            if not b & 0x80:
+                break
+        sizes.append(v)
+        if fpp == 0:
+            while table[i] & 0x80:
+                i += 1
+            i += 1
+    assert i == len(table)
+    payload = chunks[b"data"]
+    assert payload[:4] == b"\x00\x00\x00\x00" and len(payload) - 4 == sum(sizes)
+    desc["frames"] = frames
+    return desc, sizes, payload[4:]
+
+
+class PhoneApi(Base):
+    def phone(self, method, path, token=UPLOAD_TOKEN, headers=None):
+        return self.req(method, path, token, None, headers)
+
+    def ids(self, r):
+        return [i["name"] for i in r["items"]]
+
+    def test_caf_is_valid_and_decodes_like_the_ogg(self):
+        import shutil
+        import subprocess
+        body = make_asr(50, 9)
+        self.upload(asr_name(1), body)
+        _, tok = self.add_consumer()
+        rid = self.list(tok)[2]["items"][0]["id"]
+        st, hdrs, caf = self.phone("GET", f"/v1/phone/recordings/{rid}/audio")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs["content-type"], "audio/x-caf")
+        self.assertEqual(hdrs["accept-ranges"], "bytes")
+        self.assertEqual(int(hdrs["content-length"]), len(caf))
+        desc, sizes, payload = parse_caf(caf)
+        self.assertEqual(desc, {"rate": 48000.0, "fmt": 0x6F707573, "bpp": 0, "fpp": 960,
+                                "ch": 2, "frames": 50 * 960})
+        self.assertEqual(sizes, [80] * 50)
+        self.assertEqual(payload, body)
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            caf_path = os.path.join(self.dir, asr_name(1)[:-4] + ".caf")
+            with open(caf_path, "rb") as f:
+                self.assertEqual(f.read(), caf)
+
+            def pcm(path):
+                return subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"],
+                                      capture_output=True, check=True).stdout
+            self.assertEqual(pcm(caf_path), pcm(os.path.join(self.dir, asr_name(1)[:-4] + ".ogg")))
+            info = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                   "stream=codec_name,channels,sample_rate:format=duration",
+                                   "-of", "json", caf_path], capture_output=True, check=True).stdout
+            j = json.loads(info)
+            self.assertEqual((j["streams"][0]["codec_name"], j["streams"][0]["channels"]),
+                             ("opus", 2))
+            self.assertAlmostEqual(float(j["format"]["duration"]), 1.0, places=2)
+
+    def test_variable_frame_sizes_use_per_packet_frames(self):
+        a = bytes([0xBC]) + bytes(79)
+        b = bytes([0xB4]) + bytes(79)  # config 22: CELT 10 ms, stereo
+        desc, sizes, _ = parse_caf(server.build_caf_opus([a, b, a]))
+        self.assertEqual((desc["fpp"], sizes, desc["frames"]), (0, [80, 80, 80], 960 + 480 + 960))
+
+    def test_range_and_etag(self):
+        self.upload(asr_name(1), make_asr(10, 1))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        path = f"/v1/phone/recordings/{rid}/audio"
+        _, h, full = self.phone("GET", path)
+        total = len(full)
+        self.assertEqual(h["etag"], f'"{sha(make_asr(10, 1))}-caf1"')
+        st, h, part = self.phone("GET", path, headers={"Range": "bytes=0-1"})
+        self.assertEqual((st, part, h["content-range"]), (206, full[:2], f"bytes 0-1/{total}"))
+        st, h, part = self.phone("GET", path, headers={"Range": "bytes=10-"})
+        self.assertEqual((st, part, h["content-length"]), (206, full[10:], str(total - 10)))
+        st, h, part = self.phone("GET", path, headers={"Range": "bytes=-5"})
+        self.assertEqual((st, part), (206, full[-5:]))
+        st, h, part = self.phone("GET", path, headers={"Range": f"bytes=5-{total + 100}"})
+        self.assertEqual((st, part, h["content-range"]), (206, full[5:], f"bytes 5-{total - 1}/{total}"))
+        st, h, _ = self.phone("GET", path, headers={"Range": f"bytes={total}-"})
+        self.assertEqual((st, h["content-range"]), (416, f"bytes */{total}"))
+        st, _, part = self.phone("GET", path, headers={"Range": "bytes=0-1,5-6"})
+        self.assertEqual((st, part), (200, full))
+        st, _, part = self.phone("GET", path, headers={"If-None-Match": f'"{sha(make_asr(10, 1))}-caf1"'})
+        self.assertEqual(st, 304)
+        st, _, part = self.phone("HEAD", path)
+        self.assertEqual((st, part), (200, b""))
+
+    def test_ogg_variant_and_bad_format(self):
+        self.upload(asr_name(1), make_asr(10, 2))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        st, h, body = self.phone("GET", f"/v1/phone/recordings/{rid}/audio?format=ogg")
+        self.assertEqual((st, h["content-type"], body[:4]), (200, "audio/ogg", b"OggS"))
+        self.assertEqual(self.phone("GET", f"/v1/phone/recordings/{rid}/audio?format=x")[0], 400)
+
+    def test_list_newest_first_paginated_with_fields(self):
+        _, ctok = self.add_consumer()
+        for i in (1, 2, 3):
+            self.upload(asr_name(i), make_asr(50, i))
+        self.assertEqual(self.put_call(asr_name(4)), 201)
+        st, h, r = self.phone("GET", "/v1/phone/recordings?limit=3")
+        self.assertEqual(st, 200)
+        self.assertEqual(self.ids(r), [asr_name(4), asr_name(3), asr_name(2)])
+        self.assertTrue(r["has_more"])
+        _, _, r2 = self.phone("GET", "/v1/phone/recordings?limit=3&cursor=" + r["next_cursor"])
+        self.assertEqual(self.ids(r2), [asr_name(1)])
+        self.assertEqual((r2["has_more"], r2["next_cursor"]), (False, None))
+        it = r["items"][0]
+        self.assertEqual(it["call"], CallMeta.CALL)
+        it3 = r["items"][1]
+        self.assertEqual((it3["size"], it3["duration_sec"], it3["audio_ready"]), (4000, 1.0, True))
+        self.assertEqual(it3["recorded_at_local"], "2026-12-01T10:00:03")
+        self.assertEqual(it3["consumers"], {"downloaded": 0, "processed": 0})
+        self.assertIsNone(it3["call"])
+        for bad in ("limit=0", "limit=201", "cursor=%%%", "cursor=" + base64.urlsafe_b64encode(b"x").decode()):
+            self.assertEqual(self.phone("GET", "/v1/phone/recordings?" + bad)[0], 400, bad)
+
+    def put_call(self, name):
+        body = make_asr(5, 7)
+        return self.req("PUT", f"/v1/recordings/{name}?size={len(body)}", UPLOAD_TOKEN, body,
+                        {"Content-Length": str(len(body)),
+                         "X-OpenCardMic-Call": json.dumps(CallMeta.CALL)})[0]
+
+    def test_consumer_summary_in_phone_list(self):
+        _, tok = self.add_consumer()
+        self.upload(asr_name(1), make_asr(5, 1))
+        row = self.cat.list_ready(0, 1)[0]
+        body = json.dumps({"state": "processed", "asr_sha256": row["asr_sha256"],
+                           "ogg_sha256": row["ogg_sha256"]})
+        self.assertEqual(self.req("PUT", f"/v1/recordings/{row['id']}/ack", tok, body)[0], 200)
+        r = self.phone("GET", "/v1/phone/recordings")[2]
+        self.assertEqual(r["items"][0]["consumers"], {"downloaded": 1, "processed": 1})
+
+    def test_auth_scoping(self):
+        _, ctok = self.add_consumer()
+        self.upload(asr_name(1), make_asr(5, 1))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        for method, path in (("GET", "/v1/phone/recordings"), ("GET", f"/v1/phone/recordings/{rid}/audio"),
+                             ("DELETE", f"/v1/phone/recordings/{rid}")):
+            self.assertEqual(self.phone(method, path, ctok)[0], 403, path)
+            self.assertEqual(self.phone(method, path, None)[0], 401, path)
+            self.assertEqual(self.phone(method, path, "bad")[0], 401, path)
+        self.assertEqual(self.req("GET", "/v1/recordings", UPLOAD_TOKEN)[0], 403)
+        self.assertEqual(self.phone("GET", f"/v1/phone/recordings/{rid}")[0], 405)
+        self.assertEqual(self.phone("GET", "/v1/phone/recordings/nope/audio")[0], 405)
+
+    def test_delete_tombstone_and_consumer_visibility(self):
+        _, ctok = self.add_consumer()
+        body = make_asr(5, 1)
+        self.upload(asr_name(1), body)
+        self.upload(asr_name(2), make_asr(5, 2))
+        items = self.list(ctok)[2]["items"]
+        rid, row = items[0]["id"], self.cat.list_ready(0, 1)[0]
+        st, _, r = self.phone("DELETE", f"/v1/phone/recordings/{rid}")
+        self.assertEqual((st, r["status"]), (200, "deleted"))
+        self.assertEqual(self.phone("DELETE", f"/v1/phone/recordings/{rid}")[0], 200)
+        self.assertEqual(self.phone("DELETE", "/v1/phone/recordings/" + "0" * 8 + "-0000-0000-0000-" + "0" * 12)[0], 404)
+        left = sorted(os.listdir(self.dir))
+        self.assertNotIn(asr_name(1), left)
+        self.assertFalse([n for n in left if n.startswith(asr_name(1)[:-4])])
+        self.assertEqual([i["name"] for i in self.list(ctok)[2]["items"]], [asr_name(2)])
+        self.assertEqual(self.ids(self.phone("GET", "/v1/phone/recordings")[2]), [asr_name(2)])
+        for fmt in ("asr", "ogg"):
+            self.assertEqual(self.req("GET", f"/v1/recordings/{rid}/files/{fmt}", ctok)[0], 410)
+        ack = json.dumps({"state": "downloaded", "asr_sha256": row["asr_sha256"],
+                          "ogg_sha256": row["ogg_sha256"]})
+        self.assertEqual(self.req("PUT", f"/v1/recordings/{rid}/ack", ctok, ack)[0], 410)
+        self.assertEqual(self.phone("GET", f"/v1/phone/recordings/{rid}/audio")[0], 410)
+        self.assertEqual(self.req("GET", f"/v1/recordings/{asr_name(1)}/status", UPLOAD_TOKEN)[0], 404)
+
+    def test_reupload_after_delete_same_content_is_not_readded(self):
+        _, ctok = self.add_consumer()
+        body = make_asr(5, 1)
+        self.upload(asr_name(1), body)
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        self.phone("DELETE", f"/v1/phone/recordings/{rid}")
+        st, _, r = self.upload(asr_name(1), body)
+        self.assertEqual((st, r), (200, {"status": "exists"}))
+        self.assertEqual(os.listdir(self.dir), [server.STATE_DIR])
+        self.assertEqual(self.list(ctok)[2]["items"], [])
+        self.assertEqual(self.phone("GET", "/v1/phone/recordings")[2]["items"], [])
+
+    def test_reupload_after_delete_different_content_is_a_new_recording(self):
+        _, ctok = self.add_consumer()
+        self.upload(asr_name(1), make_asr(5, 1))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        self.phone("DELETE", f"/v1/phone/recordings/{rid}")
+        st, _, r = self.upload(asr_name(1), make_asr(6, 2))
+        self.assertEqual(st, 201)
+        items = self.list(ctok)[2]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertNotEqual(items[0]["id"], rid)
+        self.assertEqual(self.req("GET", f"/v1/recordings/{rid}/files/asr", ctok)[0], 404)
+
+    def test_tombstone_survives_restart_and_reconcile(self):
+        _, ctok = self.add_consumer()
+        self.upload(asr_name(1), make_asr(5, 1))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        self.phone("DELETE", f"/v1/phone/recordings/{rid}")
+        self.stop()
+        self.start()
+        server.reconcile()
+        self.assertEqual(self.list(ctok)[2]["items"], [])
+        self.assertEqual(self.req("GET", f"/v1/recordings/{rid}/files/ogg", ctok)[0], 410)
+
+    def test_migration_adds_deleted_at(self):
+        self.upload(asr_name(1), make_asr(5, 1))
+        self.stop()
+        import sqlite3
+        path = os.path.join(self.dir, catalog_mod.STATE_DIR, catalog_mod.DB_NAME)
+        db = sqlite3.connect(path)
+        db.execute("ALTER TABLE recordings DROP COLUMN deleted_at")
+        db.commit()
+        db.close()
+        self.start()
+        self.assertIsNone(self.cat.get_by_name(asr_name(1))["deleted_at"])
+
+
 class ConsumerCli(Base):
     def test_add_rotate_revoke_list(self):
         cid, tok = self.add_consumer("A")

@@ -12,6 +12,7 @@ See README.md for the API, pairing and HTTPS setup.
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import hmac
@@ -227,6 +228,89 @@ def convert_file_to_ogg(src: str, dst: str) -> tuple[int, int]:
     os.replace(tmp, dst)
     fsync_dir(os.path.dirname(dst))
     return n, left
+
+
+# ===========================================================================
+# Raw card file -> CAF (Opus packets, phone playback).
+# ===========================================================================
+CAF_SUFFIX = ".caf"
+CAF_ETAG_TAG = "caf1"
+_LAYOUT_STEREO = (101 << 16) | 2
+_LAYOUT_MONO = (100 << 16) | 1
+
+
+def _caf_varint(n: int) -> bytes:
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def _caf_chunk(kind: bytes, body: bytes) -> bytes:
+    return kind + struct.pack(">q", len(body)) + body
+
+
+def build_caf_opus(packets: list[bytes]) -> bytes:
+    """Opus packets in a Core Audio File (Core Audio decodes Opus from CAF on iOS 11+)."""
+    if not packets:
+        raise ValueError("no packets")
+    tocs = [parse_toc(p) for p in packets]
+    channels = 2 if tocs[0].stereo else 1
+    sizes = {t.samples_48k for t in tocs}
+    if any(t.stereo != tocs[0].stereo for t in tocs):
+        raise ValueError("mixed channel counts")
+    for t in tocs:
+        if t.samples_48k <= 0 or t.samples_48k > 5760:
+            raise ValueError("invalid packet duration")
+    fixed = tocs[0].samples_48k if len(sizes) == 1 else 0
+    desc = struct.pack(">dIIIIII", 48000.0, 0x6F707573, 0, 0, fixed, channels, 0)
+    chan = struct.pack(">III", _LAYOUT_STEREO if channels == 2 else _LAYOUT_MONO, 0, 0)
+    table = b"".join(_caf_varint(len(p)) + (b"" if fixed else _caf_varint(t.samples_48k))
+                     for p, t in zip(packets, tocs))
+    frames = sum(t.samples_48k for t in tocs)
+    pakt = struct.pack(">qqii", len(packets), frames, 0, 0) + table
+    data = struct.pack(">I", 0) + b"".join(packets)
+    return (b"caff" + struct.pack(">HH", 1, 0) + _caf_chunk(b"desc", desc)
+            + _caf_chunk(b"chan", chan) + _caf_chunk(b"pakt", pakt) + _caf_chunk(b"data", data))
+
+
+def asr_duration_sec(path: str, size: int):
+    """Seconds of audio in a raw file, from its packet count and first TOC byte."""
+    n = size // DEFAULT_PACKET_SIZE
+    if n <= 0:
+        return 0.0
+    try:
+        with open(path, "rb") as f:
+            first = f.read(2)
+        return round(n * packet_samples_48k(first) / 48000, 3)
+    except (OSError, ValueError):
+        return round(n * 0.02, 3)
+
+
+_caf_mu = threading.Lock()
+
+
+def ensure_caf(name: str) -> str:
+    """Path of the cached CAF for a stored .asr, building it first when missing."""
+    src = os.path.join(Config.dir, name)
+    dst = src[:-4] + CAF_SUFFIX
+    with _caf_mu:
+        if regular_size(dst):
+            return dst
+        with open(src, "rb") as f:
+            raw = f.read()
+        packets, _ = split_packets(raw)
+        data = build_caf_opus(packets)
+        tmp = dst + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+        fsync_dir(Config.dir)
+    return dst
 
 
 # ===========================================================================
@@ -821,6 +905,10 @@ def start_maintenance(interval=300.0, batch=50):
 # ===========================================================================
 ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
 FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
+PHONE_LIST = "/v1/phone/recordings"
+PHONE_AUDIO = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})/audio$")
+PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 STATUS_PATH = re.compile(r"^/v1/recordings/([^/]+)/status$")
 MAX_ACK_BODY = 4096
 
@@ -990,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
         self._done("-", "-", t0)
 
-    def _get(self, t0, parts, path):
+    def _get(self, t0, parts, path, head=False):
         if path == "/v1/ping":
             self._send(200, {"ok": True, "app": "opencardmic", "api": API})
         elif path == "/setup":
@@ -1026,7 +1114,15 @@ class Handler(BaseHTTPRequestHandler):
             p = self._require(t0, "upload")
             if p is not None:
                 self._status_of(STATUS_PATH.match(path).group(1))
-        elif path == "/v1/missing" or path.startswith("/v1/recordings/"):
+        elif path == PHONE_LIST:
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._phone_list(parts)
+        elif PHONE_AUDIO.match(path):
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._phone_audio(PHONE_AUDIO.match(path).group(1), parts, head=head)
+        elif path == "/v1/missing" or path.startswith("/v1/recordings/") or path.startswith("/v1/phone/"):
             p = self._require(t0, "upload")
             if p is not None:
                 self._send(405, {"error": "method not allowed"})
@@ -1051,6 +1147,158 @@ class Handler(BaseHTTPRequestHandler):
         counts = cat.ack_counts(row["id"]) if ready else {"downloaded": 0, "processed": 0}
         self._send(200, {"name": name, "asr": {"size": size, "sha256": asr_sha},
                          "ogg_ready": ready, "consumers": counts, "call": call_meta_obj(row)})
+
+    def do_HEAD(self):
+        t0 = time.monotonic()
+        parts = urlsplit(self.path)
+        try:
+            if PHONE_AUDIO.match(parts.path):
+                self._get(t0, parts, parts.path, head=True)
+            else:
+                self._send(405, {"error": "method not allowed"}, close=True)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except Exception:
+            log.exception("HEAD %s failed", parts.path)
+            self.close_connection = True
+        self._done("-", "-", t0)
+
+    def _phone_list(self, parts):
+        cat = Config.catalog
+        q = parse_qs(parts.query, keep_blank_values=True)
+        try:
+            limit = self._int_param(q, "limit", 50, 1, 200)
+            before = None
+            if "cursor" in q:
+                try:
+                    before = base64.urlsafe_b64decode(q["cursor"][0] + "=" * (-len(q["cursor"][0]) % 4)).decode()
+                except Exception:
+                    raise BadRequest("cursor") from None
+                if not NAME_RE.match(before):
+                    raise BadRequest("cursor")
+        except BadRequest:
+            return self._send(400, {"error": "bad_request"})
+        rows = cat.list_phone(before, limit + 1)
+        more = len(rows) > limit
+        rows = rows[:limit]
+        items = []
+        for r in rows:
+            path = os.path.join(Config.dir, r["name"])
+            size = regular_size(path) or r["asr_size"]
+            items.append({
+                "id": r["id"], "name": r["name"], "stem": r["stem"],
+                "recorded_at_local": recorded_at_local(r["stem"]),
+                "size": size, "duration_sec": asr_duration_sec(path, size),
+                "ogg_ready": r["seq"] is not None, "audio_ready": regular_size(path) is not None,
+                "call": call_meta_obj(r), "consumers": cat.ack_counts(r["id"]),
+            })
+        nxt = None
+        if more and rows:
+            nxt = base64.urlsafe_b64encode(rows[-1]["name"].encode()).decode().rstrip("=")
+        self._send(200, {"items": items, "next_cursor": nxt, "has_more": more},
+                   headers={"Cache-Control": "no-store"})
+
+    def _phone_audio(self, rid, parts, head=False):
+        row = Config.catalog.get_by_id(rid)
+        if row is None or row["deleted_at"] is not None:
+            return self._send(404 if row is None else 410,
+                              {"error": "not_found" if row is None else "gone"})
+        fmt = parse_qs(parts.query).get("format", ["caf"])[0]
+        if fmt not in ("caf", "ogg"):
+            return self._send(400, {"error": "bad_request"})
+        try:
+            if fmt == "caf":
+                if not regular_size(os.path.join(Config.dir, row["name"])):
+                    return self._send(404, {"error": "not_found"})
+                path, ctype = ensure_caf(row["name"]), "audio/x-caf"
+                etag = f'"{row["asr_sha256"]}-{CAF_ETAG_TAG}"'
+            else:
+                if row["seq"] is None:
+                    return self._send(404, {"error": "not_found"})
+                path, ctype = os.path.join(Config.dir, row["stem"] + ".ogg"), "audio/ogg"
+                etag = f'"{row["ogg_sha256"]}"'
+        except ValueError:
+            return self._send(422, {"error": "unplayable"})
+        except OSError:
+            return self._send(404, {"error": "not_found"})
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return self._send(404, {"error": "not_found"})
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return self._send(404, {"error": "not_found"})
+            total = st.st_size
+            start, end, code = 0, total - 1, 200
+            rng = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if rng and (if_range is None or if_range.strip() == etag):
+                m = RANGE_RE.match(rng.strip())
+                if m and (m.group(1) or m.group(2)):
+                    a, b = m.group(1), m.group(2)
+                    if a:
+                        start = int(a)
+                        end = min(int(b), total - 1) if b else total - 1
+                    else:
+                        n = int(b)
+                        start, end = max(0, total - n), total - 1
+                    if start >= total or start > end or (not a and int(b) == 0):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        self._status = 416
+                        return
+                    code = 206
+            elif self.headers.get("If-None-Match", "").strip() == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                self._status = 304
+                return
+            length = end - start + 1
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("Content-Disposition",
+                             f'inline; filename="{row["stem"]}.{ "caf" if fmt == "caf" else "ogg"}"')
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.end_headers()
+            self._status = code
+            if head:
+                return
+            f.seek(start)
+            left = length
+            while left > 0:
+                b = f.read(min(CHUNK, left))
+                if not b:
+                    self.close_connection = True
+                    return
+                self.wfile.write(b)
+                left -= len(b)
+
+    def _phone_delete(self, rid):
+        cat = Config.catalog
+        row = cat.get_by_id(rid)
+        if row is None:
+            return self._send(404, {"error": "not_found"})
+        name = row["name"]
+        with name_lock(name):
+            with _convert_mu:
+                cat.mark_deleted(rid)
+                base = os.path.join(Config.dir, name)[:-4]
+                for ext in (".asr", ".ogg", CAF_SUFFIX, ".ogg.part", CAF_SUFFIX + ".part"):
+                    try:
+                        os.unlink(base + ext)
+                    except FileNotFoundError:
+                        pass
+                fsync_dir(Config.dir)
+        self._send(200, {"status": "deleted", "id": rid})
 
     def _int_param(self, q, key, default, lo, hi):
         vals = q.get(key)
@@ -1121,6 +1369,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _download(self, rid, fmt):
         row = Config.catalog.get_by_id(rid)
+        if row is not None and row["deleted_at"] is not None:
+            return self._send(410, {"error": "gone"})
         if row is None or row["seq"] is None or fmt not in ("asr", "ogg"):
             return self._send(404, {"error": "not_found"})
         fname = row["name"] if fmt == "asr" else row["stem"] + ".ogg"
@@ -1282,6 +1532,13 @@ class Handler(BaseHTTPRequestHandler):
             sha = h.hexdigest()
             with name_lock(name):
                 cur = file_size(final)
+                if cur is None and Config.catalog is not None:
+                    dead = Config.catalog.get_by_name(name)
+                    if dead and dead["deleted_at"] is not None:
+                        if dead["asr_sha256"] == sha and (want_sha is None or want_sha == sha):
+                            return self._send(200, {"status": "exists"})
+                        if want_sha is None or want_sha == sha:
+                            Config.catalog.purge_row(name)
                 if want_sha is not None and want_sha != sha:
                     # nothing is stored; an already stored file makes it a conflict
                     if cur is not None:
@@ -1359,9 +1616,24 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, body)
 
     def do_DELETE(self):
-        self._send(405, {"error": "method not allowed"}, close=True)
+        t0 = time.monotonic()
+        m = PHONE_ITEM.match(urlsplit(self.path).path)
+        if not m:
+            self._send(405, {"error": "method not allowed"}, close=True)
+            return self._done("-", "-", t0)
+        if not self._require(t0, "upload"):
+            return
+        try:
+            self._phone_delete(m.group(1))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except Exception:
+            log.exception("delete failed")
+            self._send(500, {"error": "internal error"}, close=True)
+        self._done("-", "-", t0)
 
-    do_PATCH = do_DELETE
+    def do_PATCH(self):
+        self._send(405, {"error": "method not allowed"}, close=True)
 
 
 class Server(ThreadingHTTPServer):
