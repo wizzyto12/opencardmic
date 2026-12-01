@@ -29,6 +29,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
@@ -39,7 +40,8 @@ VERSION = "1.0.0"
 API = 1
 
 NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
-MAX_BODY = 500 * 1024 * 1024
+DEFAULT_MAX_UPLOAD_MB = 95  # stays under Cloudflare Free/Pro's 100 MB request body limit
+DEFAULT_READ_TIMEOUT = 60.0  # seconds a client may stay silent while sending a request
 CHUNK = 256 * 1024
 MAX_JSON = 4 * 1024 * 1024
 STATE_DIR = ".opencardmic"
@@ -55,6 +57,9 @@ class Config:
     catalog = None
     max_waiters_per_consumer = 4
     max_waiters_global = 64
+    max_body = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+    read_timeout = DEFAULT_READ_TIMEOUT
+    converter = None
 
 
 # ===========================================================================
@@ -669,9 +674,92 @@ def finalize(name, asr_sha=None):
         return False, f"{type(e).__name__}: {e}"
 
 
+_convert_mu = threading.Lock()
+
+
 def publish(name, asr_sha=None):
-    with name_lock(name):
+    """Convert + publish one recording. One conversion at a time process-wide.
+
+    Deliberately does not take name_lock: a duplicate PUT must not wait for a slow
+    conversion. mark_ready is idempotent and conversions are serialized.
+    """
+    with _convert_mu:
         return finalize(name, asr_sha)
+
+
+class Converter:
+    """One background thread that converts + publishes recordings after their raw
+    .asr is durable. The queue is bounded and de-duplicated; anything that does not
+    fit (or fails) is picked up by reconcile()."""
+
+    def __init__(self, limit=1000):
+        self.limit = limit
+        self.cv = threading.Condition()
+        self.q = deque()
+        self.queued = set()
+        self.busy = None
+        self.stopped = False
+        self.thread = None
+
+    def submit(self, name) -> bool:
+        with self.cv:
+            if self.stopped:
+                return False
+            if name in self.queued or name == self.busy:
+                return True
+            if len(self.q) >= self.limit:
+                return False
+            self.q.append(name)
+            self.queued.add(name)
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, name="converter", daemon=True)
+                self.thread.start()
+            self.cv.notify_all()
+            return True
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while not self.q and not self.stopped:
+                    self.cv.wait()
+                if self.stopped:
+                    return
+                name = self.q.popleft()
+                self.queued.discard(name)
+                self.busy = name
+            try:
+                publish(name)
+            except Exception:
+                log.exception("background publish of %s failed", name)
+            finally:
+                with self.cv:
+                    self.busy = None
+                    self.cv.notify_all()
+
+    def wait_idle(self, timeout=30.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cv:
+            while self.q or self.busy:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self.cv.wait(min(left, 0.5))
+        return True
+
+    def stop(self, timeout=10.0):
+        with self.cv:
+            self.stopped = True
+            self.q.clear()
+            self.queued.clear()
+            self.cv.notify_all()
+            t = self.thread
+        if t is not None:
+            t.join(timeout)
+
+
+def wait_idle(timeout=30.0) -> bool:
+    c = Config.converter
+    return c.wait_idle(timeout) if c else True
 
 
 _repair_mu = threading.Lock()
@@ -769,6 +857,11 @@ def recorded_at_local(stem):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "opencardmic"
+
+    def setup(self):
+        # bounded idle time for every socket read (request line, headers, body)
+        self.timeout = Config.read_timeout or None
+        super().setup()
 
     def log_message(self, fmt, *args):  # silence default access log
         pass
@@ -1074,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "size query and Content-Length required"}, close=True)
             if size <= 0 or clen != size:
                 return self._send(400, {"error": "size must be > 0 and equal Content-Length"}, close=True)
-            if size > MAX_BODY:
+            if size > Config.max_body:
                 return self._send(413, {"error": "too large"}, close=True)
 
             final = os.path.join(Config.dir, name)
@@ -1104,18 +1197,19 @@ class Handler(BaseHTTPRequestHandler):
                 cur = file_size(final)
                 if cur is not None:
                     if cur == size and self._stored_sha(name, final, cur) == sha:
-                        finalize(name, sha)
+                        self._schedule(name)
                         return self._send(200, {"status": "exists"})
                     return self._send(409, {"status": "conflict", "local_size": cur})
                 os.replace(tmp, final)
                 tmp = None
                 fsync_dir(Config.dir)
-                ok, err = finalize(name, sha)
-            resp = {"status": "stored", "ogg": ok}
-            if err:
-                resp["ogg_error"] = err
-            self._send(201, resp)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
+                # raw file is durable; record it as stored / not ready (no seq yet)
+                if Config.catalog is not None:
+                    Config.catalog.upsert_pending(name, size, sha)
+            self._schedule(name)
+            # "ogg": false = conversion pending; consumers see it once it is published
+            self._send(201, {"status": "stored", "ogg": False})
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout) as e:
             self._status = "client-error"
             self.close_connection = True
             log.warning("client error on %s: %s", name, e)
@@ -1132,6 +1226,13 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._done(name, size, t0)
+
+    def _schedule(self, name):
+        """Hand a durable raw recording to the background converter (best effort:
+        reconcile() repairs anything that is not queued or fails)."""
+        c = Config.converter
+        if c is not None and Config.ogg:
+            c.submit(name)
 
     def _stored_sha(self, name, path, size):
         row = Config.catalog.get_by_name(name) if Config.catalog else None
@@ -1230,6 +1331,9 @@ def configure(directory, token, name="OpenCardMic", ogg=True):
     Config.token = token
     os.makedirs(Config.dir, exist_ok=True)
     Config.catalog = catalog_mod.Catalog(Config.dir)
+    if Config.converter is not None:
+        Config.converter.stop()
+    Config.converter = Converter()
 
 
 def main():
@@ -1248,6 +1352,14 @@ def main():
     ap.add_argument("--name", default=os.environ.get("OCM_NAME") or socket.gethostname())
     ap.add_argument("--no-ogg", action="store_true", default=not env_bool("OCM_OGG", True),
                     help="do not convert recordings to .ogg (env OCM_OGG=0)")
+    ap.add_argument("--max-upload-mb", type=float,
+                    default=float(os.environ.get("OCM_MAX_UPLOAD_MB", DEFAULT_MAX_UPLOAD_MB)),
+                    help="largest accepted upload in MiB, 413 above it (env OCM_MAX_UPLOAD_MB, "
+                         "default 95: under Cloudflare Free's 100 MB body limit)")
+    ap.add_argument("--read-timeout", type=float,
+                    default=float(os.environ.get("OCM_READ_TIMEOUT", DEFAULT_READ_TIMEOUT)),
+                    help="seconds a client may stay silent before its request is dropped "
+                         "(env OCM_READ_TIMEOUT, default 60)")
     ap.add_argument("--qr-invert", action="store_true",
                     help="terminal QR for light-background terminals")
     a = ap.parse_args()
@@ -1260,6 +1372,8 @@ def main():
         sys.exit(consumer_cli(cat, a.args))
     os.makedirs(a.dir, exist_ok=True)
     configure(a.dir, a.token or load_or_create_token(os.path.abspath(a.dir)), a.name, not a.no_ogg)
+    Config.max_body = int(a.max_upload_mb * 1024 * 1024)
+    Config.read_timeout = a.read_timeout
     Config.public_url = resolve_public_url(a.public_url, a.host, a.port)
     uri = setup_uri(Config.public_url, Config.token, Config.name)
 
@@ -1277,8 +1391,9 @@ def main():
                 time.sleep(5)
             else:
                 raise
-    log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s, server_id=%s", VERSION, a.host,
-             a.port, Config.dir, Config.ogg, Config.catalog.server_id)
+    log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s, server_id=%s, max_upload=%d, "
+             "read_timeout=%ss", VERSION, a.host, a.port, Config.dir, Config.ogg,
+             Config.catalog.server_id, Config.max_body, Config.read_timeout)
     if sys.stdout.isatty():
         print("\nScan this in the OpenCardMic app (Settings > Server > Scan QR code):\n", flush=True)
         print(pairing_text(uri, a.qr_invert), flush=True)

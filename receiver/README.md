@@ -39,6 +39,8 @@ On start the server prints the pairing QR code and the setup URI. `python3 serve
 | `--token` | `OCM_TOKEN` | generated | Generated once and stored in `<dir>/.opencardmic/token` (mode 0600), reused on restart. |
 | `--public-url` | `OCM_PUBLIC_URL` | guessed `http://<ip>:<port>` | The URL the **phone** uses. Set it; the guess logs a warning. |
 | `--name` | `OCM_NAME` | hostname | Shown in the app. |
+| `--max-upload-mb` | `OCM_MAX_UPLOAD_MB` | `95` | Largest accepted upload (MiB); 413 above it. 95 stays under Cloudflare Free/Pro's 100 MB request body limit; raise it only on a direct connection. |
+| `--read-timeout` | `OCM_READ_TIMEOUT` | `60` | Seconds a client may stay silent (request line, headers or body) before the server drops it. |
 | `--no-ogg` | `OCM_OGG=0` | convert | Keep only `.asr`. |
 | `--qr-invert` | | | Terminal QR for light-background terminals (default suits dark ones). |
 
@@ -62,7 +64,7 @@ JSON. Everything except `GET /v1/ping` needs `Authorization: Bearer <token>`; ot
 | `GET /v1/ping` | `{"ok":true,"app":"opencardmic","api":1}`. No auth, so the app can tell "server reachable, wrong key" from "unreachable". |
 | `GET /v1/health` | `{"ok":true,"api":1,"name":"...","version":"1.0.0","dir_writable":true,"free_bytes":123}` |
 | `POST /v1/missing` body `{"files":[{"name":"20261128_101500.asr","size":3624000}]}` | `{"missing":[...]}`: names for which no file of exactly that size is stored. Invalid names are ignored. |
-| `PUT /v1/recordings/<name>?size=N` raw body, `Content-Length` = N | `201 {"status":"stored","ogg":true}` new file (`"ogg":false,"ogg_error":"..."` if conversion failed; the `.asr` is kept). `200 {"status":"exists"}` the same content (SHA-256 of the body) is already stored. `409 {"status":"conflict","local_size":N}` different size or different content under that name; never overwritten. `400` bad name / size mismatch / short body. `413` over 500 MB. |
+| `PUT /v1/recordings/<name>?size=N` raw body, `Content-Length` = N | `201 {"status":"stored","ogg":false}` new file: sent as soon as the `.asr` is fsynced (file and directory) and recorded in the catalog; the Ogg is converted afterwards by one background worker and consumers see the recording only when both files are durable (`"ogg":false` means conversion pending). A failed conversion keeps the `.asr` and is retried by the repair pass. `200 {"status":"exists"}` the same content (SHA-256 of the body) is already stored. `409 {"status":"conflict","local_size":N}` different size or different content under that name; never overwritten. `400` bad name / size mismatch / short body. `413` over the upload limit (default 95 MiB, permanent for that file). A client that sends nothing for 60 s is dropped and its partial `.part` file is removed. |
 
 `<name>` must match `^[0-9]{8}_[0-9]{6}\.asr$`. Uploads are streamed to a temporary file, fsynced, size-checked and then renamed into place.
 
@@ -112,7 +114,7 @@ Caddy (automatic certificates):
 caddy reverse-proxy --from rec.example.com --to 127.0.0.1:8791
 ```
 
-Cloudflare Tunnel: `cloudflared tunnel --url http://localhost:8791` (quick tunnel) or a named tunnel with `service: http://localhost:8791`. Upload bodies can be large (up to 500 MB), so keep the proxy's body-size and timeout limits generous.
+Cloudflare Tunnel: `cloudflared tunnel --url http://localhost:8791` (quick tunnel) or a named tunnel with `service: http://localhost:8791`. Uploads are limited to 95 MiB by default (Cloudflare Free/Pro reject request bodies over 100 MB); the server answers right after the raw file is durable, so the proxy timeout is not affected by conversion.
 
 ## Security notes
 

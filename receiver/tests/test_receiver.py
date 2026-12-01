@@ -2,6 +2,7 @@ import base64
 import hashlib
 import http.client
 import io
+import socket
 import json
 import os
 import sys
@@ -54,6 +55,8 @@ class Base(unittest.TestCase):
         self.thread.start()
 
     def stop(self):
+        if server.Config.converter is not None:
+            server.Config.converter.stop()
         if self.srv:
             self.srv.shutdown()
             self.srv.server_close()
@@ -76,9 +79,13 @@ class Base(unittest.TestCase):
             parsed = data
         return r.status, hdrs, parsed
 
-    def upload(self, name, body, token=UPLOAD_TOKEN):
-        return self.req("PUT", f"/v1/recordings/{name}?size={len(body)}", token, body,
-                        {"Content-Length": str(len(body))})
+    def upload(self, name, body, token=UPLOAD_TOKEN, wait=True):
+        """PUT; by default also wait for the background conversion to finish."""
+        res = self.req("PUT", f"/v1/recordings/{name}?size={len(body)}", token, body,
+                       {"Content-Length": str(len(body))})
+        if wait:
+            self.assertTrue(server.wait_idle(30))
+        return res
 
     def add_consumer(self, name="Meeting Recorder"):
         out = io.StringIO()
@@ -104,7 +111,7 @@ class PhoneCompat(Base):
         body = make_asr(10)
         name = asr_name(1)
         st, _, r = self.upload(name, body)
-        self.assertEqual((st, r), (201, {"status": "stored", "ogg": True}))
+        self.assertEqual((st, r), (201, {"status": "stored", "ogg": False}))
         with open(os.path.join(self.dir, name), "rb") as f:
             self.assertEqual(f.read(), body)
         with open(os.path.join(self.dir, name[:-4] + ".ogg"), "rb") as f:
@@ -276,8 +283,7 @@ class Listing(Base):
         server.convert_file_to_ogg = flaky
         try:
             st, _, r = self.upload(asr_name(1), make_asr(5, 1))
-            self.assertEqual((st, r["status"], r["ogg"]), (201, "stored", False))
-            self.assertIn("ogg_error", r)
+            self.assertEqual((st, r), (201, {"status": "stored", "ogg": False}))
             self.upload(asr_name(2), make_asr(5, 2))
             self.upload(asr_name(3), make_asr(5, 3))
         finally:
@@ -285,7 +291,7 @@ class Listing(Base):
         _, _, r = self.list(tok)
         self.assertEqual([i["name"] for i in r["items"]], [asr_name(2), asr_name(3)])
         cursor = r["next_cursor"]
-        self.assertEqual(server.reconcile(), 1)
+        self.assertEqual(server.reconcile(), 1)  # repair pass publishes it
         _, _, r = self.list(tok, "after=" + cursor)
         self.assertEqual([(i["name"], i["seq"]) for i in r["items"]], [(asr_name(1), 3)])
         self.assertEqual(server.reconcile(), 0)
@@ -529,3 +535,192 @@ class Restart(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gate:
+    """Replaces convert_file_to_ogg: blocks (or fails) until released."""
+
+    def __init__(self, fail=False):
+        self.real = server.convert_file_to_ogg
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.fail = fail
+
+    def __call__(self, src, dst):
+        self.entered.set()
+        self.release.wait(30)
+        if self.fail:
+            raise RuntimeError("conversion failed")
+        return self.real(src, dst)
+
+    def __enter__(self):
+        server.convert_file_to_ogg = self
+        return self
+
+    def __exit__(self, *a):
+        self.release.set()
+        server.convert_file_to_ogg = self.real
+
+
+class AsyncConversion(Base):
+    def test_raw_acked_before_slow_conversion_then_published_with_later_seq(self):
+        _, tok = self.add_consumer()
+        with Gate() as gate:
+            t = time.monotonic()
+            st, _, r = self.upload(asr_name(1), make_asr(5, 1), wait=False)
+            self.assertEqual((st, r), (201, {"status": "stored", "ogg": False}))
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertTrue(gate.entered.wait(10))
+            # raw is durable and catalogued as stored/not-ready; consumers do not see it
+            self.assertTrue(os.path.exists(os.path.join(self.dir, asr_name(1))))
+            row = self.cat.get_by_name(asr_name(1))
+            self.assertIsNone(row["seq"])
+            self.assertEqual(row["asr_sha256"], sha(make_asr(5, 1)))
+            self.assertEqual(self.list(tok)[2]["items"], [])
+            # a different recording is acknowledged while the first conversion is stuck
+            st, _, r = self.upload(asr_name(2), make_asr(5, 2), wait=False)
+            self.assertEqual(st, 201)
+            self.assertEqual(self.list(tok)[2]["items"], [])
+            gate.release.set()
+            self.assertTrue(server.wait_idle(30))
+        _, _, r = self.list(tok)
+        self.assertEqual([(i["name"], i["seq"]) for i in r["items"]],
+                         [(asr_name(1), 1), (asr_name(2), 2)])
+
+    def test_failed_conversion_stays_hidden_then_later_seq(self):
+        _, tok = self.add_consumer()
+        with Gate(fail=True) as gate:
+            gate.release.set()
+            self.assertEqual(self.upload(asr_name(1), make_asr(5, 1))[0], 201)
+        self.assertEqual(self.upload(asr_name(2), make_asr(5, 2))[0], 201)
+        _, _, r = self.list(tok)
+        self.assertEqual([i["name"] for i in r["items"]], [asr_name(2)])
+        self.assertEqual(self.cat.get_by_name(asr_name(1))["conv_state"], "failed")
+        self.assertEqual(server.reconcile(), 1)
+        _, _, r = self.list(tok)
+        self.assertEqual([(i["name"], i["seq"]) for i in r["items"]],
+                         [(asr_name(2), 1), (asr_name(1), 2)])
+
+    def test_duplicate_put_while_conversion_pending(self):
+        body = make_asr(5, 1)
+        with Gate() as gate:
+            self.assertEqual(self.upload(asr_name(1), body, wait=False)[0], 201)
+            self.assertTrue(gate.entered.wait(10))
+            t = time.monotonic()
+            st, _, r = self.upload(asr_name(1), body, wait=False)
+            self.assertEqual((st, r), (200, {"status": "exists"}))
+            self.assertLess(time.monotonic() - t, 5)  # does not wait for the conversion
+            st, _, r = self.upload(asr_name(1), make_asr(5, 2), wait=False)
+            self.assertEqual((st, r["status"]), (409, "conflict"))
+            gate.release.set()
+            self.assertTrue(server.wait_idle(30))
+        self.assertEqual(len(self.cat.list_ready(0, 10)), 1)
+        self.assertEqual(self.upload(asr_name(1), body)[0], 200)
+
+    def test_concurrent_duplicate_puts(self):
+        body = make_asr(30, 4)
+        results = []
+
+        def put():
+            results.append(self.upload(asr_name(1), body, wait=False)[0])
+
+        ts = [threading.Thread(target=put) for _ in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertTrue(server.wait_idle(30))
+        self.assertEqual(sorted(results), [200] * 5 + [201])
+        rows = self.cat.list_ready(0, 10)
+        self.assertEqual([r["seq"] for r in rows], [1])
+        self.assertEqual(rows[0]["asr_sha256"], sha(body))
+
+    def test_restart_between_raw_commit_and_publication(self):
+        body = make_asr(6, 3)
+        with Gate() as gate:
+            self.assertEqual(self.upload(asr_name(1), body, wait=False)[0], 201)
+            self.assertTrue(gate.entered.wait(10))
+            gate.fail = True  # the "crash": conversion never completes
+            gate.release.set()
+            server.wait_idle(30)
+        self.stop()
+        self.assertFalse(os.path.exists(os.path.join(self.dir, asr_name(1)[:-4] + ".ogg")))
+        self.start()
+        _, tok = self.add_consumer()
+        self.assertEqual(self.list(tok)[2]["items"], [])
+        stop = server.start_maintenance(interval=3600)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not self.cat.list_ready(0, 10):
+            time.sleep(0.05)
+        stop.set()
+        _, _, r = self.list(tok)
+        self.assertEqual([(i["name"], i["seq"]) for i in r["items"]], [(asr_name(1), 1)])
+        self.assertEqual(r["items"][0]["files"]["asr"]["sha256"], sha(body))
+
+    def test_queue_is_bounded_and_deduplicated(self):
+        c = server.Converter(limit=2)
+        c.stopped = False
+        c.thread = object()  # no worker: inspect the queue only
+        self.assertTrue(c.submit("a"))
+        self.assertTrue(c.submit("a"))
+        self.assertTrue(c.submit("b"))
+        self.assertFalse(c.submit("c"))
+        self.assertEqual(list(c.q), ["a", "b"])
+
+
+class UploadLimits(Base):
+    def raw_put(self, name, size, send, hold=0.0):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
+        head = (f"PUT /v1/recordings/{name}?size={size} HTTP/1.1\r\nHost: x\r\n"
+                f"Authorization: Bearer {UPLOAD_TOKEN}\r\nContent-Length: {size}\r\n\r\n")
+        s.sendall(head.encode() + send)
+        return s
+
+    def parts(self):
+        return [n for n in os.listdir(self.dir) if n.endswith(".part")]
+
+    def test_interrupted_put_cleans_part(self):
+        s = self.raw_put(asr_name(1), 8000, b"x" * 800)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not self.parts():
+            time.sleep(0.02)
+        self.assertTrue(self.parts())
+        s.close()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self.parts():
+            time.sleep(0.05)
+        self.assertEqual(self.parts(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, asr_name(1))))
+        self.assertIsNone(self.cat.get_by_name(asr_name(1)))
+
+    def test_stalled_body_times_out_and_frees_worker(self):
+        server.Config.read_timeout = 0.5
+        try:
+            s = self.raw_put(asr_name(1), 8000, b"x" * 800)
+            t = time.monotonic()
+            data = b""
+            while True:  # server must give up on its own and close the connection
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            self.assertLess(time.monotonic() - t, 10)
+            s.close()
+        finally:
+            server.Config.read_timeout = server.DEFAULT_READ_TIMEOUT
+        self.assertEqual(self.parts(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, asr_name(1))))
+        # the server still serves new uploads
+        self.assertEqual(self.upload(asr_name(2), make_asr(5))[0], 201)
+
+    def test_oversize_is_413_and_limit_configurable(self):
+        old = server.Config.max_body
+        server.Config.max_body = 1000
+        try:
+            body = b"y" * 1001
+            st, _, r = self.upload(asr_name(1), body, wait=False)
+            self.assertEqual((st, r), (413, {"error": "too large"}))
+            self.assertEqual(self.upload(asr_name(2), make_asr(5, 1))[0], 201)  # 400 B
+        finally:
+            server.Config.max_body = old
+        self.assertEqual(old, 95 * 1024 * 1024)
