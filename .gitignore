@@ -4,5 +4,3 @@ app/build/
 __pycache__/
 *.pyc
 .DS_Store
-deploy/.env.local
-deploy/runtime/
