@@ -14,7 +14,9 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
     }
 
     var activeConnectedCount: Int {
-        return observer.calls.filter { $0.hasConnected && !$0.hasEnded }.count
+        return observer.calls.filter {
+            CallCounting.counts(outgoing: $0.isOutgoing, connected: $0.hasConnected, ended: $0.hasEnded)
+        }.count
     }
 
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {

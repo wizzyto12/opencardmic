@@ -65,6 +65,15 @@ enum CallAction: Equatable {
     case forget
 }
 
+/// Outgoing calls count from dialing because VoIP apps such as WhatsApp and Viber may never mark
+/// an outgoing call as connected in CallKit. Incoming calls count only once answered.
+enum CallCounting {
+    static func counts(outgoing: Bool, connected: Bool, ended: Bool) -> Bool {
+        if ended { return false }
+        return connected || outgoing
+    }
+}
+
 enum CallNotice {
     static let startedTitle = "Recording call…"
     static let startedBody = "The device is recording this call."

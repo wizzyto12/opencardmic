@@ -322,6 +322,20 @@ final class HashAndAudioTests: XCTestCase {
     }
 }
 
+final class CallCountingTests: XCTestCase {
+    func testOutgoingCountsBeforeConnected() {
+        XCTAssertTrue(CallCounting.counts(outgoing: true, connected: false, ended: false))
+        XCTAssertTrue(CallCounting.counts(outgoing: true, connected: true, ended: false))
+        XCTAssertFalse(CallCounting.counts(outgoing: true, connected: false, ended: true))
+    }
+
+    func testIncomingCountsOnlyWhenAnswered() {
+        XCTAssertFalse(CallCounting.counts(outgoing: false, connected: false, ended: false))
+        XCTAssertTrue(CallCounting.counts(outgoing: false, connected: true, ended: false))
+        XCTAssertFalse(CallCounting.counts(outgoing: false, connected: true, ended: true))
+    }
+}
+
 final class CallPreemptionTests: XCTestCase {
     func testCallStartDuringRunPreemptsAndStarts() {
         XCTAssertEqual(CallPreemptionPolicy.plan(enabled: true, released: false, activeCalls: 1, appRecording: false,
