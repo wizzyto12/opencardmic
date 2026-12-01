@@ -34,6 +34,25 @@ enum CallNotice {
     static let savedBody = "Downloading the recording from the device."
 }
 
+enum CallPreemption: Equatable {
+    case none
+    case stopRunThenStart
+}
+
+enum CallPreemptionPolicy {
+    /// A call that needs a recording started must not wait for a running sync: the run is stopped (not as a user
+    /// Stop, Automatic stays on) and the start follows once it has torn down.
+    static func plan(enabled: Bool, released: Bool, activeCalls: Int, appRecording: Bool, runActive: Bool, stopping: Bool) -> CallPreemption {
+        guard enabled, !released, activeCalls > 0, !appRecording, runActive, !stopping else { return .none }
+        return .stopRunThenStart
+    }
+
+    /// Only a user Stop pauses Automatic and ends in "Stopped".
+    static func pausesAutomatic(_ reason: StopReason) -> Bool { return reason == .user }
+    static func showsStopped(_ reason: StopReason) -> Bool { return reason == .user }
+    static func countsAsFailure(_ reason: StopReason) -> Bool { return false }
+}
+
 /// Decides what to do about the device for the current call state. It never acts on a recording the user
 /// started: only `app` (set by `started`) can be stopped.
 struct CallRecordingMachine {

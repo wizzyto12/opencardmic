@@ -225,7 +225,25 @@ extension SyncController {
             }
             return
         }
-        if control.running || diagnosticBusy || addTask != nil { return }
+        if diagnosticBusy || addTask != nil { return }
+        let plan = CallPreemptionPolicy.plan(enabled: settings.enabled, released: released, activeCalls: calls,
+                                             appRecording: callMachine.app != nil, runActive: control.running,
+                                             stopping: control.stopState == .stopping)
+        if plan == .stopRunThenStart {
+            log("A call connected during a sync: stopping the sync to start recording")
+            requestStop(.preemptedByCall)
+        }
+        if control.running {
+            var waited = 0
+            while control.running && waited < 150 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                waited += 1
+            }
+            if control.running {
+                log("The sync didn't finish stopping in time; the recording will start on the next wake")
+                return
+            }
+        }
 
         await pausePersistentLoop()
         var syncAfter = false

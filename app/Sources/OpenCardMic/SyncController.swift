@@ -321,7 +321,7 @@ final class SyncController: ObservableObject {
     }
 
     func autoSyncNow() {
-        guard autoSync, appPhase != .background else { return }
+        guard autoSync, appPhase != .background, callMachine.app == nil else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil) {
             syncNow()
         } else if pendingUploadCount > 0 {
@@ -973,7 +973,7 @@ final class SyncController: ObservableObject {
         requestStop(.user)
     }
 
-    private func requestStop(_ reason: StopReason) {
+    func requestStop(_ reason: StopReason) {
         guard control.requestStop(reason) else { return }
         stopState = control.stopState
         status = "Stopping…"
@@ -983,7 +983,7 @@ final class SyncController: ObservableObject {
         runTask?.cancel()
         uploadTask?.cancel()
         cachedSession?.cancelPendingWaits()
-        if reason == .user && autoSync {
+        if CallPreemptionPolicy.pausesAutomatic(reason) && autoSync {
             autoPausedByStop = true
             autoSync = false
         }
@@ -1066,7 +1066,8 @@ final class SyncController: ObservableObject {
         if stopped {
             normalizeRowsAfterStop()
             lastSyncText = summary.text
-            status = reason == .user ? "Stopped" : "Interrupted"
+            status = CallPreemptionPolicy.showsStopped(reason ?? .background) ? "Stopped"
+                : (reason == .preemptedByCall ? "Paused for a call" : "Interrupted")
         } else {
             if mode == .sync {
                 lastSync = Date()

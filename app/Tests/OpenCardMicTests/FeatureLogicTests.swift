@@ -324,3 +324,40 @@ final class HashAndAudioTests: XCTestCase {
         XCTAssertEqual(back.cleanupDeleted, 3)
     }
 }
+
+final class CallPreemptionTests: XCTestCase {
+    func testCallStartDuringRunPreemptsAndStarts() {
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: true, released: false, activeCalls: 1, appRecording: false,
+                                                 runActive: true, stopping: false), .stopRunThenStart)
+    }
+
+    func testNoPreemptionWhenNotNeeded() {
+        let base = (true, false, 1, false, true, false)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: false, released: base.1, activeCalls: base.2, appRecording: base.3, runActive: base.4, stopping: base.5), .none)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: base.0, released: true, activeCalls: base.2, appRecording: base.3, runActive: base.4, stopping: base.5), .none)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: base.0, released: base.1, activeCalls: 0, appRecording: base.3, runActive: base.4, stopping: base.5), .none)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: base.0, released: base.1, activeCalls: base.2, appRecording: true, runActive: base.4, stopping: base.5), .none)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: base.0, released: base.1, activeCalls: base.2, appRecording: base.3, runActive: false, stopping: base.5), .none)
+        XCTAssertEqual(CallPreemptionPolicy.plan(enabled: base.0, released: base.1, activeCalls: base.2, appRecording: base.3, runActive: true, stopping: true), .none)
+    }
+
+    func testPreemptReasonIsNotAUserStopOrFailure() {
+        XCTAssertFalse(CallPreemptionPolicy.pausesAutomatic(.preemptedByCall))
+        XCTAssertFalse(CallPreemptionPolicy.showsStopped(.preemptedByCall))
+        XCTAssertFalse(CallPreemptionPolicy.countsAsFailure(.preemptedByCall))
+        XCTAssertTrue(CallPreemptionPolicy.pausesAutomatic(.user))
+        XCTAssertTrue(CallPreemptionPolicy.showsStopped(.user))
+        var c = RunControl()
+        _ = c.begin()
+        XCTAssertTrue(c.requestStop(.preemptedByCall))
+        XCTAssertFalse(c.requestStop(.user))
+        c.finish()
+        XCTAssertEqual(c.stopState, .none)
+        XCTAssertTrue(c.canStart)
+    }
+
+    func testStartFollowsOncePreemptedRunIsGone() {
+        var m = CallRecordingMachine()
+        XCTAssertEqual(m.decide(enabled: true, released: false, activeCalls: 1, device: .idle), .start)
+    }
+}

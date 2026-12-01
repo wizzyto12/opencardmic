@@ -10,6 +10,7 @@ enum StopReason: Equatable {
     case user
     case background
     case release
+    case preemptedByCall
 }
 
 enum AppPhase: Equatable {
