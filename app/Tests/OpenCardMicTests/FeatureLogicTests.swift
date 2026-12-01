@@ -39,26 +39,23 @@ final class RecordProtocolTests: XCTestCase {
         XCTAssertFalse(CardProtocol.parseDeleteReply([0x02]))
     }
 
-    func testSafetyLimitEncodingBounds() throws {
-        XCTAssertEqual(try CardProtocol.encodeStartRecord(timeoutSec: 7200), [0x01, 0x1C, 0x20])
-        XCTAssertEqual(try CardProtocol.encodeStartRecord(timeoutSec: 64_800), [0x01, 0xFD, 0x20])
-        XCTAssertEqual(try CardProtocol.encodeStartRecord(timeoutSec: 10), [0x01, 0x00, 0x0A])
-        XCTAssertThrowsError(try CardProtocol.encodeStartRecord(timeoutSec: 0))
-        XCTAssertThrowsError(try CardProtocol.encodeStartRecord(timeoutSec: 64_801))
+    func testStartPayloadIsDecorativeAndLimitIsAppSide() {
+        XCTAssertEqual(CardProtocol.encodeStartRecord(), [0x01, 0x00, 0x00])
         XCTAssertEqual(RecordingLimit.seconds(hours: 2), 7200)
         XCTAssertEqual(RecordingLimit.seconds(hours: 0), 3600)
-        XCTAssertEqual(RecordingLimit.seconds(hours: 99), 64_800)
+        XCTAssertEqual(RecordingLimit.seconds(hours: 99), RecordingLimit.deviceCapSeconds)
+        XCTAssertEqual(RecordingLimit.maxHours, 5)
         XCTAssertEqual(RecordingLimit.defaultHours, 2)
         XCTAssertEqual(CardProtocol.encodeStopRecord(), [0x02, 0x00])
     }
 
     func testRecordAndDeleteOpcodesAreGatedByScope() throws {
-        let start = try CardProtocol.encodeStartRecord(timeoutSec: 600)
+        let start = CardProtocol.encodeStartRecord()
         XCTAssertThrowsError(try CardProtocol.validate(start))
         XCTAssertThrowsError(try CardProtocol.validate(start, scope: .cleanup))
         XCTAssertNoThrow(try CardProtocol.validate(start, scope: .recording))
         XCTAssertNoThrow(try CardProtocol.validate([0x02, 0x00], scope: .recording))
-        for bad: [UInt8] in [[0x02], [0x02, 0x01], [0x02, 0x02], [0x01], [0x01, 0x00, 0x00], [0x01, 0x00]] {
+        for bad: [UInt8] in [[0x02], [0x02, 0x01], [0x02, 0x02], [0x01], [0x01, 0x00], [0x01, 0x00, 0x0A], [0x01, 0x1C, 0x20], [0x01, 0x00, 0x00, 0x00]] {
             XCTAssertThrowsError(try CardProtocol.validate(bad, scope: .recording), CardProtocol.hex(bad))
         }
         XCTAssertThrowsError(try CardProtocol.validate([0x02, 0x00]))
@@ -154,7 +151,7 @@ final class CallStateMachineTests: XCTestCase {
         XCTAssertFalse(s.keepAlive)
         s.hours = 40
         s.normalize()
-        XCTAssertEqual(s.timeoutSec, 64_800)
+        XCTAssertEqual(s.limitSec, 18_000)
     }
 }
 
@@ -359,5 +356,133 @@ final class CallPreemptionTests: XCTestCase {
     func testStartFollowsOncePreemptedRunIsGone() {
         var m = CallRecordingMachine()
         XCTAssertEqual(m.decide(enabled: true, released: false, activeCalls: 1, device: .idle), .start)
+    }
+}
+
+final class SafetyLimitAndDeviceStopTests: XCTestCase {
+    private func app(started: TimeInterval = 0, limit: Int? = 7200, name: String? = "20261201_140500.asr") -> AppRecording {
+        return AppRecording(serial: "A", filename: name, startedAt: Date(timeIntervalSince1970: started), limitSec: limit)
+    }
+
+    func testDeadlineDecision() {
+        let a = app()
+        XCTAssertFalse(LimitClock.isExpired(a, now: Date(timeIntervalSince1970: 7199), fallbackLimitSec: 100))
+        XCTAssertTrue(LimitClock.isExpired(a, now: Date(timeIntervalSince1970: 7200), fallbackLimitSec: 100))
+        let legacy = app(limit: nil)
+        XCTAssertTrue(LimitClock.isExpired(legacy, now: Date(timeIntervalSince1970: 100), fallbackLimitSec: 100))
+        XCTAssertEqual(LimitClock.secondsUntilNextCheck(a, now: Date(timeIntervalSince1970: 0), fallbackLimitSec: 0), 60)
+        XCTAssertEqual(LimitClock.secondsUntilNextCheck(a, now: Date(timeIntervalSince1970: 7190), fallbackLimitSec: 0), 10)
+        XCTAssertEqual(LimitClock.secondsUntilNextCheck(a, now: Date(timeIntervalSince1970: 9000), fallbackLimitSec: 0), 1)
+    }
+
+    func testExpiredLimitStopsEvenWhileACallIsActiveOrAfterDisabling() {
+        var m = CallRecordingMachine(app: app())
+        XCTAssertTrue(m.needsDeviceState(enabled: true, released: false, activeCalls: 1, limitExpired: true))
+        XCTAssertEqual(m.decide(enabled: true, released: false, activeCalls: 1, device: .recording, limitExpired: true), .stop)
+        var n = CallRecordingMachine(app: app())
+        XCTAssertEqual(n.decide(enabled: false, released: false, activeCalls: 0, device: .recording, limitExpired: true), .stop)
+        var live = CallRecordingMachine(app: app())
+        XCTAssertEqual(live.decide(enabled: true, released: false, activeCalls: 1, device: .recording, limitExpired: false), .none)
+        var idle = CallRecordingMachine(app: app())
+        XCTAssertEqual(idle.decide(enabled: true, released: false, activeCalls: 1, device: .idle, limitExpired: true), .forget)
+        var rel = CallRecordingMachine(app: app())
+        XCTAssertEqual(rel.decide(enabled: true, released: true, activeCalls: 1, device: nil, limitExpired: true), .forget)
+        var unknown = CallRecordingMachine(app: app())
+        XCTAssertEqual(unknown.decide(enabled: true, released: false, activeCalls: 1, device: nil, limitExpired: true), .none)
+        var none = CallRecordingMachine()
+        XCTAssertEqual(none.decide(enabled: true, released: false, activeCalls: 0, device: .recording, limitExpired: true), .none)
+    }
+
+    func testStartedStoresTheLimit() {
+        var m = CallRecordingMachine()
+        m.started(serial: "A", filename: "x", at: Date(timeIntervalSince1970: 5), limitSec: 3600)
+        XCTAssertEqual(m.app?.limitSec, 3600)
+        let old = Data("{\"serial\":\"A\",\"startedAt\":5}".utf8)
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .secondsSince1970
+        XCTAssertNil(try? dec.decode(AppRecording.self, from: old).limitSec)
+    }
+
+    func testUnsolicitedStopNotice() {
+        let payload: [UInt8] = [0x01, 0x00] + Array("20261201_140500.asr".utf8)
+        let n = CardProtocol.parseRecordingStoppedNotice(payload)
+        XCTAssertEqual(n?.filename, "20261201_140500.asr")
+        XCTAssertEqual(n?.state, .idle)
+        XCTAssertNil(CardProtocol.parseRecordingStoppedNotice([0x00, 0x01]))
+        XCTAssertNil(CardProtocol.parseRecordingStoppedNotice([]))
+    }
+
+    func testDeviceStopClearsOnlyTheAppStartedRecording() {
+        var m = CallRecordingMachine(app: app())
+        XCTAssertFalse(m.deviceStopped(filename: "20261201_150000.asr"))
+        XCTAssertNotNil(m.app)
+        XCTAssertTrue(m.deviceStopped(filename: "20261201_140500.asr"))
+        XCTAssertNil(m.app)
+        var noName = CallRecordingMachine(app: app(name: nil))
+        XCTAssertTrue(noName.deviceStopped(filename: "20261201_140500.asr"))
+        var user = CallRecordingMachine()
+        XCTAssertFalse(user.deviceStopped(filename: "20261201_140500.asr"))
+        var anyName = CallRecordingMachine(app: app())
+        XCTAssertTrue(anyName.deviceStopped(filename: nil))
+    }
+
+    func testStopJudgementHandlesNoReplyAndRefusal() {
+        let ok = StopRecordReply(ok: true, durationS: 3, filename: nil)
+        let refused = StopRecordReply(ok: false, durationS: nil, filename: nil)
+        XCTAssertEqual(RecordStopJudge.judge(reply: ok, stateAfter: nil), .stopped)
+        XCTAssertEqual(RecordStopJudge.judge(reply: nil, stateAfter: .idle), .stopped)
+        XCTAssertEqual(RecordStopJudge.judge(reply: nil, stateAfter: .recording), .stillRecording)
+        XCTAssertEqual(RecordStopJudge.judge(reply: nil, stateAfter: nil), .unknown)
+        XCTAssertEqual(RecordStopJudge.judge(reply: refused, stateAfter: .recording), .refused)
+        XCTAssertEqual(RecordStopJudge.judge(reply: refused, stateAfter: .idle), .stopped)
+        XCTAssertEqual(RecordStopJudge.judge(reply: refused, stateAfter: nil), .refused)
+        XCTAssertEqual(CardProtocol.parseStopReply([0x00, 0x00])?.ok, false)
+    }
+}
+
+final class DangerousOpcodeTests: XCTestCase {
+    func testNoDangerousFrameIsEverAllowedInAnyScope() {
+        let dangerous: [[UInt8]] = [
+            [0x09], [0xFA], [0xFA, 0x00], [0xFA, 0xF0], [0xE9], [0xE9, 0x00], [0xE9, 0xAA], [0xE9, 0xFF],
+            [0x1D], [0xF8], [0xF8, 0x00], [0xF8, 0x01, 0x01], [0xF8, 0x02, 0x01], [0xE6], [0xE6, 0x01], [0xE6, 0x03],
+            [0xF6], [0xF6, 0x00], [0xF6, 0x03], [0x07], [0x07, 0x10], [0x0B], [0x0B, 0x00], [0x0B, 0x02], [0x0B, 0x01, 0x00],
+            [0x0F], [0x0F, 0x01, 0x01], [0xE4], [0xE4, 0x01], [0xE4, 0x02], [0xEA], [0xEA, 0x01], [0xF7], [0xF7, 0x01],
+            [0xF3, 0x01], [0xF0], [0xF0, 0x41], [0xF1], [0xF1, 0x41], [0xF9], [0xF9, 0x02], [0xFB], [0xFD], [0xFF], [0xFC],
+            [0x06, 0x01, 0x41], [0x08], [0x08, 0x01]
+        ]
+        for frame in dangerous {
+            for scope in [CommandScope.read, .recording, .cleanup] {
+                XCTAssertThrowsError(try CardProtocol.validate(frame, scope: scope), "\(CardProtocol.hex(frame)) \(scope)")
+            }
+        }
+        XCTAssertNoThrow(try CardProtocol.validate([0x0B, 0x01]))
+    }
+
+    func testEveryOpcodeOnlyPassesWithItsAllowlistedShape() {
+        var allowed = Set<String>()
+        for op in 0...255 {
+            for payload in [[], [0x00], [0x01], [0x00, 0x00], [0x01, 0x00]] as [[UInt8]] {
+                for scope in [CommandScope.read, .recording, .cleanup] {
+                    if (try? CardProtocol.validate([UInt8(op)] + payload, scope: scope)) != nil {
+                        allowed.insert(String(format: "%02X", op))
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "E1", "E8"]), "\(allowed.sorted())")
+    }
+
+    func testNothingWritesToCharacteristicFive() throws {
+        let fm = FileManager.default
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic/CardSession.swift"),
+                          here.appendingPathComponent("../../../app/Sources/OpenCardMic/CardSession.swift")]
+        guard let url = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else { throw XCTSkip("source not found") }
+        let src = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(src.contains("char(5)"))
+        XCTAssertFalse(src.lowercased().contains("6e400005"))
+        XCTAssertFalse(src.contains("char(1)"))
+        XCTAssertEqual(src.components(separatedBy: "writeValue(").count - 1, 2)
+        XCTAssertEqual(src.components(separatedBy: "chars[CardProtocol.char(3)]").count - 1, 1)
     }
 }

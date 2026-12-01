@@ -133,12 +133,15 @@ struct SettingsView: View {
                 Toggle("Keep running in background (experimental)",
                        isOn: Binding(get: { controller.callSettings.keepAlive },
                                      set: { controller.setCallKeepAlive($0) }))
+                Text("Without this, the app may miss the end of a call and the safety limit becomes the fallback.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
             }
         } header: {
             Text("Calls")
         } footer: {
             Text(controller.callSettings.enabled
-                 ? "The app keeps the device connected and starts it when a call connects. The device stops by itself at the safety limit. The experimental option plays silent audio and uses more battery."
+                 ? "The app keeps the device connected and starts recording when a call connects. The app stops it at the safety limit; the device itself stops at 5 hours. Without \"Keep running in background\" the app may miss the end of a call, and the safety limit becomes the fallback. The experimental option plays silent audio and uses more battery."
                  : "When on, the device records phone calls and the app downloads them afterwards.")
         }
     }
@@ -256,7 +259,7 @@ struct SettingsView: View {
             NavigationLink(value: SettingsRoute.logs) {
                 Label("Logs", systemImage: "doc.text")
             }
-            Button("Start test recording (10 s)") { controller.runDiagnostic(.startTest) }
+            Button("Start test recording") { controller.runDiagnostic(.startTest) }
                 .disabled(diagnosticsDisabled)
             Button("Stop recording") { controller.runDiagnostic(.stop) }
                 .disabled(diagnosticsDisabled)

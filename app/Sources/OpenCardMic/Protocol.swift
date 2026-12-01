@@ -108,7 +108,7 @@ enum CardProtocol {
     // characteristic 6e400003, and nothing in the app writes to any other characteristic.
     //
     // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
-    // Opcodes 01/02 (record start, stop `02 00` only) are allowed only with scope `.recording`, used by the call
+    // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. Everything else stays forbidden.
     @discardableResult
@@ -136,8 +136,7 @@ enum CardProtocol {
         case opStorage:
             ok = payload.isEmpty
         case opStartRecord:
-            ok = scope == .recording && payload.count == 2
-                && RecordingLimit.isValidSeconds((Int(payload[0]) << 8) | Int(payload[1]))
+            ok = scope == .recording && payload == [0x00, 0x00]
         case opRecordControl:
             ok = scope == .recording && payload == [0x00]
         case opDelete:

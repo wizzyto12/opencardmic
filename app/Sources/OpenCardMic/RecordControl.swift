@@ -36,11 +36,13 @@ struct StopRecordReply: Equatable {
     let filename: String?
 }
 
+/// The safety limit is enforced by the app, not the device: the firmware ignores the payload of opcode 01 and
+/// stops by itself only at its hard-coded cap of 18000 s (5 h). The picker therefore stops at that cap.
 enum RecordingLimit {
     static let minHours = 1
-    static let maxHours = 18
+    static let maxHours = 5
     static let defaultHours = 2
-    static let maxSeconds = 64_800
+    static let deviceCapSeconds = 18_000
 
     static func clampHours(_ h: Int) -> Int {
         return min(maxHours, max(minHours, h))
@@ -48,10 +50,6 @@ enum RecordingLimit {
 
     static func seconds(hours: Int) -> Int {
         return clampHours(hours) * 3600
-    }
-
-    static func isValidSeconds(_ s: Int) -> Bool {
-        return s >= 1 && s <= maxSeconds
     }
 }
 
@@ -67,11 +65,9 @@ extension CardProtocol {
     static let opRecordControl: UInt8 = 0x02
     static let opDelete: UInt8 = 0x05
 
-    static func encodeStartRecord(timeoutSec: Int) throws -> [UInt8] {
-        guard RecordingLimit.isValidSeconds(timeoutSec) else {
-            throw ForbiddenCommand("record timeout must be 1...\(RecordingLimit.maxSeconds) s")
-        }
-        return [opStartRecord, UInt8((timeoutSec >> 8) & 0xFF), UInt8(timeoutSec & 0xFF)]
+    /// `01 00 00`: the payload is decorative (the firmware only logs it), exactly as the vendor app sends it.
+    static func encodeStartRecord() -> [UInt8] {
+        return [opStartRecord, 0x00, 0x00]
     }
 
     static func encodeStopRecord() -> [UInt8] { return [opRecordControl, 0x00] }
@@ -120,6 +116,13 @@ extension CardProtocol {
             if payload.count > 4 { name = asciiName(payload[4...]) }
         }
         return StopRecordReply(ok: payload[1] == 1, durationS: dur, filename: name)
+    }
+
+    /// An opcode-01 frame with no start pending: the device announces that it stopped recording
+    /// (`01 01 <state> <filename>`, sent at its 5 h cap).
+    static func parseRecordingStoppedNotice(_ payload: [UInt8]) -> StartRecordReply? {
+        guard let r = parseStartReply(payload), r.ok else { return nil }
+        return r
     }
 
     /// Op 05 reply: `[1]` means deleted. Anything else is a failure.

@@ -93,7 +93,42 @@ extension SyncController {
         } else {
             dropLinkSoon()
         }
+        updateLimitWatchdog()
         evaluateCallSoon()
+    }
+
+    func updateLimitWatchdog() {
+        if callMachine.app == nil {
+            limitTask?.cancel()
+            limitTask = nil
+            return
+        }
+        if limitTask != nil { return }
+        limitTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let me = self, let app = me.callMachine.app else { break }
+                let secs = LimitClock.secondsUntilNextCheck(app, now: Date(), fallbackLimitSec: me.callSettings.limitSec)
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+                if Task.isCancelled { break }
+                self?.evaluateCallSoon()
+            }
+            self?.limitTask = nil
+        }
+    }
+
+    /// The device pushed `01 01 <state> <filename>` (its own 5 h cap, or any stop it announces on its own).
+    func deviceStoppedRecording(_ reply: StartRecordReply) {
+        guard callMachine.deviceStopped(filename: reply.filename) else {
+            log("Device stopped a recording that this app didn't start; leaving it alone")
+            return
+        }
+        saveCallApp()
+        updateLimitWatchdog()
+        log("The device stopped the call recording on its own")
+        if callSettings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
+        if control.canStart && addTask == nil && addPhase == nil, let card = selectedCard, !releasedSerials.contains(card.serial) {
+            startRun(.sync)
+        }
     }
 
     func linkLost() {
@@ -216,8 +251,11 @@ extension SyncController {
         }
         let released = releasedSerials.contains(card.serial)
         let calls = callMonitor.activeConnectedCount
-        if !callMachine.needsDeviceState(enabled: settings.enabled, released: released, activeCalls: calls) {
-            let a = callMachine.decide(enabled: settings.enabled, released: released, activeCalls: calls, device: nil)
+        let expired = callMachine.app.map { LimitClock.isExpired($0, now: Date(), fallbackLimitSec: settings.limitSec) } ?? false
+        if expired { log("Call recording: the safety limit has passed") }
+        if !callMachine.needsDeviceState(enabled: settings.enabled, released: released, activeCalls: calls, limitExpired: expired) {
+            let a = callMachine.decide(enabled: settings.enabled, released: released, activeCalls: calls, device: nil,
+                                       limitExpired: expired)
             if a == .forget {
                 log("Call recording: released device left alone; it stops at its safety limit")
                 callMachine.finished()
@@ -256,13 +294,15 @@ extension SyncController {
             let info = try await s.deviceInfo()
             let state = RecordState(code: info.recState)
             let action = callMachine.decide(enabled: settings.enabled, released: released,
-                                            activeCalls: callMonitor.activeConnectedCount, device: state)
+                                            activeCalls: callMonitor.activeConnectedCount, device: state,
+                                            limitExpired: expired)
             switch action {
             case .start:
-                let reply = try await s.startRecording(timeoutSec: settings.timeoutSec)
+                let reply = try await s.startRecording()
                 if let r = reply, r.ok {
-                    callMachine.started(serial: card.serial, filename: r.filename, at: Date())
+                    callMachine.started(serial: card.serial, filename: r.filename, at: Date(), limitSec: settings.limitSec)
                     saveCallApp()
+                    updateLimitWatchdog()
                     log("Call recording started (limit \(settings.hours) h)")
                     if settings.notify { Notifier.post(title: CallNotice.startedTitle, body: CallNotice.startedBody) }
                 } else {
@@ -271,21 +311,23 @@ extension SyncController {
                 }
                 callDirty = true
             case .stop:
-                let reply = try await s.stopRecording()
-                if reply?.ok == true {
+                let verdict = try await s.stopRecording()
+                if verdict == .stopped {
                     callMachine.finished()
                     saveCallApp()
+                    updateLimitWatchdog()
                     log("Call recording stopped")
                     if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
                     syncAfter = true
                     callDirty = true
                 } else {
-                    log("Call recording: the stop command was not confirmed; will retry on the next wake")
+                    log("Call recording: the stop was not confirmed (\(verdict)); will retry on the next wake")
                 }
             case .forget:
                 log("Call recording: the device is already idle")
                 callMachine.finished()
                 saveCallApp()
+                updateLimitWatchdog()
             case .none:
                 break
             }
@@ -326,11 +368,17 @@ extension SyncController {
             s.resetForNewOperation(keepLink: true)
             switch action {
             case .startTest:
-                let r = try await s.startRecording(timeoutSec: 10)
-                log("Diagnostics: start test recording (10 s) → \(String(describing: r))")
+                let r = try await s.startRecording()
+                log("Diagnostics: start test recording → \(String(describing: r)); the app stops it after 10 s")
+                if r?.ok == true {
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        self?.runDiagnostic(.stop)
+                    }
+                }
             case .stop:
-                let r = try await s.stopRecording()
-                log("Diagnostics: stop recording → \(String(describing: r))")
+                let v = try await s.stopRecording()
+                log("Diagnostics: stop recording → \(v)")
             case .readState:
                 let info = try await s.deviceInfo()
                 log("Diagnostics: record state \(RecordState(code: info.recState)), last update \(String(describing: s.lastRecordState))")

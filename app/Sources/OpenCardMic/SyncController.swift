@@ -61,6 +61,7 @@ final class SyncController: ObservableObject {
     @Published var diagnosticBusy = false
     var callMachine = CallRecordingMachine()
     var callTask: Task<Void, Never>?
+    var limitTask: Task<Void, Never>?
     var callDirty = false
     var persistentTask: Task<Void, Never>?
     var persistentSeq = 0
@@ -136,6 +137,9 @@ final class SyncController: ObservableObject {
         }
         s.onRestore = { [weak self] in
             self?.refreshFeatures()
+        }
+        s.onDeviceStoppedRecording = { [weak self] reply in
+            self?.deviceStoppedRecording(reply)
         }
         cachedSession = s
         return s

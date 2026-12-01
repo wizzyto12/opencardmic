@@ -6,7 +6,7 @@ struct CallRecordingSettings: Equatable {
     var notify = true
     var keepAlive = false
 
-    var timeoutSec: Int { return RecordingLimit.seconds(hours: hours) }
+    var limitSec: Int { return RecordingLimit.seconds(hours: hours) }
 
     mutating func normalize() {
         hours = RecordingLimit.clampHours(hours)
@@ -18,6 +18,44 @@ struct AppRecording: Codable, Equatable {
     var serial: String
     var filename: String?
     var startedAt: Date
+    var limitSec: Int? = nil
+
+    func deadline(fallbackLimitSec: Int) -> Date {
+        return startedAt.addingTimeInterval(TimeInterval(limitSec ?? fallbackLimitSec))
+    }
+}
+
+/// The app-side safety limit.
+enum LimitClock {
+    static func isExpired(_ app: AppRecording, now: Date, fallbackLimitSec: Int) -> Bool {
+        return now >= app.deadline(fallbackLimitSec: fallbackLimitSec)
+    }
+
+    /// Seconds to sleep before the next check: until the deadline, at most `maxSleep` (the watchdog re-checks).
+    static func secondsUntilNextCheck(_ app: AppRecording, now: Date, fallbackLimitSec: Int, maxSleep: Double = 60) -> Double {
+        let left = app.deadline(fallbackLimitSec: fallbackLimitSec).timeIntervalSince(now)
+        return min(maxSleep, max(1, left))
+    }
+}
+
+enum StopJudgement: Equatable {
+    case stopped
+    case refused
+    case stillRecording
+    case unknown
+}
+
+enum RecordStopJudge {
+    /// Success sends no reply (only `02 <cmd> 00` on refusal), while a live log also showed a reply with ok=1.
+    /// So: ok reply → stopped; otherwise the state read after the command decides.
+    static func judge(reply: StopRecordReply?, stateAfter: RecordState?) -> StopJudgement {
+        if let r = reply, r.ok { return .stopped }
+        if let s = stateAfter {
+            if s.isIdle { return .stopped }
+            if s == .recording || s == .paused { return reply == nil ? .stillRecording : .refused }
+        }
+        return reply == nil ? .unknown : .refused
+    }
 }
 
 enum CallAction: Equatable {
@@ -68,14 +106,21 @@ struct CallRecordingMachine {
     }
 
     /// True when `decide` needs the device's record state (so the caller must be connected to ask).
-    func needsDeviceState(enabled: Bool, released: Bool, activeCalls: Int) -> Bool {
+    func needsDeviceState(enabled: Bool, released: Bool, activeCalls: Int, limitExpired: Bool = false) -> Bool {
         if starting { return false }
+        if limitExpired && app != nil { return !released }
         if callActive(enabled: enabled, released: released, activeCalls: activeCalls) { return app == nil }
         return app != nil && !released
     }
 
-    mutating func decide(enabled: Bool, released: Bool, activeCalls: Int, device: RecordState?) -> CallAction {
+    mutating func decide(enabled: Bool, released: Bool, activeCalls: Int, device: RecordState?,
+                         limitExpired: Bool = false) -> CallAction {
         if starting { return .none }
+        if limitExpired && app != nil {
+            if released { return .forget }
+            guard let d = device else { return .none }
+            return d.isIdle ? .forget : .stop
+        }
         if callActive(enabled: enabled, released: released, activeCalls: activeCalls) {
             if app != nil { return .none }
             guard let d = device, d.isIdle else { return .none }
@@ -88,9 +133,19 @@ struct CallRecordingMachine {
         return d.isIdle ? .forget : .stop
     }
 
-    mutating func started(serial: String, filename: String?, at: Date) {
+    mutating func started(serial: String, filename: String?, at: Date, limitSec: Int? = nil) {
         starting = false
-        app = AppRecording(serial: serial, filename: filename, startedAt: at)
+        app = AppRecording(serial: serial, filename: filename, startedAt: at, limitSec: limitSec)
+    }
+
+    /// The device announced that it stopped recording `filename`. True when this was the app-started recording
+    /// (it is then cleared and the post-call sync should follow). A user-started recording is never ours.
+    mutating func deviceStopped(filename: String?) -> Bool {
+        guard let a = app else { return false }
+        if let f = filename, let mine = a.filename, f != mine { return false }
+        app = nil
+        starting = false
+        return true
     }
 
     mutating func startFailed() {

@@ -30,6 +30,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private(set) var lastRecordState: RecordStateReport?
     var onLinkLost: (@MainActor () -> Void)?
     var onRestore: (@MainActor () -> Void)?
+    var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
     var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
 
     private let stepWaiter = OneShotWaiter<Void>()
@@ -491,8 +492,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     }
 
     /// Opcode 01 (start recording). Only the call recorder and the Diagnostics button use this.
-    func startRecording(timeoutSec: Int) async throws -> StartRecordReply? {
-        let frame = try CardProtocol.encodeStartRecord(timeoutSec: timeoutSec)
+    func startRecording() async throws -> StartRecordReply? {
+        let frame = CardProtocol.encodeStartRecord()
         drain(CardProtocol.opStartRecord)
         try await send(frame, scope: .recording)
         guard let payload = try await wait(CardProtocol.opStartRecord, timeout: 3) else {
@@ -503,16 +504,31 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         return CardProtocol.parseStartReply(payload)
     }
 
-    /// Opcode `02 00` (stop recording). Only the call recorder and the Diagnostics button use this.
-    func stopRecording() async throws -> StopRecordReply? {
+    /// Opcode `02 00` (stop recording). Only the call recorder and the Diagnostics button use this. The firmware
+    /// sends no reply on success and `02 <cmd> 00` on refusal, so the outcome is decided by `RecordStopJudge`
+    /// from the reply (if any) and a fresh record-state read.
+    func stopRecording() async throws -> StopJudgement {
         drain(CardProtocol.opRecordControl)
         try await send(CardProtocol.encodeStopRecord(), scope: .recording)
-        guard let payload = try await wait(CardProtocol.opRecordControl, timeout: 3) else {
-            log("No response to 02 (stop recording)")
-            return nil
+        var reply: StopRecordReply? = nil
+        if let payload = try await wait(CardProtocol.opRecordControl, timeout: 2) {
+            log("Stop recording reply: \(CardProtocol.hex(Array(payload.prefix(40))))")
+            reply = CardProtocol.parseStopReply(payload)
+        } else {
+            log("No reply to 02 (normal on success); confirming with the record state")
         }
-        log("Stop recording reply: \(CardProtocol.hex(Array(payload.prefix(40))))")
-        return CardProtocol.parseStopReply(payload)
+        if reply?.ok == true { return .stopped }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let state = try? await readRecordState()
+        let verdict = RecordStopJudge.judge(reply: reply, stateAfter: state)
+        log("Stop recording: \(verdict)")
+        return verdict
+    }
+
+    /// Fresh record state: the 24 device info reply (and the unsolicited 00 update when one arrives).
+    func readRecordState() async throws -> RecordState {
+        let info = try await deviceInfo()
+        return RecordState(code: info.recState)
     }
 
     /// Opcode 05 for one strictly-named recording. Only the delete-after-backup path calls this.
@@ -774,6 +790,16 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         let op = bytes[0]
         let payload = Array(bytes.dropFirst())
+        if op == CardProtocol.opStartRecord, !opWaiter(op).isPending {
+            if let notice = CardProtocol.parseRecordingStoppedNotice(payload) {
+                log("<- device stopped recording \(notice.filename ?? "?")")
+                lastRecordState = RecordStateReport(state: notice.state ?? .idle, durationS: nil, filename: nil)
+                onDeviceStoppedRecording?(notice)
+            } else {
+                log("<- unexpected 01 frame \(CardProtocol.hex(Array(bytes.prefix(40))))")
+            }
+            return
+        }
         if op == CardProtocol.opRecordState {
             lastRecordState = CardProtocol.parseRecordState(payload)
             log("<- record-state \(CardProtocol.hex(bytes))")
