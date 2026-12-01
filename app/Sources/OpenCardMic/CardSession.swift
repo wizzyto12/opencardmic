@@ -24,10 +24,18 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private(set) var disconnected = false
     /// Set when a disconnect could not be confirmed: the controller must not reuse this session.
     private(set) var retired = false
+    /// True once bind and subscriptions are done and the link is up; reset by any disconnect or reset.
+    private(set) var isOpen = false
+    /// The last unsolicited record-state update (opcode 00) seen on this link.
+    private(set) var lastRecordState: RecordStateReport?
+    var onLinkLost: (@MainActor () -> Void)?
+    var onRestore: (@MainActor () -> Void)?
+    var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
 
     private let stepWaiter = OneShotWaiter<Void>()
     private let scanWaiter = OneShotWaiter<UUID?>()
     private let disconnectWaiter = OneShotWaiter<Void>()
+    private let dropWaiter = OneShotWaiter<Void>()
     private var opWaiters: [UInt8: OneShotWaiter<[UInt8]?>] = [:]
     private var terminalError: Error?
     private var seenAdvertised = Set<UUID>()
@@ -38,7 +46,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     private static let queuedOps: Set<UInt8> = [CardProtocol.opBind, CardProtocol.opDeviceInfo,
                                                 CardProtocol.opList, CardProtocol.opFetch,
-                                                CardProtocol.opChannel, CardProtocol.opStorage]
+                                                CardProtocol.opChannel, CardProtocol.opStorage,
+                                                CardProtocol.opStartRecord, CardProtocol.opRecordControl,
+                                                CardProtocol.opDelete]
     private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
 
@@ -59,20 +69,49 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// Creates the CBCentralManager (this is what triggers the Bluetooth permission prompt).
     func startManager() {
         if central == nil {
-            central = CBCentralManager(delegate: self, queue: DispatchQueue.main, options: nil)
+            let options: [String: Any] = [CBCentralManagerOptionRestoreIdentifierKey: "com.wizzyto12.opencardmic.central"]
+            central = CBCentralManager(delegate: self, queue: DispatchQueue.main, options: options)
         }
     }
 
     /// Clears everything that belongs to a previous operation (the manager is kept). Any wait still
     /// pending is resolved (cancelled), never abandoned.
-    func resetForNewOperation() {
+    /// With `keepLink` an open connection is kept and reused; otherwise everything about the link is cleared.
+    func resetForNewOperation(keepLink: Bool = false) {
         terminalError = nil
         cancelPendingWaits()
         queues = [:]
         fileSink = nil
+        if keepLink && isOpen { return }
         chars = [:]
         peripheral = nil
         disconnected = false
+        isOpen = false
+        lastRecordState = nil
+    }
+
+    /// Chooses a peripheral by the identifier saved at pairing, without scanning (also after state restoration).
+    func selectKnown(_ id: UUID) throws {
+        var found = discovered[id]
+        if found == nil, let c = central {
+            found = c.retrievePeripherals(withIdentifiers: [id]).first
+        }
+        guard let p = found else {
+            throw SyncFailure("The device isn't known to Bluetooth yet")
+        }
+        discovered[id] = p
+        peripheral = p
+        p.delegate = self
+    }
+
+    func clearRecordStateUpdate() {
+        lastRecordState = nil
+    }
+
+    /// Returns when the open link drops (or the task is cancelled).
+    func waitForLinkDrop() async {
+        guard isOpen else { return }
+        _ = try? await dropWaiter.wait(tag: "drop", timeout: 86_400, onTimeout: { .success(()) }, start: {})
     }
 
     /// Resolves every pending wait of the current operation (Stop, teardown).
@@ -251,15 +290,16 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     // MARK: connect + open
 
-    func connectAndOpen(attempts: Int = 3) async throws {
+    func connectAndOpen(attempts: Int = 3, connectTimeout: Double = 10) async throws {
         guard let p = peripheral else { throw SyncFailure("No device selected") }
         var last: Error = SyncFailure("No connection to the device")
         for i in 1...attempts {
             do {
                 try Task.checkCancellation()
                 log("Connecting, attempt \(i)/\(attempts)")
-                try await connectOnce(p)
+                try await connectOnce(p, timeout: connectTimeout)
                 try await openSession(p)
+                isOpen = true
                 return
             } catch {
                 if isCancellationError(error) || Task.isCancelled {
@@ -304,11 +344,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         return ok
     }
 
-    private func connectOnce(_ p: CBPeripheral) async throws {
+    private func connectOnce(_ p: CBPeripheral, timeout: Double) async throws {
         disconnected = false
+        isOpen = false
         chars = [:]
         queues = [:]
-        try await step("connect", "connecting", timeout: 10) {
+        try await step("connect", "connecting", timeout: timeout) {
             self.central?.connect(p, options: nil)
         }
         log("Connected")
@@ -362,6 +403,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func disconnect() async {
         cancelPendingWaits()
         fileSink = nil
+        isOpen = false
+        dropWaiter.resolveAny(.success(()))
         guard let p = peripheral else {
             log("Disconnected from device")
             return
@@ -377,10 +420,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     // MARK: sending (the only path to characteristic 0003)
 
-    private func send(_ frame: [UInt8]) async throws {
+    private func send(_ frame: [UInt8], scope: CommandScope = .read) async throws {
         if let e = terminalError { throw e }
         try Task.checkCancellation()
-        try CardProtocol.validate(frame)
+        try CardProtocol.validate(frame, scope: scope)
         guard let p = peripheral, let ch = chars[CardProtocol.char(3)] else {
             throw SyncFailure("No connection for writing")
         }
@@ -445,6 +488,44 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             throw SyncFailure("Response to 24 too short: \(CardProtocol.hex(payload))")
         }
         return info
+    }
+
+    /// Opcode 01 (start recording). Only the call recorder and the Diagnostics button use this.
+    func startRecording(timeoutSec: Int) async throws -> StartRecordReply? {
+        let frame = try CardProtocol.encodeStartRecord(timeoutSec: timeoutSec)
+        drain(CardProtocol.opStartRecord)
+        try await send(frame, scope: .recording)
+        guard let payload = try await wait(CardProtocol.opStartRecord, timeout: 3) else {
+            log("No response to 01 (start recording)")
+            return nil
+        }
+        log("Start recording reply: \(CardProtocol.hex(Array(payload.prefix(40))))")
+        return CardProtocol.parseStartReply(payload)
+    }
+
+    /// Opcode `02 00` (stop recording). Only the call recorder and the Diagnostics button use this.
+    func stopRecording() async throws -> StopRecordReply? {
+        drain(CardProtocol.opRecordControl)
+        try await send(CardProtocol.encodeStopRecord(), scope: .recording)
+        guard let payload = try await wait(CardProtocol.opRecordControl, timeout: 3) else {
+            log("No response to 02 (stop recording)")
+            return nil
+        }
+        log("Stop recording reply: \(CardProtocol.hex(Array(payload.prefix(40))))")
+        return CardProtocol.parseStopReply(payload)
+    }
+
+    /// Opcode 05 for one strictly-named recording. Only the delete-after-backup path calls this.
+    func deleteFile(name: String) async throws -> Bool {
+        let frame = try CardProtocol.encodeDelete(name: name)
+        drain(CardProtocol.opDelete)
+        try await send(frame, scope: .cleanup)
+        guard let payload = try await wait(CardProtocol.opDelete, timeout: 3) else {
+            log("No response to 05 for \(name)")
+            return false
+        }
+        log("Delete reply: \(CardProtocol.hex(payload))")
+        return CardProtocol.parseDeleteReply(payload)
     }
 
     /// Read-only E8 query. nil when the device doesn't answer or the reply can't be parsed.
@@ -590,6 +671,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let list = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        for p in list { discovered[p.identifier] = p }
+        log("Bluetooth state restored, peripherals: \(list.count)")
+        onRestore?()
+    }
+
     private func isCurrent(_ p: CBPeripheral) -> Bool {
         return peripheral === p
     }
@@ -611,11 +699,15 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
         guard isCurrent(peripheral) else { return }
+        let wasOpen = isOpen
         disconnected = true
+        isOpen = false
         log("BLE link dropped\(error.map { ": \($0.localizedDescription)" } ?? "")")
         stepWaiter.resolveAny(.failure(SyncFailure("The device disconnected")))
         disconnectWaiter.complete(tag: "disconnect", .success(()))
+        dropWaiter.complete(tag: "drop", .success(()))
         failAllWaiters()
+        if wasOpen { onLinkLost?() }
     }
 
     // MARK: CBPeripheralDelegate
@@ -683,6 +775,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let op = bytes[0]
         let payload = Array(bytes.dropFirst())
         if op == CardProtocol.opRecordState {
+            lastRecordState = CardProtocol.parseRecordState(payload)
             log("<- record-state \(CardProtocol.hex(bytes))")
             return
         }

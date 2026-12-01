@@ -20,6 +20,8 @@ struct SettingsView: View {
             Form {
                 serverSection
                 syncSection
+                callsSection
+                cleanupSection
                 devicesSection
                 diagnosticsSection
                 versionSection
@@ -112,6 +114,52 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: calls and cleanup
+
+    @ViewBuilder
+    private var callsSection: some View {
+        Section {
+            Toggle("Record calls automatically", isOn: Binding(get: { controller.callSettings.enabled },
+                                                                set: { controller.setCallEnabled($0) }))
+            if controller.callSettings.enabled {
+                Picker("Safety limit", selection: Binding(get: { controller.callSettings.hours },
+                                                          set: { controller.setCallHours($0) })) {
+                    ForEach(RecordingLimit.minHours...RecordingLimit.maxHours, id: \.self) { h in
+                        Text("\(h) h").tag(h)
+                    }
+                }
+                Toggle("Notify on start and end", isOn: Binding(get: { controller.callSettings.notify },
+                                                                set: { controller.setCallNotify($0) }))
+                Toggle("Keep running in background (experimental)",
+                       isOn: Binding(get: { controller.callSettings.keepAlive },
+                                     set: { controller.setCallKeepAlive($0) }))
+            }
+        } header: {
+            Text("Calls")
+        } footer: {
+            Text(controller.callSettings.enabled
+                 ? "The app keeps the device connected and starts it when a call connects. The device stops by itself at the safety limit. The experimental option plays silent audio and uses more battery."
+                 : "When on, the device records phone calls and the app downloads them afterwards.")
+        }
+    }
+
+    @ViewBuilder
+    private var cleanupSection: some View {
+        Section {
+            Toggle("Delete from device after backup", isOn: Binding(get: { controller.cleanup.enabled },
+                                                                    set: { controller.setCleanupEnabled($0) }))
+            if controller.cleanup.enabled {
+                Toggle("Wait until downloaded by a computer",
+                       isOn: Binding(get: { controller.cleanup.requireConsumer },
+                                     set: { controller.setCleanupRequireConsumer($0) }))
+            }
+        } header: {
+            Text("Device cleanup")
+        } footer: {
+            Text("Recordings are deleted from the device only after the server has an exact copy.")
+        }
+    }
+
     // MARK: devices
 
     private var devicesSection: some View {
@@ -198,11 +246,22 @@ struct SettingsView: View {
 
     // MARK: diagnostics
 
+    private var diagnosticsDisabled: Bool {
+        return controller.diagnosticBusy || controller.running || controller.selectedCard == nil
+            || controller.selectedReleased || controller.addPhase != nil
+    }
+
     private var diagnosticsSection: some View {
         Section("Diagnostics") {
             NavigationLink(value: SettingsRoute.logs) {
                 Label("Logs", systemImage: "doc.text")
             }
+            Button("Start test recording (10 s)") { controller.runDiagnostic(.startTest) }
+                .disabled(diagnosticsDisabled)
+            Button("Stop recording") { controller.runDiagnostic(.stop) }
+                .disabled(diagnosticsDisabled)
+            Button("Read record state") { controller.runDiagnostic(.readState) }
+                .disabled(diagnosticsDisabled)
         }
     }
 
@@ -288,29 +347,40 @@ struct DeviceInfoView: View {
         }
     }
 
-    private func storageSection(_ snap: StorageSnapshot) -> some View {
-        let low = snap.info.isLow
+    private func storageSection(_ snap: StorageSnapshot?, deleted: Int) -> some View {
         return Section("Storage") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(Fmt.storageFreeText(snap.info))
-                    .foregroundColor(low ? .orange : .primary)
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.2))
-                        Capsule()
-                            .fill(low ? Color.orange : Color.blue)
-                            .frame(width: geo.size.width * CGFloat(min(1, max(0, 1 - snap.info.freeFraction))))
-                    }
-                }
-                .frame(height: 6)
-                .accessibilityHidden(true)
-                Text("As of \(Fmt.relative(snap.at))")
-                    .font(.caption)
+            if let snap = snap {
+                storageRows(snap)
+            }
+            if deleted > 0 {
+                Text("Deleted from device after backup: \(deleted) recording\(deleted == 1 ? "" : "s")")
+                    .font(.subheadline)
                     .foregroundColor(.secondary)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info)), as of \(Fmt.relative(snap.at))")
         }
+    }
+
+    private func storageRows(_ snap: StorageSnapshot) -> some View {
+        let low = snap.info.isLow
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(Fmt.storageFreeText(snap.info))
+                .foregroundColor(low ? .orange : .primary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.2))
+                    Capsule()
+                        .fill(low ? Color.orange : Color.blue)
+                        .frame(width: geo.size.width * CGFloat(min(1, max(0, 1 - snap.info.freeFraction))))
+                }
+            }
+            .frame(height: 6)
+            .accessibilityHidden(true)
+            Text("As of \(Fmt.relative(snap.at))")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info)), as of \(Fmt.relative(snap.at))")
     }
 
     @ViewBuilder
@@ -356,8 +426,8 @@ struct DeviceInfoView: View {
                     }
                 }
             }
-            if let snap = meta?.storage {
-                storageSection(snap)
+            if meta?.storage != nil || (meta?.cleanupDeleted ?? 0) > 0 {
+                storageSection(meta?.storage, deleted: meta?.cleanupDeleted ?? 0)
             }
             releaseSection(card)
             Section {

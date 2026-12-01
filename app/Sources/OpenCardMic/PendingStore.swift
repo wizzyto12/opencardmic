@@ -129,6 +129,15 @@ final class StorageWorker: @unchecked Sendable {
         }
     }
 
+    /// SHA-256 of the file, computed on the storage queue (never on the main actor).
+    func sha256(of url: URL) async -> String? {
+        return await withCheckedContinuation { c in
+            queue.async {
+                c.resume(returning: SHA256Hasher.hexDigest(ofFile: url))
+            }
+        }
+    }
+
     func size(of url: URL) async -> Int? {
         return await withCheckedContinuation { c in
             queue.async {

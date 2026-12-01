@@ -15,6 +15,11 @@
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Нужен е Bluetooth, за да се свалят записите от картата NOTE-001.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

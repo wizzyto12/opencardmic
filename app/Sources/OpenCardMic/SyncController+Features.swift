@@ -1,0 +1,423 @@
+import Foundation
+import CoreBluetooth
+
+// Call recording, persistent connection, Diagnostics and delete-after-backup. All decisions live in the
+// Foundation-only types (CallRecordingMachine, CleanupPolicy, RecordControl); this file only wires them to
+// the device session, the server and the settings.
+
+enum DiagnosticAction {
+    case startTest
+    case stop
+    case readState
+}
+
+extension SyncController {
+    // MARK: settings
+
+    func loadFeatureSettings() {
+        let d = defaults
+        var call = CallRecordingSettings()
+        call.enabled = d.bool(forKey: "call.enabled")
+        if d.object(forKey: "call.hours") != nil { call.hours = d.integer(forKey: "call.hours") }
+        if let n = d.object(forKey: "call.notify") as? Bool { call.notify = n }
+        call.keepAlive = d.bool(forKey: "call.keepAlive")
+        call.normalize()
+        callSettings = call
+        var c = CleanupSettings()
+        c.enabled = d.bool(forKey: "cleanup.enabled")
+        if let r = d.object(forKey: "cleanup.requireConsumer") as? Bool { c.requireConsumer = r }
+        cleanup = c
+        if let data = d.data(forKey: "call.app"),
+           let app = try? JSONDecoder().decode(AppRecording.self, from: data) {
+            callMachine = CallRecordingMachine(app: app)
+        }
+    }
+
+    func setCallEnabled(_ value: Bool) {
+        callSettings.enabled = value
+        defaults.set(value, forKey: "call.enabled")
+        if value && callSettings.notify { Notifier.requestPermission() }
+        refreshFeatures()
+    }
+
+    func setCallHours(_ value: Int) {
+        callSettings.hours = RecordingLimit.clampHours(value)
+        defaults.set(callSettings.hours, forKey: "call.hours")
+    }
+
+    func setCallNotify(_ value: Bool) {
+        callSettings.notify = value
+        defaults.set(value, forKey: "call.notify")
+        if value { Notifier.requestPermission() }
+    }
+
+    func setCallKeepAlive(_ value: Bool) {
+        callSettings.keepAlive = value
+        defaults.set(value, forKey: "call.keepAlive")
+        refreshFeatures()
+    }
+
+    func setCleanupEnabled(_ value: Bool) {
+        cleanup.enabled = value
+        defaults.set(value, forKey: "cleanup.enabled")
+    }
+
+    func setCleanupRequireConsumer(_ value: Bool) {
+        cleanup.requireConsumer = value
+        defaults.set(value, forKey: "cleanup.requireConsumer")
+    }
+
+    private func saveCallApp() {
+        if let app = callMachine.app, let data = try? JSONEncoder().encode(app) {
+            defaults.set(data, forKey: "call.app")
+        } else {
+            defaults.removeObject(forKey: "call.app")
+        }
+    }
+
+    // MARK: persistent connection
+
+    var persistentWanted: Bool {
+        return callSettings.enabled && selectedCard != nil && !selectedReleased && !pairedCards.isEmpty
+    }
+
+    /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
+    func refreshFeatures() {
+        if callSettings.enabled && callSettings.keepAlive {
+            silentAudio.start()
+        } else {
+            silentAudio.stop()
+        }
+        if persistentWanted {
+            startPersistentLoop()
+        } else {
+            dropLinkSoon()
+        }
+        evaluateCallSoon()
+    }
+
+    func linkLost() {
+        log("Device link lost")
+        if persistentWanted { startPersistentLoop() }
+    }
+
+    func startPersistentLoop() {
+        guard persistentTask == nil, persistentWanted, !control.running, addTask == nil,
+              bluetooth == .ready else { return }
+        persistentSeq += 1
+        let seq = persistentSeq
+        persistentTask = Task { [weak self] in
+            await self?.persistentLoop()
+            if self?.persistentSeq == seq { self?.persistentTask = nil }
+        }
+    }
+
+    func pausePersistentLoop() async {
+        guard let t = persistentTask else { return }
+        persistentSeq += 1
+        t.cancel()
+        await t.value
+        persistentTask = nil
+    }
+
+    func dropLinkSoon() {
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.pausePersistentLoop()
+            if !self.control.running, self.addTask == nil, let s = self.cachedSession, s.isOpen {
+                await s.disconnect()
+            }
+        }
+    }
+
+    private func persistentLoop() async {
+        var failures = 0
+        while !Task.isCancelled && persistentWanted && !control.running && addTask == nil {
+            guard let card = selectedCard else { break }
+            let s = session
+            if s.isOpen && s.openPeripheralID == card.peripheralUUID {
+                failures = 0
+                await s.waitForLinkDrop()
+                if s.isOpen { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                continue
+            }
+            do {
+                try await openLink(card, connectTimeout: 60, scan: failures > 0 && failures % 3 == 0)
+                failures = 0
+                log("Device connected and kept open")
+                evaluateCallSoon()
+            } catch {
+                if Task.isCancelled || isCancellationError(error) { break }
+                failures += 1
+                log("Keeping the device connected failed: \(error.localizedDescription)")
+                await s.disconnect()
+                let wait = UInt64(min(60, 5 * failures))
+                try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+            }
+        }
+        if let s = cachedSession, !s.isOpen { await s.disconnect() }
+    }
+
+    /// Connects and opens the paired device: by its saved identifier first, by scanning for its serial otherwise.
+    func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool) async throws {
+        startBluetooth()
+        let s = session
+        if s.isOpen && s.openPeripheralID != card.peripheralUUID {
+            await s.disconnect()
+        }
+        s.resetForNewOperation()
+        try await s.ensurePoweredOn()
+        var selected = false
+        if !scan {
+            do {
+                try s.selectKnown(card.peripheralUUID)
+                selected = true
+            } catch {
+                log("Saved device identifier not usable; searching: \(error.localizedDescription)")
+            }
+        }
+        if !selected {
+            var kind = CardMatch.noMatch
+            let found = try await s.scan(timeout: 12) { hit in
+                let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
+                if m.isMatch {
+                    kind = m
+                    return true
+                }
+                return false
+            }
+            guard let id = found else { throw SyncFailure("The device isn't nearby") }
+            if kind == .exactNewUUID { updatePeripheralUUID(serial: card.serial, uuid: id) }
+            try s.select(id)
+        }
+        try await s.connectAndOpen(attempts: 1, connectTimeout: connectTimeout)
+    }
+
+    // MARK: call recording
+
+    func evaluateCallSoon() {
+        callDirty = true
+        guard callTask == nil else { return }
+        callTask = Task { [weak self] in
+            while let me = self, me.callDirty {
+                me.callDirty = false
+                await me.evaluateCallOnce()
+            }
+            self?.callTask = nil
+        }
+    }
+
+    private func evaluateCallOnce() async {
+        let settings = callSettings
+        let serial = callMachine.app?.serial ?? selectedSerial
+        guard let card = pairedCards.first(where: { $0.serial == serial }) else {
+            if callMachine.app != nil { callMachine.finished(); saveCallApp() }
+            return
+        }
+        let released = releasedSerials.contains(card.serial)
+        let calls = callMonitor.activeConnectedCount
+        if !callMachine.needsDeviceState(enabled: settings.enabled, released: released, activeCalls: calls) {
+            let a = callMachine.decide(enabled: settings.enabled, released: released, activeCalls: calls, device: nil)
+            if a == .forget {
+                log("Call recording: released device left alone; it stops at its safety limit")
+                callMachine.finished()
+                saveCallApp()
+            }
+            return
+        }
+        if control.running || diagnosticBusy || addTask != nil { return }
+
+        await pausePersistentLoop()
+        var syncAfter = false
+        do {
+            let s = session
+            if !(s.isOpen && s.openPeripheralID == card.peripheralUUID) {
+                try await openLink(card, connectTimeout: 20, scan: false)
+            }
+            s.resetForNewOperation(keepLink: true)
+            let info = try await s.deviceInfo()
+            let state = RecordState(code: info.recState)
+            let action = callMachine.decide(enabled: settings.enabled, released: released,
+                                            activeCalls: callMonitor.activeConnectedCount, device: state)
+            switch action {
+            case .start:
+                let reply = try await s.startRecording(timeoutSec: settings.timeoutSec)
+                if let r = reply, r.ok {
+                    callMachine.started(serial: card.serial, filename: r.filename, at: Date())
+                    saveCallApp()
+                    log("Call recording started (limit \(settings.hours) h)")
+                    if settings.notify { Notifier.post(title: CallNotice.startedTitle, body: CallNotice.startedBody) }
+                } else {
+                    callMachine.startFailed()
+                    log("Call recording: the device did not accept the start command")
+                }
+                callDirty = true
+            case .stop:
+                let reply = try await s.stopRecording()
+                if reply?.ok == true {
+                    callMachine.finished()
+                    saveCallApp()
+                    log("Call recording stopped")
+                    if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
+                    syncAfter = true
+                    callDirty = true
+                } else {
+                    log("Call recording: the stop command was not confirmed; will retry on the next wake")
+                }
+            case .forget:
+                log("Call recording: the device is already idle")
+                callMachine.finished()
+                saveCallApp()
+            case .none:
+                break
+            }
+            if !persistentWanted { await s.disconnect() }
+        } catch {
+            callMachine.startFailed()
+            if !isCancellationError(error) { log("Call recording: \(error.localizedDescription)") }
+            await session.disconnect()
+        }
+        startPersistentLoop()
+        if syncAfter && control.canStart && addTask == nil && addPhase == nil && !releasedSerials.contains(card.serial) {
+            startRun(.sync)
+        }
+    }
+
+    // MARK: diagnostics
+
+    func runDiagnostic(_ action: DiagnosticAction) {
+        guard !diagnosticBusy, !control.running, addTask == nil, let card = selectedCard, !selectedReleased else {
+            log("Diagnostics unavailable: needs an idle app and a device that isn't released")
+            return
+        }
+        diagnosticBusy = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.diagnosticOnce(action, card: card)
+            self.diagnosticBusy = false
+        }
+    }
+
+    private func diagnosticOnce(_ action: DiagnosticAction, card: PairedCard) async {
+        await pausePersistentLoop()
+        do {
+            let s = session
+            if !(s.isOpen && s.openPeripheralID == card.peripheralUUID) {
+                try await openLink(card, connectTimeout: 20, scan: true)
+            }
+            s.resetForNewOperation(keepLink: true)
+            switch action {
+            case .startTest:
+                let r = try await s.startRecording(timeoutSec: 10)
+                log("Diagnostics: start test recording (10 s) → \(String(describing: r))")
+            case .stop:
+                let r = try await s.stopRecording()
+                log("Diagnostics: stop recording → \(String(describing: r))")
+            case .readState:
+                let info = try await s.deviceInfo()
+                log("Diagnostics: record state \(RecordState(code: info.recState)), last update \(String(describing: s.lastRecordState))")
+            }
+            if !persistentWanted { await s.disconnect() }
+        } catch {
+            log("Diagnostics failed: \(error.localizedDescription)")
+            await session.disconnect()
+        }
+        startPersistentLoop()
+    }
+
+    // MARK: delete from device after backup
+
+    /// Runs at the end of a sync, after uploads, while the device is still connected. Every decision is
+    /// logged; the batch stops on the first failure or ambiguity.
+    func runCleanup(card: PairedCard, uploader: Uploader, gen: Int) async {
+        let settings = cleanup
+        guard settings.enabled else { return }
+        let s = session
+        let keys = serverKeys()
+        var deleted = 0
+        status = "Cleaning up device…"
+        do {
+            try checkRun(gen)
+            s.resetForNewOperation(keepLink: true)
+            s.clearRecordStateUpdate()
+            let info = try await s.deviceInfo()
+            let baseState = RecordState(code: info.recState)
+            let entries = try await s.listFiles()
+            log("Cleanup: \(entries.count) recordings on the device")
+            batch: for entry in entries.sorted(by: { $0.name < $1.name }) {
+                try checkRun(gen)
+                guard RecordingFilename.isValid(entry.name), let size = entry.size else {
+                    log("Cleanup: \(entry.name) skipped: invalid name or unknown size")
+                    continue
+                }
+                let sha = receipts.sha256(servers: keys, serial: card.serial, name: entry.name, size: size)
+                if sha == nil {
+                    log("Cleanup: \(entry.name) skipped: no receipt digest")
+                    continue
+                }
+                let st: StatusResult
+                do {
+                    st = try await uploader.status(name: entry.name)
+                } catch {
+                    if isCancellationError(error) { throw CancellationError() }
+                    st = .other(0)
+                }
+                var state = baseState
+                var recordingName: String? = nil
+                if let u = s.lastRecordState {
+                    state = u.state
+                    if !u.state.isIdle { recordingName = u.filename }
+                }
+                let input = CleanupInput(settings: settings,
+                                         released: releasedSerials.contains(card.serial),
+                                         stopping: !control.isCurrent(gen),
+                                         connectedSerial: card.serial,
+                                         deviceState: state,
+                                         recordingFilename: recordingName,
+                                         receipt: CleanupReceipt(serial: card.serial, name: entry.name, size: size, sha256: sha),
+                                         listedSize: entry.size,
+                                         listed: true,
+                                         status: st)
+                switch CleanupPolicy.evaluate(name: entry.name, input) {
+                case .blocked(let reason):
+                    log("Cleanup: \(entry.name) not eligible (\(reason.rawValue))")
+                    if reason.abortsBatch {
+                        log("Cleanup stopped")
+                        break batch
+                    }
+                case .eligible:
+                    log("Cleanup: deleting \(entry.name) (server has the exact copy)")
+                    let ok = try await s.deleteFile(name: entry.name)
+                    guard ok else {
+                        log("Cleanup: the device did not confirm the delete of \(entry.name); stopped")
+                        break batch
+                    }
+                    let fresh = try await s.listFiles()
+                    if fresh.contains(where: { $0.name == entry.name }) {
+                        log("Cleanup: \(entry.name) is still listed after the delete; stopped")
+                        break batch
+                    }
+                    deleted += 1
+                    log("Cleanup: deleted \(entry.name)")
+                }
+            }
+        } catch {
+            if isCancellationError(error) {
+                log("Cleanup interrupted")
+            } else {
+                log("Cleanup failed: \(error.localizedDescription)")
+            }
+        }
+        if deleted > 0 {
+            var meta = cardMeta[card.serial] ?? CardMeta()
+            meta.cleanupDeleted = (meta.cleanupDeleted ?? 0) + deleted
+            cardMeta[card.serial] = meta
+            saveMeta()
+            if control.isCurrent(gen), let infoNow = try? await s.deviceInfo() {
+                let storage = try? await readStorage(s, fallback: infoNow)
+                recordMeta(serial: card.serial, info: infoNow, storage: storage)
+            }
+            log("Cleanup: \(deleted) recordings deleted from the device")
+        }
+    }
+}

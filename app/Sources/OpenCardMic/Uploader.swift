@@ -98,15 +98,32 @@ struct Uploader {
     }
 
     /// Cancelling the calling task cancels the request; that surfaces as `CancellationError`.
-    func upload(fileURL: URL, name: String, size: Int) async throws -> UploadResult {
+    func upload(fileURL: URL, name: String, size: Int, sha256: String) async throws -> UploadResult {
+        guard let digest = DigestHeader.value(sha256) else { throw SyncFailure("Invalid digest") }
         var req = URLRequest(url: try makeURL(["v1", "recordings", name], query: [("size", String(size))]))
         req.httpMethod = "PUT"
         req.timeoutInterval = 120
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(digest, forHTTPHeaderField: DigestHeader.name)
         authorize(&req)
         do {
             let (data, resp) = try await Uploader.session.upload(for: req, fromFile: fileURL, delegate: Uploader.originGuard)
             return ResponseValidator.upload(status: try status(resp), body: data)
+        } catch {
+            if isCancellationError(error) { throw CancellationError() }
+            throw error
+        }
+    }
+
+    /// `GET /v1/recordings/<name>/status`: what the server holds for this recording. Only the delete-after-backup
+    /// check uses it; transport errors throw, cancellation surfaces as `CancellationError`.
+    func status(name: String) async throws -> StatusResult {
+        var req = URLRequest(url: try makeURL(["v1", "recordings", name, "status"]))
+        req.timeoutInterval = 15
+        authorize(&req)
+        do {
+            let (data, resp) = try await Uploader.session.data(for: req, delegate: Uploader.originGuard)
+            return StatusParser.parse(status: try status(resp), body: data, name: name)
         } catch {
             if isCancellationError(error) { throw CancellationError() }
             throw error

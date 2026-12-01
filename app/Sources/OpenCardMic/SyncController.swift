@@ -11,6 +11,7 @@ private struct SyncOutcome {
     var failed = 0
     var deferred = 0
     var bleError: String?
+    var linkHeld = false
 }
 
 @MainActor
@@ -55,6 +56,17 @@ final class SyncController: ObservableObject {
     let logStore = LogStore()
     let transferModel = TransferModel()
 
+    @Published var callSettings = CallRecordingSettings()
+    @Published var cleanup = CleanupSettings()
+    @Published var diagnosticBusy = false
+    var callMachine = CallRecordingMachine()
+    var callTask: Task<Void, Never>?
+    var callDirty = false
+    var persistentTask: Task<Void, Never>?
+    var persistentSeq = 0
+    let callMonitor = CallMonitor()
+    let silentAudio = SilentAudioKeeper()
+
     var running: Bool { return runMode != nil }
     var canStop: Bool { return runMode != nil && stopState != .stopping }
     var selectedCard: PairedCard? { return pairedCards.first { $0.serial == selectedSerial } }
@@ -79,15 +91,15 @@ final class SyncController: ObservableObject {
 
     // MARK: private state
 
-    private let defaults = UserDefaults.standard
+    let defaults = UserDefaults.standard
     private var timer: Timer?
-    private var appPhase: AppPhase = .active
-    private var cachedSession: CardSession?
+    var appPhase: AppPhase = .active
+    var cachedSession: CardSession?
 
-    private var control = RunControl()
-    private var runTask: Task<Void, Never>?
-    private var addTask: Task<Void, Never>?
-    private var addTaskSeq = 0
+    var control = RunControl()
+    var runTask: Task<Void, Never>?
+    var addTask: Task<Void, Never>?
+    var addTaskSeq = 0
     private var addToken = 0
     private var addCandidates: [String: Candidate] = [:]
     private var serverCheckToken = 0
@@ -98,10 +110,10 @@ final class SyncController: ObservableObject {
     private var lastRowPercent = -1
     private var rowIndex: [String: Int] = [:]
 
-    private let storage: StorageWorker
-    private var inventory = PendingInventory()
+    let storage: StorageWorker
+    var inventory = PendingInventory()
     private var inventoryTask: Task<Void, Never>?
-    private var receipts: ReceiptStore
+    var receipts: ReceiptStore
     private var receiptSaveScheduled = false
 
     private var uploadCont: AsyncStream<RecordingID>.Continuation?
@@ -112,13 +124,19 @@ final class SyncController: ObservableObject {
     private var uploadOK = 0
     private var uploadFail = 0
 
-    private var session: CardSession {
+    var session: CardSession {
         if let s = cachedSession, !s.retired { return s }
         let s = CardSession(log: { [weak self] message in
             self?.log(message)
         }, onState: { [weak self] state in
             self?.handleBluetoothState(state)
         })
+        s.onLinkLost = { [weak self] in
+            self?.linkLost()
+        }
+        s.onRestore = { [weak self] in
+            self?.refreshFeatures()
+        }
         cachedSession = s
         return s
     }
@@ -176,6 +194,13 @@ final class SyncController: ObservableObject {
         d.removeObject(forKey: "cardUUID")
         migrateLegacyReceipts(config: config)
 
+        loadFeatureSettings()
+        callMonitor.onChange = { [weak self] in
+            self?.evaluateCallSoon()
+        }
+        silentAudio.onLog = { [weak self] message in
+            self?.log(message)
+        }
         inventoryTask = Task { [weak self] in
             await self?.loadInventory()
         }
@@ -187,6 +212,10 @@ final class SyncController: ObservableObject {
             Task { [weak self] in
                 await self?.checkAndFlush()
             }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self?.refreshFeatures()
         }
     }
 
@@ -244,6 +273,7 @@ final class SyncController: ObservableObject {
             refreshBluetooth()
             cameraAccess = CameraAccess.current
             autoSyncNow()
+            refreshFeatures()
         case .none:
             break
         }
@@ -437,14 +467,14 @@ final class SyncController: ObservableObject {
         return result
     }
 
-    private func serverKeys() -> [String] {
+    func serverKeys() -> [String] {
         guard let cfg = serverConfig else { return [] }
         return ServerKey.keys(url: cfg.url, serverID: serverID)
     }
 
     // MARK: bluetooth
 
-    private func startBluetooth() {
+    func startBluetooth() {
         switch CBManager.authorization {
         case .denied:
             bluetooth = .denied
@@ -495,12 +525,15 @@ final class SyncController: ObservableObject {
         if bluetoothUnavailable && addPhase != nil {
             cancelAddCard()
         }
+        if bluetooth == .ready && previous != .ready {
+            refreshFeatures()
+        }
         if bluetooth == .ready && (previous == .off || previous == .denied) && !pairedCards.isEmpty {
             autoSyncNow()
         }
     }
 
-    private var bluetoothUnavailable: Bool {
+    var bluetoothUnavailable: Bool {
         return bluetooth == .off || bluetooth == .denied || bluetooth == .unsupported
     }
 
@@ -561,9 +594,13 @@ final class SyncController: ObservableObject {
         let seq = addTaskSeq
         addTask = Task { [weak self] in
             await previous?.value
+            await self?.pausePersistentLoop()
             if !Task.isCancelled { await body() }
             if Task.isCancelled { await self?.session.disconnect() }
-            if self?.addTaskSeq == seq { self?.addTask = nil }
+            if self?.addTaskSeq == seq {
+                self?.addTask = nil
+                self?.refreshFeatures()
+            }
         }
     }
 
@@ -660,6 +697,7 @@ final class SyncController: ObservableObject {
         transferModel.value = nil
         rebuildRows()
         savePaired()
+        refreshFeatures()
         autoSyncNow()
         return true
     }
@@ -687,6 +725,7 @@ final class SyncController: ObservableObject {
         savePaired()
         saveMeta()
         log("Forgot device \(serial)")
+        refreshFeatures()
         return true
     }
 
@@ -704,6 +743,7 @@ final class SyncController: ObservableObject {
             requestStop(.release)
         }
         if addPhase != nil { cancelAddCard() }
+        refreshFeatures()
     }
 
     func reconnectCard(_ serial: String) {
@@ -711,6 +751,7 @@ final class SyncController: ObservableObject {
         releasedSerials.remove(serial)
         saveReleased()
         log("Reconnected device \(serial)")
+        refreshFeatures()
         if serial == selectedSerial { autoSyncNow() }
     }
 
@@ -725,13 +766,13 @@ final class SyncController: ObservableObject {
         defaults.set(selectedSerial, forKey: "selectedSerial")
     }
 
-    private func saveMeta() {
+    func saveMeta() {
         if let data = try? JSONEncoder().encode(cardMeta) {
             defaults.set(data, forKey: "cardMeta")
         }
     }
 
-    private func updatePeripheralUUID(serial: String, uuid: UUID) {
+    func updatePeripheralUUID(serial: String, uuid: UUID) {
         guard let i = pairedCards.firstIndex(where: { $0.serial == serial }) else { return }
         pairedCards[i].peripheralUUID = uuid
         savePaired()
@@ -739,7 +780,7 @@ final class SyncController: ObservableObject {
     }
 
     /// E8 after bind; a failure other than cancellation only falls back to the storage in the 0x24 tail.
-    private func readStorage(_ s: CardSession, fallback info: DeviceInfo) async throws -> StorageInfo? {
+    func readStorage(_ s: CardSession, fallback info: DeviceInfo) async throws -> StorageInfo? {
         do {
             if let st = try await s.storageInfo() { return st }
         } catch {
@@ -749,7 +790,7 @@ final class SyncController: ObservableObject {
         return info.storage
     }
 
-    private func recordMeta(serial: String, info: DeviceInfo, storage: StorageInfo?) {
+    func recordMeta(serial: String, info: DeviceInfo, storage: StorageInfo?) {
         var meta = CardMeta(battery: info.battery,
                             charging: info.isCharging,
                             firmware: info.version,
@@ -772,7 +813,7 @@ final class SyncController: ObservableObject {
 
     // MARK: files and inventory
 
-    private func pendingDir(serial: String) -> URL {
+    func pendingDir(serial: String) -> URL {
         let dir = storage.baseDir.appendingPathComponent(serial, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -786,7 +827,7 @@ final class SyncController: ObservableObject {
         mergePendingRows()
     }
 
-    private func publishPendingCount() {
+    func publishPendingCount() {
         if pendingUploadCount != inventory.count { pendingUploadCount = inventory.count }
     }
 
@@ -874,7 +915,7 @@ final class SyncController: ObservableObject {
         setRows(list)
     }
 
-    private func updateRow(_ id: RecordingID, _ state: RecordingState) {
+    func updateRow(_ id: RecordingID, _ state: RecordingState) {
         guard let i = rowIndex[id.key], rows[i].state != state else { return }
         rows[i].state = state
     }
@@ -916,7 +957,7 @@ final class SyncController: ObservableObject {
         startRun(.uploadsOnly)
     }
 
-    private func startRun(_ mode: RunMode) {
+    func startRun(_ mode: RunMode) {
         let gen = control.begin()
         runMode = mode
         stopState = control.stopState
@@ -949,7 +990,7 @@ final class SyncController: ObservableObject {
         log("Stop requested (\(reason))")
     }
 
-    private func checkRun(_ gen: Int) throws {
+    func checkRun(_ gen: Int) throws {
         if Task.isCancelled || !control.isCurrent(gen) { throw CancellationError() }
     }
 
@@ -967,13 +1008,14 @@ final class SyncController: ObservableObject {
         uploadsAborted = false
 
         var outcome = SyncOutcome()
+        var uploader: Uploader? = nil
+        await pausePersistentLoop()
         do {
             await inventoryTask?.value
             try checkRun(gen)
             status = "Checking server…"
             let serverState = try await checkServer()
             try checkRun(gen)
-            var uploader: Uploader? = nil
             if serverState.isOK, let cfg = serverConfig {
                 let up = Uploader(config: cfg)
                 uploader = up
@@ -993,6 +1035,14 @@ final class SyncController: ObservableObject {
             log("Run interrupted")
         }
         await finishUploads(cancel: control.stopState == .stopping)
+
+        if outcome.linkHeld, let card = selectedCard, let up = uploader, control.isCurrent(gen) {
+            await runCleanup(card: card, uploader: up, gen: gen)
+        }
+        if outcome.linkHeld {
+            let keep = persistentWanted && control.isCurrent(gen) && session.isOpen
+            if !keep { await session.disconnect() }
+        }
 
         let stopped = control.stopState == .stopping
         let reason = control.stopReason
@@ -1033,6 +1083,7 @@ final class SyncController: ObservableObject {
         runTask = nil
         endBackgroundCleanup()
         if reason == .release { autoSyncNow() }
+        refreshFeatures()
     }
 
     // MARK: BLE stage
@@ -1047,37 +1098,43 @@ final class SyncController: ObservableObject {
             return o
         }
         let s = session
-        s.resetForNewOperation()
+        let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
+        s.resetForNewOperation(keepLink: reuse)
         do {
-            status = "Looking for device…"
-            try await s.ensurePoweredOn()
-            try checkRun(gen)
-            var kind = CardMatch.noMatch
-            let found = try await s.scan(timeout: SyncController.scanSeconds) { hit in
-                let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
-                if m.isMatch {
-                    kind = m
-                    return true
+            if reuse {
+                log("Reusing the connected device")
+                touchLastSeen(card.serial)
+            } else {
+                status = "Looking for device…"
+                try await s.ensurePoweredOn()
+                try checkRun(gen)
+                var kind = CardMatch.noMatch
+                let found = try await s.scan(timeout: SyncController.scanSeconds) { hit in
+                    let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
+                    if m.isMatch {
+                        kind = m
+                        return true
+                    }
+                    return false
                 }
-                return false
-            }
-            try checkRun(gen)
-            guard let id = found else {
-                o.cardFound = false
-                cardMissing = true
-                log("Device \(card.name) (\(card.serial)) not found")
-                await s.disconnect()
-                return o
-            }
-            if kind == .exactNewUUID {
-                updatePeripheralUUID(serial: card.serial, uuid: id)
-            }
-            touchLastSeen(card.serial)
-            try s.select(id)
+                try checkRun(gen)
+                guard let id = found else {
+                    o.cardFound = false
+                    cardMissing = true
+                    log("Device \(card.name) (\(card.serial)) not found")
+                    await s.disconnect()
+                    return o
+                }
+                if kind == .exactNewUUID {
+                    updatePeripheralUUID(serial: card.serial, uuid: id)
+                }
+                touchLastSeen(card.serial)
+                try s.select(id)
 
-            status = "Connecting…"
-            try await s.connectAndOpen()
-            try checkRun(gen)
+                status = "Connecting…"
+                try await s.connectAndOpen()
+                try checkRun(gen)
+            }
 
             let info = try await s.deviceInfo()
             let storage = try await readStorage(s, fallback: info)
@@ -1098,7 +1155,11 @@ final class SyncController: ObservableObject {
                 log("BLE error: \(error.localizedDescription)")
             }
         }
-        await s.disconnect()
+        if o.bleError == nil && s.isOpen && control.isCurrent(gen) && (cleanup.enabled || persistentWanted) {
+            o.linkHeld = true
+        } else {
+            await s.disconnect()
+        }
         return o
     }
 
@@ -1293,7 +1354,7 @@ final class SyncController: ObservableObject {
         }
     }
 
-    private func enqueue(_ id: RecordingID) {
+    func enqueue(_ id: RecordingID) {
         guard let cont = uploadCont, !queuedIDs.contains(id) else { return }
         queuedIDs.insert(id)
         cont.yield(id)
@@ -1318,11 +1379,18 @@ final class SyncController: ObservableObject {
         }
         guard !replacing.contains(id), let job = inventory.begin(id) else { return }
         updateRow(id, .uploading)
+        guard let sha = await storage.sha256(of: job.url) else {
+            inventory.abandon(job)
+            updateRow(id, .failed("Couldn't read the file"))
+            uploadFail += 1
+            log("Couldn't hash \(id.name); the file stays on this phone")
+            return
+        }
         do {
-            let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size)
+            let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size, sha256: sha)
             switch result {
             case .stored, .exists:
-                receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size)
+                receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size, sha256: sha)
                 scheduleReceiptSave()
                 if inventory.complete(job) {
                     if let err = await storage.remove(job.url) {
