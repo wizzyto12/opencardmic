@@ -124,4 +124,13 @@ final class ProtocolTests: XCTestCase {
     func testFormatDuration() {
         XCTAssertEqual(CardProtocol.formatDuration(906), "15:06")
     }
+
+    func testDeviceRtcEpochShiftsToLocalWallClock() {
+        // 2026-12-01 16:06:33 UTC; Sofia is UTC+2 in December, the firmware renders UTC+8.
+        let now = Date(timeIntervalSince1970: 1_796_141_193)
+        let sofia = TimeZone(identifier: "Europe/Sofia")!
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: now, timeZone: sofia), 1_796_141_193 + 7200 - 28800)
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: now, timeZone: TimeZone(identifier: "Asia/Shanghai")!), 1_796_141_193)
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: Date(timeIntervalSince1970: 100), timeZone: sofia), 0)
+    }
 }

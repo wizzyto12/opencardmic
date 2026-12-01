@@ -394,7 +394,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         log("Bind response received")
         try await pause(0.5)
-        try await send(CardProtocol.encodeRtc(UInt32(Date().timeIntervalSince1970)))
+        try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current)))
     }
 
     /// Cleanup path used after success, error, Stop and release: no commands are sent, the link is just cut.

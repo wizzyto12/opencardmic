@@ -156,6 +156,16 @@ enum CardProtocol {
 
     static func encodeBind() -> [UInt8] { return [opBind, 0x01] }
 
+    /// The firmware names recordings with its RTC rendered as UTC+8, whatever epoch it gets (verified live
+    /// 1 Dec 2026: epoch 16:06:33 UTC produced 20261202_000633.asr). Shift the epoch so file names come out in
+    /// the phone's local wall-clock time.
+    static let deviceClockOffset = 8 * 3600
+
+    static func deviceRtcEpoch(now: Date, timeZone: TimeZone) -> UInt32 {
+        let shifted = Int(now.timeIntervalSince1970) + timeZone.secondsFromGMT(for: now) - deviceClockOffset
+        return UInt32(clamping: max(0, shifted))
+    }
+
     static func encodeRtc(_ epoch: UInt32) -> [UInt8] {
         let b0 = UInt8((epoch >> 24) & 0xFF)
         let b1 = UInt8((epoch >> 16) & 0xFF)
