@@ -5,7 +5,7 @@
 <h1 align="center">OpenCardMic</h1>
 
 <p align="center">
-  An iPhone bridge from your recorder to your own server.
+  Copy recordings from AI recording cards to your own server.
 </p>
 
 <p align="center">
@@ -15,18 +15,18 @@
   <a href="#development">Development</a>
 </p>
 
-OpenCardMic copies recordings from a WisdomNote / AI Note NOTE-001 card to your own server, using your iPhone as the Bluetooth bridge. The server keeps the original files and makes playable Ogg Opus copies. Your desktop app can then fetch new recordings for transcription or archiving.
+OpenCardMic is an iPhone app for AI recording cards: the credit-card-sized Bluetooth voice recorders that come with a companion app. It copies their recordings over Bluetooth and uploads them to a server you run.
 
-You choose where the audio goes and what processes it. This project includes the iPhone app and the self-hosted receiver; transcription happens in a separate app.
+The server keeps the original files and makes playable Ogg Opus copies. A desktop app can fetch them for transcription or archiving. This repository contains the iPhone app and server; you choose the transcription software.
 
-**Unofficial and not affiliated with the device maker.** Only one recorder model and firmware have been tested so far. The phone never deletes recordings from the card.
+**Unofficial and not affiliated with any card manufacturer.** So far, testing covers one physical card. Check the [Bluetooth protocol](#compatible-devices) before trying another. The phone never deletes recordings from the card.
 
 ## A look at the app
 
-These are screenshot placeholders, not pictures of the app. Real captures will replace them after the next device build.
+Screenshot placeholders below. Real iPhone captures will replace them after the next build.
 
 <p align="center">
-  <img src="docs/images/screenshot-home.png" width="160" alt="Screenshot pending: Home, paired recorder ready to sync">
+  <img src="docs/images/screenshot-home.png" width="160" alt="Screenshot pending: Home, paired card ready to sync">
   <img src="docs/images/screenshot-sync.png" width="160" alt="Screenshot pending: Sync, download and upload progress">
   <img src="docs/images/screenshot-settings.png" width="160" alt="Screenshot pending: Settings, device and server configuration">
   <img src="docs/images/screenshot-pairing.png" width="160" alt="Screenshot pending: Server pairing, QR setup">
@@ -34,44 +34,43 @@ These are screenshot placeholders, not pictures of the app. Real captures will r
 
 ## What it does
 
-- Pairs with the recorder you choose by serial number, rather than connecting to whichever nearby device answers first.
+- Identifies your paired card by serial number.
 - Scans a server QR code to fill in its address and upload token.
 - Uploads each completed file while the next recording downloads over Bluetooth.
-- Keeps the original `.asr` alongside a playable `.ogg`, using a Python-only converter with no ffmpeg dependency.
-- Lets desktop apps wait for new recordings through long-polling. The desktop needs no inbound port or webhook receiver.
+- Keeps the original `.asr` alongside a playable `.ogg`. Conversion uses Python and does not need ffmpeg.
+- Notifies desktop apps of new recordings through long-polling, without an inbound port or webhook receiver on the desktop.
 
-The receiver keeps a durable SQLite catalog. Repeating an upload with the same name and content is safe; different content under that name is rejected rather than overwritten. Desktop consumers get separate tokens that can read recordings and acknowledge their own progress, but cannot upload or delete recordings.
+The server tracks recordings in a durable SQLite catalog. Retrying an upload with the same name and content is safe. If the content differs, the server rejects it and keeps the existing file.
+
+Each desktop app gets its own consumer token. It can read recordings and acknowledge its progress, but cannot upload or delete them.
 
 ## How it works
 
-1. Record on the card as usual.
-2. Open OpenCardMic on your iPhone. It connects over Bluetooth LE, lists the recordings and checks which files your server is missing.
-3. The phone downloads missing recordings and uploads completed files to the receiver.
-4. The receiver saves the raw audio, wraps the Opus packets in an Ogg container and publishes the completed recording to its catalog.
-5. A consumer, such as a desktop transcription app, fetches the files and acknowledges the copies it verified.
+Record on the card, then open OpenCardMic. The phone connects over Bluetooth LE and compares the card's file list with the server. It downloads missing recordings and starts uploading each completed file while the next one downloads.
 
-A consumer acknowledgment includes the SHA-256 digests of both files. It records progress against those exact copies; it does not delete anything on the server or the card.
+The server saves the raw audio and wraps its Opus packets in an Ogg container. Once both files are durable, it lists the recording for consumers. Your desktop app can then download and verify both copies.
 
-Keep the app open during a sync. Do not rely on iOS to finish a long Bluetooth transfer after you background the app.
+The desktop app acknowledges a download by sending the SHA-256 digests of both files. An acknowledgment records progress without deleting anything on the server or card.
+
+Keep OpenCardMic open during a sync. iOS may interrupt a long Bluetooth transfer when the app is in the background.
 
 ## Compatible devices
 
-Compatibility depends on the Bluetooth protocol and recording format, **not a known processor or chip**. The chip has not been identified. A similar-looking card, an “AI recorder” label or a Nordic-style service UUID alone does not establish compatibility.
+AI recording cards come with different firmware and companion apps. OpenCardMic needs the Bluetooth protocol and audio format described below. The chip is unknown, so there is no processor-based compatibility list.
 
-### Tested devices
+### Tested cards
 
-| Recorder | Firmware | Result |
-| --- | --- | --- |
-| AI Note / WisdomNote NOTE-001 | `v19.29.26` | Tested on one physical card |
+| Firmware | Test coverage |
+| --- | --- |
+| `v19.29.26` | One physical AI recording card |
 
-The tested card advertised as `AI Note-ACC4`, had a serial beginning `RP3010…`, and used the vendor's Wisdomuse app (`com.szdigital.globalwisdom`). This is the only hardware/firmware combination verified live.
+Other cards have not been tested. A matching case or Bluetooth name is not enough to confirm support.
 
-### Check another recorder
+### Check your card
 
-Close the vendor app first: the tested card stops advertising while connected. Use a BLE scanner such as [nRF Connect](https://www.nordicsemi.com/Products/Development-tools/nRF-Connect-for-mobile) or [LightBlue](https://punchthrough.com/lightblue/).
+Close the companion app first. The tested card stops advertising while connected. Open a BLE scanner such as [nRF Connect](https://www.nordicsemi.com/Products/Development-tools/nRF-Connect-for-mobile) or [LightBlue](https://punchthrough.com/lightblue/), then check:
 
-1. Look for an advertised name such as `AI Note-XXXX`. Treat the name as a hint, not proof.
-2. Connect in the scanner and inspect the GATT services. Look for primary service `6e400001-b5a3-f393-e0a9-e50e24dcca9e` and the following characteristics. All share the suffix `-b5a3-f393-e0a9-e50e24dcca9e`.
+1. Connect to the card and inspect its GATT services. Look for primary service `6e400001-b5a3-f393-e0a9-e50e24dcca9e` and these characteristics. All share the suffix `-b5a3-f393-e0a9-e50e24dcca9e`.
 
    | UUID prefix | Required role |
    | --- | --- |
@@ -79,33 +78,29 @@ Close the vendor app first: the tested card stops advertising while connected. U
    | `6e400003` | Write: commands |
    | `6e400006` | Notify: recording file data |
 
-   This resembles Nordic UART, but the directions are reversed: `0002` notifies and `0003` accepts writes.
+   The UUIDs resemble Nordic UART. Check the directions: here `0002` notifies and `0003` accepts writes.
 
-3. Inspect the manufacturer data. The known client IDs are `SZDJiang` and `dNCPdSgm`, followed by the serial field (16 characters in the vendor advertisement layout). Scanners may display the first two ASCII bytes separately as the company ID: `0x5a53` for `SZ`, or `0x4e64` for `dN`. OpenCardMic uses the serial to identify the card.
-4. Check the recording format if you can export an original file. The tested firmware stores `YYYYMMDD_HHMMSS.asr`: headerless 80-byte Opus packets, each representing 20 ms of audio (4,000 bytes/s, about 32 kbps). A BLE scanner alone cannot confirm this format.
+2. Inspect the manufacturer data. It contains a client ID followed by a 16-character serial field. OpenCardMic recognizes the client IDs `SZDJiang` and `dNCPdSgm`. Scanners may show the first two ASCII bytes separately as company ID `0x5a53` (`SZ`) or `0x4e64` (`dN`). The app uses the serial to identify the card.
+3. If you can export an original recording, check its format. The app expects `YYYYMMDD_HHMMSS.asr` files containing headerless 80-byte Opus packets. Each packet holds 20 ms of audio: 4,000 bytes/s, about 32 kbps. A BLE scanner cannot confirm the file format.
 
-If these match, the recorder is a candidate for testing, not a confirmed supported model. A different protocol or audio format needs code changes. Disconnect the scanner before trying OpenCardMic. The app uses Bluetooth LE only, without a pairing PIN or OS-level bonding; it does not use the recorder's Wi-Fi transfer mode.
+Matching these checks makes a card worth testing. Confirm it by transferring a recording and playing it. A different protocol or audio format needs code changes.
 
-### Related platforms
+Disconnect the scanner before opening OpenCardMic. The app uses Bluetooth LE without a pairing PIN or OS-level bonding. It does not use the card's Wi-Fi transfer mode.
 
-Vendor-code research found the `AiRecorder` SDK (`com.visualworld.qhsdr.airecorderk`) and a native library attributed to Shenzhen Ailyworld Technology Co., Ltd. The same platform appears in code associated with `com.palmzem.voicerecorder`, `com.qihoo.smartvox` and `com.aiview.sound_record`.
-
-Other recorders using this platform may work, but none of those other products has been tested here. These are software clues, not a supported-device list or evidence of a particular chip.
-
-If you try another model, [open a compatibility report](https://github.com/wizzyto12/opencardmic/issues) with its product name, advertised Bluetooth name, serial **prefix** and firmware version. Include which checks passed and whether a recording transferred and played correctly. Omit the full serial, private recordings and server credentials.
+If you test another card, [report the result](https://github.com/wizzyto12/opencardmic/issues). Include its product name, firmware and the checks above, plus whether a recording transferred and played correctly. An advertised name or serial prefix can help identify the hardware. Leave out the full serial and any private recordings or credentials.
 
 ## Install
 
-You need an iPhone running **iOS 16 or later**, a compatible recorder, and a server reachable from the phone.
+You need an iPhone running **iOS 16 or later**, a compatible AI recording card and a server the phone can reach.
 
 1. Open [Build OpenCardMic in GitHub Actions](https://github.com/wizzyto12/opencardmic/actions/workflows/build.yml).
-2. Choose a completed successful run and download the **OpenCardMic-ipa** artifact. GitHub requires you to sign in to download artifacts. Unzip it to get `OpenCardMic.ipa`.
+2. Sign in to GitHub, choose a successful run and download the **OpenCardMic-ipa** artifact. Unzip it to get `OpenCardMic.ipa`.
 3. Sign and install the IPA with [Sideloadly](https://sideloadly.io/) on your computer, or import it into [AltStore Classic](https://altstore.io/). The artifact is unsigned and cannot be installed by tapping it.
 4. Follow your sideloading tool's instructions for trusting the app and enabling Developer Mode if prompted.
 
 With a free Apple ID, sideloaded apps normally need re-signing or refreshing every **7 days**. Follow the tool's refresh instructions before the signing period expires.
 
-If there is no available artifact, a maintainer can start the workflow manually. You can also fork the repository and run it yourself, as described under [Development](#development).
+If no artifact is available, a maintainer can start a build. You can also fork the repository and [build it yourself](#development).
 
 ## Run the server
 
@@ -117,15 +112,17 @@ From a checkout of this repository:
 docker build -t opencardmic receiver/
 ```
 
-Set up an HTTPS reverse proxy or tunnel that forwards to the receiver, then start the container. Replace `https://rec.example.com` with the address your phone will actually use:
+Set up an HTTPS reverse proxy or tunnel that forwards to the receiver, then start the container. Replace `https://rec.example.com` with your server's address:
 
 ```sh
 docker run -d --name opencardmic --restart unless-stopped -p 127.0.0.1:8791:8791 -v opencardmic-data:/data -e OCM_PUBLIC_URL=https://rec.example.com opencardmic
 ```
 
-This example publishes HTTP only on the Docker host's loopback interface, for a proxy or tunnel running on that host. `OCM_PUBLIC_URL` tells the app where to connect; it does **not** create a domain, configure a tunnel or enable HTTPS.
+This command binds HTTP to the Docker host's loopback interface. Run the proxy or tunnel on that host. `OCM_PUBLIC_URL` only supplies the address for phone pairing; you must configure DNS and HTTPS separately.
 
-The named volume persists recordings, the generated upload token and the catalog across container replacements. The image runs as UID `10001`. If you use a host-directory bind mount instead, make that directory writable by this UID. Back up the entire data volume, including `.opencardmic/`.
+The named volume keeps your data when you replace the container, including the upload token and catalog. Back up the whole volume, including `.opencardmic/`.
+
+The image runs as UID `10001`. If you use a host-directory bind mount, that UID needs write access to the directory.
 
 Display the phone's pairing QR:
 
@@ -133,11 +130,13 @@ Display the phone's pairing QR:
 docker exec -it opencardmic python3 /app/server.py qr --dir /data
 ```
 
-In the app, open server setup and scan it. You can also use the server's `/setup` page, which requires a direct loopback connection or the upload token; see the [pairing instructions](receiver/README.md#pairing). **The QR code contains a credential. Do not share it or include it in screenshots.**
+Open server setup in the app and scan the code. The server also has a `/setup` page, accessible over a direct loopback connection or with the upload token. See the [pairing instructions](receiver/README.md#pairing).
 
-Add your recorder in the app, check its serial and start a sync. Close the vendor app if the card does not appear.
+**The QR code contains a credential. Do not share it or include it in screenshots.**
 
-For plain-Python setup, Docker Compose, configuration flags and proxy timeouts, see the [receiver guide](receiver/README.md). A TrueNAS Custom App can run the same receiver with persistent storage; a Cloudflare Tunnel is one option for providing its HTTPS address without router port forwarding.
+Add your card in the app, check its serial and start a sync. Close the companion app if the card does not appear.
+
+The [receiver guide](receiver/README.md) covers plain Python, Docker Compose and server configuration. You can also run the receiver as a TrueNAS Custom App with persistent storage. Cloudflare Tunnel can provide an HTTPS address without router port forwarding.
 
 ### Connect a desktop app
 
@@ -147,22 +146,22 @@ Create a separate consumer token on the server:
 docker exec opencardmic python3 /app/server.py --dir /data consumer add "Desktop transcription"
 ```
 
-Save the token when the command prints it; the server stores only its hash. Configure your consumer with that token and the server URL, not the phone's upload token.
+Save the token when the command prints it. The server stores only its hash. Give your desktop app this consumer token and the server URL. Keep the upload token for the phone.
 
 Consumers can list ready recordings, download the original and Ogg files, and acknowledge `downloaded` or `processed` states. They can long-poll for new files and resume from a cursor. You can rotate or revoke each consumer's token independently.
 
-The [consumer API v1 contract](docs/consumer-api-v1.md) defines endpoints, digests, cursors and error handling. Ogg conversion must remain enabled for recordings to become visible to consumers.
+The [consumer API v1 contract](docs/consumer-api-v1.md) describes the requests and responses. Leave Ogg conversion enabled: consumers only see recordings with a completed Ogg file.
 
-## Limits worth knowing
+## Limitations
 
-- The phone never sends the card's delete command. Syncing does not reclaim storage on the recorder.
-- Transfers use Bluetooth LE, not the recorder's Wi-Fi mode.
+- The phone never sends the card's delete command. Syncing does not free space on the card.
+- Transfers use Bluetooth LE. Wi-Fi transfer is not supported.
 - The receiver serves plain HTTP. Use HTTPS through a reverse proxy or tunnel for access beyond a trusted LAN or VPN.
 - The default upload limit is 95 MiB per recording. A larger limit also requires a proxy that accepts the larger request.
-- Serial matching prevents accidental selection of another card; it is not Bluetooth authentication. The recorder protocol does not require a pairing secret.
-- Keep backups. Preserving recordings on the card and server does not protect against a lost card or failed server disk.
+- Serial matching prevents accidental selection of another card. The Bluetooth protocol has no pairing secret, so a serial number is not an authentication credential.
+- Back up the server. Keeping the card's recordings does not protect against losing the card and server data.
 
-In progress: a Stop control for transfers, releasing the Bluetooth connection for another app, and automatic call recording. These are not listed as finished features.
+Work in progress includes a Stop control for transfers, releasing the Bluetooth connection for another app, and automatic call recording.
 
 ## Development
 
@@ -175,17 +174,17 @@ cd opencardmic
 
 ### GitHub Actions
 
-Use the [Build OpenCardMic workflow](.github/workflows/build.yml) in your fork, or in this repository if you have permission to dispatch it. Select **Run workflow** and the branch to build.
+Open the [Build OpenCardMic workflow](.github/workflows/build.yml) in your fork. If you have dispatch permission here, you can use this repository instead. Select **Run workflow** and the branch to build.
 
 The workflow generates the Xcode project, builds an unsigned Release app on a macOS runner and packages `OpenCardMic.ipa`. Artifacts are named `OpenCardMic-ipa` and `OpenCardMic-logs`.
 
-Enable **Also run unit tests on the simulator** when dispatching to run the app's unit tests. Tests are off by default. This workflow is manual only; pushing a commit does not trigger a build.
+Check **Also run unit tests on the simulator** to include the app's tests; they are off by default. Builds run only when dispatched, never on push.
 
 ### Linux or WSL with xtool
 
-Install Swift and [xtool](https://github.com/xtool-org/xtool) using its current Linux instructions. You also need Apple's iOS SDK from an **Xcode `.xip` download**, which requires an Apple ID and acceptance of Apple's license. xtool does not remove that requirement.
+Install Swift and [xtool](https://github.com/xtool-org/xtool) using its Linux instructions. The iOS SDK comes from an **Xcode `.xip` download**. Apple requires an Apple ID and acceptance of its license to download it.
 
-Install a compatible SDK and confirm it is available:
+Install the SDK and check that Swift finds it:
 
 ```sh
 xtool sdk install /path/to/Xcode.xip
@@ -200,9 +199,9 @@ mkdir -p build
 scripts/build-local.sh "$PWD/build/OpenCardMic.ipa"
 ```
 
-The script runs `xtool dev build --ipa -c release` in `xtool/`. Pass the output path: the script's default is a maintainer-specific Windows Downloads folder. Building this unsigned IPA does not require signing into Apple through xtool; installing it still requires signing.
+The script runs `xtool dev build --ipa -c release` in `xtool/`. Always pass an output path; the default points to the maintainer's Windows Downloads folder. xtool can build the unsigned IPA without an Apple login. You still need to sign it before installing.
 
-The Swift package in `xtool/` links to `app/Sources/OpenCardMic`. Edit the shared sources rather than making a second copy.
+The Swift package in `xtool/` links to `app/Sources/OpenCardMic`. Make app changes in those shared sources.
 
 ### macOS with Xcode
 
@@ -214,7 +213,7 @@ xcodegen generate
 open OpenCardMic.xcodeproj
 ```
 
-The project configuration disables signing for unsigned builds. To run on a physical iPhone from Xcode, configure your signing team and enable signing locally. A simulator can run unit tests, but real Bluetooth transfers need a physical phone and recorder.
+The project disables signing by default. To run on your iPhone from Xcode, set your signing team and enable signing locally. Unit tests can run in a simulator. Bluetooth transfers need a physical phone and card.
 
 ### Receiver tests
 
@@ -245,12 +244,12 @@ deploy/                  Deployment notes
 
 ## Contributing
 
-Bug reports are most useful with steps to reproduce, the iOS version, recorder model and firmware, and the build you installed. Remove tokens, full serial numbers, private URLs and recording contents from logs before posting them.
+In bug reports, include the steps to reproduce and the build you installed. Add the iOS version and your card's model and firmware. Remove credentials, full serials, private URLs and recording details from any logs.
 
-For protocol changes, distinguish observations from a real device from assumptions based on vendor code. Add tests for parsers and error cases. Preserve the command allowlist and the rule that syncing never deletes recordings from the card.
+For protocol changes, say what you tested on hardware and what you inferred from code. Add parser and error-case tests. Keep the command allowlist: syncing must never delete recordings from the card.
 
-Discuss new hardware support or API changes in an [issue](https://github.com/wizzyto12/opencardmic/issues) before a large pull request. For UI changes, include real iPhone captures and say which states you checked.
+Before a large pull request for hardware support or API changes, [open an issue](https://github.com/wizzyto12/opencardmic/issues) to discuss it. For UI changes, include real iPhone screenshots and list the states you checked.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with the maker of the device.
+[MIT](LICENSE).

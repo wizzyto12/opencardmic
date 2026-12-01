@@ -1,11 +1,12 @@
 # core-tests
 
-Linux test harness for the Foundation-only part of the iPhone app. Every file under `Sources/OpenCardMic` and
-`Tests/OpenCardMicCoreTests` is a symlink into `app/`, so there is one copy of the code. The module is named
-`OpenCardMic`, so the app's own tests (`@testable import OpenCardMic`) run unchanged.
+This harness runs the iPhone app's Foundation-only tests on Linux. Files in `Sources/OpenCardMic` and `Tests/OpenCardMicCoreTests` link back to `app/`. Edit them there; the harness uses the same code.
+
+The module name is `OpenCardMic`, so the app's tests can keep `@testable import OpenCardMic`.
+
+Run from this directory:
 
     ./run-tests.sh        # swiftc + XCTest, no SwiftPM (swift test could not find swiftc on the WSL toolchain)
     swift test            # works on a normal Swift install
 
-UI, CoreBluetooth, Security and URLSession code (SyncController, CardSession, Uploader, views) is not covered
-here; it needs an iOS build.
+These tests do not cover UI, CoreBluetooth, Security or URLSession code. Testing `SyncController`, `CardSession`, `Uploader` and the views needs an iOS build.
