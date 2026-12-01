@@ -50,6 +50,9 @@ final class SilentAudioKeeper {
     }
 
     private func interruption(_ raw: UInt?) {
+        if player != nil, raw == AVAudioSession.InterruptionType.began.rawValue {
+            onLog?("Keep-alive audio interrupted")
+        }
         guard player != nil, let raw = raw, raw == AVAudioSession.InterruptionType.ended.rawValue else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)

@@ -202,6 +202,9 @@ final class SyncController: ObservableObject {
         callMonitor.onChange = { [weak self] in
             self?.evaluateCallSoon()
         }
+        callMonitor.onLog = { [weak self] message in
+            self?.log(message)
+        }
         silentAudio.onLog = { [weak self] message in
             self?.log(message)
         }

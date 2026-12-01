@@ -6,6 +6,7 @@ import CallKit
 final class CallMonitor: NSObject, CXCallObserverDelegate {
     private let observer = CXCallObserver()
     var onChange: (() -> Void)?
+    var onLog: ((String) -> Void)?
 
     override init() {
         super.init()
@@ -17,8 +18,12 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
     }
 
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        let line = "Call event: id \(call.uuid.uuidString.prefix(8)) outgoing \(call.isOutgoing) "
+            + "connected \(call.hasConnected) ended \(call.hasEnded) onHold \(call.isOnHold)"
         Task { @MainActor [weak self] in
-            self?.onChange?()
+            guard let self = self else { return }
+            self.onLog?(line + " · active \(self.activeConnectedCount)")
+            self.onChange?()
         }
     }
 }
