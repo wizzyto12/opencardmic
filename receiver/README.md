@@ -2,7 +2,7 @@
 
 A small self-hosted server that receives recordings from the OpenCardMic iPhone app and keeps them in one folder. For every recording `YYYYMMDD_HHMMSS.asr` it also writes a playable `YYYYMMDD_HHMMSS.ogg` (Ogg Opus, converted by pure Python code, no ffmpeg). Other programs can pick the files up from that folder.
 
-- One file, `server.py`, Python 3.9+ standard library only. Docker image included.
+- Two files, `server.py` and `catalog.py`, Python 3.9+ standard library only. Docker image included.
 - Auth is a single secret token (`Authorization: Bearer ...`). No accounts.
 - The app is paired by scanning a QR code that carries the server URL and the token.
 
@@ -42,7 +42,7 @@ On start the server prints the pairing QR code and the setup URI. `python3 serve
 | `--no-ogg` | `OCM_OGG=0` | convert | Keep only `.asr`. |
 | `--qr-invert` | | | Terminal QR for light-background terminals (default suits dark ones). |
 
-The `.opencardmic/` subfolder holds only the token; tools that scan the recordings folder for `.asr`/`.ogg` files ignore it.
+The `.opencardmic/` subfolder holds the upload token and the catalog `catalog.sqlite3` (SQLite, WAL); tools that scan the recordings folder for `.asr`/`.ogg` files ignore it. Nothing is ever deleted by the server.
 
 ## Pairing
 
@@ -62,7 +62,7 @@ JSON. Everything except `GET /v1/ping` needs `Authorization: Bearer <token>`; ot
 | `GET /v1/ping` | `{"ok":true,"app":"opencardmic","api":1}`. No auth, so the app can tell "server reachable, wrong key" from "unreachable". |
 | `GET /v1/health` | `{"ok":true,"api":1,"name":"...","version":"1.0.0","dir_writable":true,"free_bytes":123}` |
 | `POST /v1/missing` body `{"files":[{"name":"20261128_101500.asr","size":3624000}]}` | `{"missing":[...]}`: names for which no file of exactly that size is stored. Invalid names are ignored. |
-| `PUT /v1/recordings/<name>?size=N` raw body, `Content-Length` = N | `201 {"status":"stored","ogg":true}` new file (`"ogg":false,"ogg_error":"..."` if conversion failed; the `.asr` is kept). `200 {"status":"exists"}` same size already stored. `409 {"status":"conflict","local_size":N}` different size stored; never overwritten. `400` bad name / size mismatch / short body. `413` over 500 MB. |
+| `PUT /v1/recordings/<name>?size=N` raw body, `Content-Length` = N | `201 {"status":"stored","ogg":true}` new file (`"ogg":false,"ogg_error":"..."` if conversion failed; the `.asr` is kept). `200 {"status":"exists"}` the same content (SHA-256 of the body) is already stored. `409 {"status":"conflict","local_size":N}` different size or different content under that name; never overwritten. `400` bad name / size mismatch / short body. `413` over 500 MB. |
 
 `<name>` must match `^[0-9]{8}_[0-9]{6}\.asr$`. Uploads are streamed to a temporary file, fsynced, size-checked and then renamed into place.
 
@@ -73,6 +73,34 @@ curl -H "Authorization: Bearer $T" http://localhost:8791/v1/health
 curl -X PUT -H "Authorization: Bearer $T" --data-binary @20261128_101500.asr \
   "http://localhost:8791/v1/recordings/20261128_101500.asr?size=$(stat -c%s 20261128_101500.asr)"
 ```
+
+## Consumer API (v1)
+
+Programs that fetch recordings (for example Meeting Recorder) use their own tokens, not the phone's upload token. The contract is [../docs/consumer-api-v1.md](../docs/consumer-api-v1.md).
+
+| Request (consumer token) | |
+|---|---|
+| `GET /v1/health` | adds `server_id`, `capabilities`, `consumer` |
+| `GET /v1/recordings?after=<cursor>&limit=100&wait=25` | ready recordings in ready-sequence order; long-polls up to `wait` s (max 30) when caught up. `409 cursor_reset_required` for a cursor from another catalog |
+| `GET /v1/recordings/<id>/files/asr` or `/ogg` | full file, `ETag: "<sha256>"`, no Range |
+| `PUT /v1/recordings/<id>/ack` | `{"state":"downloaded"\|"processed","asr_sha256":...,"ogg_sha256":...}`; digest-bound, monotonic, idempotent |
+
+Scopes are separate: the upload token gets `403` on these endpoints, a consumer token gets `403` on upload and `/v1/missing`. Limits: 4 held long-polls per consumer, 64 in total (`429` + `Retry-After: 5`).
+
+Consumers are managed on the server host only (the catalog lives in `<dir>/.opencardmic/`, so use the same `--dir`; no restart is needed):
+
+```sh
+python3 server.py --dir ./recordings consumer add "Meeting Recorder"   # prints consumer_id and the token once
+python3 server.py --dir ./recordings consumer rotate <consumer_id>     # new token; id, cursors and acks stay
+python3 server.py --dir ./recordings consumer revoke <consumer_id>     # also stops a held long-poll
+python3 server.py --dir ./recordings consumer list
+```
+
+Only SHA-256 hashes of consumer tokens are stored. In Docker: `docker exec opencardmic python3 /app/server.py --dir /data consumer add NAME`.
+
+A recording becomes visible to consumers only when it is complete: the `.asr` and a validated `.ogg` are fsynced and renamed, the directory is fsynced, then the catalog row gets its ready sequence. On start the server indexes the existing `.asr`/`.ogg` pairs in the folder in the background (in filename order, hashing both files; the first run over a large folder takes a while and `/v1/recordings` serves what is indexed so far). A repair pass every 5 minutes converts `.asr` files without a valid `.ogg` and publishes them (a late conversion gets a later sequence). The consumer API needs Ogg conversion; with `--no-ogg` nothing becomes ready.
+
+**Reverse proxy:** a long-poll holds the request for up to 30 s, so the proxy read/idle timeout must be longer than that (for example 60 s; nginx `proxy_read_timeout 60s`, Caddy `reverse_proxy { transport http { response_header_timeout 60s } }`), otherwise consumers see spurious 502/504.
 
 ## HTTPS
 

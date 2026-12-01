@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import hmac
 import html
 import ipaddress
@@ -23,12 +24,16 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
+
+import catalog as catalog_mod
 
 VERSION = "1.0.0"
 API = 1
@@ -47,6 +52,9 @@ class Config:
     token = ""
     name = "OpenCardMic"
     ogg = True
+    catalog = None
+    max_waiters_per_consumer = 4
+    max_waiters_global = 64
 
 
 # ===========================================================================
@@ -191,14 +199,27 @@ def raw_to_ogg(raw: bytes, packet_size: int = DEFAULT_PACKET_SIZE) -> tuple[byte
     return build_ogg_opus(packets), len(packets), len(leftover)
 
 
+def fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def convert_file_to_ogg(src: str, dst: str) -> tuple[int, int]:
     with open(src, "rb") as f:
         raw = f.read()
     ogg, n, left = raw_to_ogg(raw)
+    if not ogg.startswith(b"OggS"):
+        raise ValueError("conversion produced no Ogg data")
     tmp = dst + ".part"
     with open(tmp, "wb") as f:
         f.write(ogg)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, dst)
+    fsync_dir(os.path.dirname(dst))
     return n, left
 
 
@@ -562,32 +583,189 @@ def file_size(path):
         return None
 
 
-def ogg_ok(path):
-    return bool(file_size(path))
-
-
-def ensure_ogg(asr_path):
-    """Return (ogg_ok, error_or_None)."""
-    if not Config.ogg:
-        return False, None
-    ogg_path = asr_path[:-4] + ".ogg"
-    if ogg_ok(ogg_path):
-        return True, None
+def regular_size(path):
+    """Size of a regular, non-symlink file, else None."""
     try:
-        convert_file_to_ogg(asr_path, ogg_path)
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(CHUNK)
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+    return n, h.hexdigest()
+
+
+def ogg_valid(path):
+    if not regular_size(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"OggS"
+    except OSError:
+        return False
+
+
+_name_locks: dict = {}
+_name_locks_mu = threading.Lock()
+
+
+def name_lock(name):
+    with _name_locks_mu:
+        return _name_locks.setdefault(name, threading.Lock())
+
+
+def finalize(name, asr_sha=None):
+    """Publish a recording whose .asr is on disk. Caller must hold name_lock(name).
+
+    Order: Ogg converted+validated+fsynced+renamed, directory fsynced, catalog commit
+    (the ready seq is assigned there), waiters woken. Returns (ready, error_or_None).
+    """
+    cat = Config.catalog
+    if not Config.ogg or cat is None:
+        return False, None
+    asr_path = os.path.join(Config.dir, name)
+    ogg_path = asr_path[:-4] + ".ogg"
+    try:
+        row = cat.get_by_name(name)
+        if row and row["seq"] is not None:
+            return True, None
+        size = regular_size(asr_path)
+        if not size:
+            return False, "asr missing or not a regular file"
+        if asr_sha is None:
+            if row and row["asr_size"] == size:
+                asr_sha = row["asr_sha256"]
+            else:
+                size, asr_sha = sha256_file(asr_path)
+        cat.upsert_pending(name, size, asr_sha)
+        if not ogg_valid(ogg_path):
+            convert_file_to_ogg(asr_path, ogg_path)
+            if not ogg_valid(ogg_path):
+                raise ValueError("converted ogg failed validation")
+        fsync_dir(Config.dir)
+        ogg_size, ogg_sha = sha256_file(ogg_path)
+        cat.mark_ready(name, ogg_size, ogg_sha)
         return True, None
-    except Exception as e:  # asr stays safe
-        log.exception("ogg conversion failed for %s", os.path.basename(asr_path))
+    except Exception as e:
+        log.exception("publishing %s failed", name)
         try:
             os.unlink(ogg_path + ".part")
         except OSError:
             pass
+        try:
+            cat.mark_failed(name, f"{type(e).__name__}: {e}")
+        except Exception:
+            log.exception("could not record failure for %s", name)
         return False, f"{type(e).__name__}: {e}"
+
+
+def publish(name, asr_sha=None):
+    with name_lock(name):
+        return finalize(name, asr_sha)
+
+
+_repair_mu = threading.Lock()
+
+
+def reconcile(limit=None):
+    """Index .asr files in the folder and publish those not ready yet.
+
+    limit bounds the work of one pass (unseen files first, then least recently attempted).
+    Returns the number of recordings attempted, or None if another pass is running.
+    """
+    cat = Config.catalog
+    if cat is None or not Config.ogg:
+        return 0
+    if not _repair_mu.acquire(blocking=False):
+        return None
+    try:
+        known = cat.states()
+        todo = []
+        for n in os.listdir(Config.dir):
+            if not NAME_RE.match(n) or not regular_size(os.path.join(Config.dir, n)):
+                continue
+            row = known.get(n)
+            if row and row["seq"] is not None:
+                continue
+            todo.append((1 if row else 0, (row or {}).get("attempted_at") or "", n))
+        todo.sort()
+        if limit:
+            todo = todo[:limit]
+        for _, _, n in todo:
+            publish(n)
+        return len(todo)
+    finally:
+        _repair_mu.release()
+
+
+def start_maintenance(interval=300.0, batch=50):
+    """Background bootstrap (full pass) then bounded periodic repair. Returns a stop Event."""
+    stop = threading.Event()
+
+    def run():
+        try:
+            reconcile()
+        except Exception:
+            log.exception("bootstrap failed")
+        while not stop.wait(interval):
+            try:
+                reconcile(batch)
+            except Exception:
+                log.exception("repair failed")
+
+    threading.Thread(target=run, name="reconcile", daemon=True).start()
+    return stop
 
 
 # ===========================================================================
 # HTTP
 # ===========================================================================
+ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
+FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
+MAX_ACK_BODY = 4096
+
+_waiters_mu = threading.Lock()
+_waiters = {"total": 0, "by": {}}
+
+
+def acquire_waiter(consumer_id) -> bool:
+    with _waiters_mu:
+        if (_waiters["total"] >= Config.max_waiters_global
+                or _waiters["by"].get(consumer_id, 0) >= Config.max_waiters_per_consumer):
+            return False
+        _waiters["total"] += 1
+        _waiters["by"][consumer_id] = _waiters["by"].get(consumer_id, 0) + 1
+        return True
+
+
+def release_waiter(consumer_id) -> None:
+    with _waiters_mu:
+        _waiters["total"] -= 1
+        n = _waiters["by"].get(consumer_id, 0) - 1
+        if n > 0:
+            _waiters["by"][consumer_id] = n
+        else:
+            _waiters["by"].pop(consumer_id, None)
+
+
+class BadRequest(Exception):
+    pass
+
+
+def recorded_at_local(stem):
+    return f"{stem[0:4]}-{stem[4:6]}-{stem[6:8]}T{stem[9:11]}:{stem[11:13]}:{stem[13:15]}"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "opencardmic"
@@ -595,15 +773,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # silence default access log
         pass
 
-    def _send(self, code, obj, close=False):
+    def _send(self, code, obj, close=False, headers=None):
         body = json.dumps(obj).encode()
-        self._send_raw(code, "application/json", body, close)
+        self._send_raw(code, "application/json", body, close, headers)
 
-    def _send_raw(self, code, ctype, body, close=False):
+    def _send_raw(self, code, ctype, body, close=False, headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         if close:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -624,44 +804,186 @@ class Handler(BaseHTTPRequestHandler):
                 return
             remaining -= len(b)
 
-    def _authed(self) -> bool:
+    def _principal(self):
+        """('upload', None) | ('consumer', row) | None. Both checks always run."""
         h = self.headers.get("Authorization", "")
         if h[:7].lower() != "bearer ":
-            return False
-        return hmac.compare_digest(h[7:].strip().encode(), Config.token.encode())
+            return None
+        tok = h[7:].strip()
+        is_upload = hmac.compare_digest(tok.encode(), Config.token.encode())
+        consumer = Config.catalog.find_consumer_by_token(tok) if Config.catalog else None
+        if is_upload:
+            return ("upload", None)
+        if consumer:
+            return ("consumer", consumer)
+        return None
 
-    def _require_auth(self, t0) -> bool:
-        if self._authed():
-            return True
-        self._send(401, {"error": "unauthorized"}, close=True)
+    def _require(self, t0, kind=None):
+        """kind: None = any valid token, 'upload' or 'consumer' = that scope only."""
+        p = self._principal()
+        if p is None:
+            self._send(401, {"error": "unauthorized"}, close=True)
+        elif kind and p[0] != kind:
+            self._send(403, {"error": "forbidden"}, close=True)
+        else:
+            return p
         self._done("-", "-", t0)
-        return False
+        return None
 
     def do_GET(self):
         t0 = time.monotonic()
         parts = urlsplit(self.path)
         path = parts.path
+        try:
+            self._get(t0, parts, path)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
+            self._status = "client-error"
+            self.close_connection = True
+            log.warning("client error on GET %s: %s", path, e)
+        except Exception:
+            log.exception("GET %s failed", path)
+            try:
+                self._send(500, {"error": "internal error"}, close=True)
+            except Exception:
+                self.close_connection = True
+        self._done("-", "-", t0)
+
+    def _get(self, t0, parts, path):
         if path == "/v1/ping":
             self._send(200, {"ok": True, "app": "opencardmic", "api": API})
         elif path == "/setup":
             self._setup(parts)
         elif path == "/v1/health":
-            if not self._require_auth(t0):
+            p = self._require(t0)
+            if p is None:
                 return
             try:
                 free = shutil.disk_usage(Config.dir).free
             except OSError:
                 free = 0
-            self._send(200, {"ok": True, "api": API, "name": Config.name, "version": VERSION,
-                             "dir_writable": os.path.isdir(Config.dir) and os.access(Config.dir, os.W_OK),
-                             "free_bytes": free})
+            body = {"ok": True, "api": API, "server_id": Config.catalog.server_id,
+                    "name": Config.name, "version": VERSION,
+                    "capabilities": {"consumer_api": 1, "long_poll": True,
+                                     "formats": ["asr", "ogg"]},
+                    "dir_writable": os.path.isdir(Config.dir) and os.access(Config.dir, os.W_OK),
+                    "free_bytes": free}
+            if p[0] == "consumer":
+                body["consumer"] = {"id": p[1]["id"], "name": p[1]["name"],
+                                    "scopes": catalog_mod.SCOPES}
+            self._send(200, body)
+        elif path == "/v1/recordings":
+            p = self._require(t0, "consumer")
+            if p is not None:
+                self._list(p[1], parts)
+        elif FILE_PATH.match(path):
+            p = self._require(t0, "consumer")
+            if p is not None:
+                m = FILE_PATH.match(path)
+                self._download(m.group(1), m.group(2))
         elif path == "/v1/missing" or path.startswith("/v1/recordings/"):
-            if not self._require_auth(t0):
-                return
-            self._send(405, {"error": "method not allowed"})
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._send(405, {"error": "method not allowed"})
         else:
             self._send(404, {"error": "not found"})
-        self._done("-", "-", t0)
+
+    def _int_param(self, q, key, default, lo, hi):
+        vals = q.get(key)
+        if vals is None:
+            return default
+        try:
+            v = int(vals[0])
+        except ValueError:
+            raise BadRequest(key) from None
+        if not lo <= v <= hi:
+            raise BadRequest(key)
+        return v
+
+    def _list(self, consumer, parts):
+        cat = Config.catalog
+        q = parse_qs(parts.query, keep_blank_values=True)
+        try:
+            limit = self._int_param(q, "limit", 100, 1, 500)
+            wait = self._int_param(q, "wait", 0, 0, 30)
+            after = 0
+            if "after" in q:
+                after = cat.parse_cursor(q["after"][0])
+        except BadRequest:
+            return self._send(400, {"error": "bad_request"})
+        except catalog_mod.BadCursor:
+            return self._send(400, {"error": "bad_request"})
+        except catalog_mod.CursorReset:
+            return self._send(409, {"error": "cursor_reset_required"})
+
+        cid = consumer["id"]
+        rows = cat.list_ready(after, limit + 1)
+        if not rows and wait > 0:
+            if not acquire_waiter(cid):
+                return self._send(429, {"error": "too_many_waiters"},
+                                  headers={"Retry-After": "5"})
+            try:
+                deadline = time.monotonic() + wait
+                with cat.cond:
+                    while True:
+                        rows = cat.list_ready(after, limit + 1)
+                        remaining = deadline - time.monotonic()
+                        if rows or remaining <= 0:
+                            break
+                        cat.cond.wait(min(remaining, 1.0))
+                        if not self._consumer_active(cid):
+                            break
+            finally:
+                release_waiter(cid)
+        if not self._consumer_active(cid):
+            return self._send(401, {"error": "unauthorized"}, close=True)
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        items = [{
+            "id": r["id"], "seq": r["seq"], "name": r["name"], "stem": r["stem"],
+            "recorded_at_local": recorded_at_local(r["stem"]), "ready_at": r["ready_at"],
+            "files": {"asr": {"size": r["asr_size"], "sha256": r["asr_sha256"]},
+                      "ogg": {"size": r["ogg_size"], "sha256": r["ogg_sha256"]}},
+        } for r in rows]
+        last = rows[-1]["seq"] if rows else after
+        self._send(200, {"server_id": cat.server_id, "items": items,
+                         "next_cursor": catalog_mod.encode_cursor(cat.server_id, last),
+                         "has_more": has_more})
+
+    def _consumer_active(self, cid):
+        c = Config.catalog.get_consumer(cid)
+        return bool(c) and not c["revoked_at"]
+
+    def _download(self, rid, fmt):
+        row = Config.catalog.get_by_id(rid)
+        if row is None or row["seq"] is None or fmt not in ("asr", "ogg"):
+            return self._send(404, {"error": "not_found"})
+        fname = row["name"] if fmt == "asr" else row["stem"] + ".ogg"
+        size, sha = row[f"{fmt}_size"], row[f"{fmt}_sha256"]
+        try:
+            fd = os.open(os.path.join(Config.dir, fname),
+                         os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return self._send(404, {"error": "not_found"})
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+                return self._send(404, {"error": "not_found"})
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/octet-stream" if fmt == "asr" else "audio/ogg")
+            self.send_header("Content-Length", str(size))
+            self.send_header("ETag", f'"{sha}"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self._status = 200
+            left = size
+            while left > 0:
+                b = f.read(min(CHUNK, left))
+                if not b:
+                    self.close_connection = True
+                    return
+                self.wfile.write(b)
+                left -= len(b)
 
     def _setup(self, parts):
         tok = parse_qs(parts.query).get("token", [""])[0]
@@ -687,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(405 if path.startswith("/v1/recordings/") else 404,
                        {"error": "not found"}, close=True)
             return self._done("-", "-", t0)
-        if not self._require_auth(t0):
+        if not self._require(t0, "upload"):
             return
         try:
             n = int(self.headers.get("Content-Length", ""))
@@ -724,7 +1046,20 @@ class Handler(BaseHTTPRequestHandler):
         if not parts.path.startswith(prefix):
             self._send(404, {"error": "not found"}, close=True)
             return self._done("-", "-", t0)
-        if not self._require_auth(t0):
+        m = ACK_PATH.match(parts.path)
+        if m:
+            p = self._require(t0, "consumer")
+            if p is None:
+                return
+            try:
+                self._ack(p[1], m.group(1))
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except Exception:
+                log.exception("ack failed")
+                self._send(500, {"error": "internal error"}, close=True)
+            return self._done("-", "-", t0)
+        if not self._require(t0, "upload"):
             return
         name = parts.path[len(prefix):]
         size = None
@@ -747,33 +1082,35 @@ class Handler(BaseHTTPRequestHandler):
             if local is not None and local != size:
                 self._drain(size)
                 return self._send(409, {"status": "conflict", "local_size": local})
-            if local == size:
-                self._drain(size)
-                ensure_ogg(final)
-                return self._send(200, {"status": "exists"})
 
             tmp = os.path.join(Config.dir, f"{name}.upload-{secrets.token_hex(6)}.part")
             got = 0
+            h = hashlib.sha256()
             with open(tmp, "wb") as f:
                 while got < size:
                     b = self.rfile.read(min(CHUNK, size - got))
                     if not b:
                         break
                     f.write(b)
+                    h.update(b)
                     got += len(b)
                 f.flush()
                 os.fsync(f.fileno())
             if got != size:
                 self.close_connection = True
                 return self._send(400, {"error": "short body", "received": got}, close=True)
-            if file_size(final) == size:
-                ensure_ogg(final)
-                return self._send(200, {"status": "exists"})
-            if file_size(final) is not None:
-                return self._send(409, {"status": "conflict", "local_size": file_size(final)})
-            os.replace(tmp, final)
-            tmp = None
-            ok, err = ensure_ogg(final)
+            sha = h.hexdigest()
+            with name_lock(name):
+                cur = file_size(final)
+                if cur is not None:
+                    if cur == size and self._stored_sha(name, final, cur) == sha:
+                        finalize(name, sha)
+                        return self._send(200, {"status": "exists"})
+                    return self._send(409, {"status": "conflict", "local_size": cur})
+                os.replace(tmp, final)
+                tmp = None
+                fsync_dir(Config.dir)
+                ok, err = finalize(name, sha)
             resp = {"status": "stored", "ogg": ok}
             if err:
                 resp["ogg_error"] = err
@@ -795,6 +1132,33 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._done(name, size, t0)
+
+    def _stored_sha(self, name, path, size):
+        row = Config.catalog.get_by_name(name) if Config.catalog else None
+        if row and row["asr_size"] == size:
+            return row["asr_sha256"]
+        return sha256_file(path)[1]
+
+    def _ack(self, consumer, rid):
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._send(400, {"error": "bad_request"}, close=True)
+        if n < 0 or n > MAX_ACK_BODY:
+            return self._send(400, {"error": "bad_request"}, close=True)
+        raw = self.rfile.read(n)
+        try:
+            data = json.loads(raw)
+            state = data["state"]
+            asr, ogg = data["asr_sha256"], data["ogg_sha256"]
+            if (state not in catalog_mod.ACK_RANK or not isinstance(asr, str)
+                    or not isinstance(ogg, str) or not catalog_mod.HEX64.match(asr)
+                    or not catalog_mod.HEX64.match(ogg)):
+                raise ValueError
+        except Exception:
+            return self._send(400, {"error": "bad_request"})
+        code, body = Config.catalog.put_ack(consumer["id"], rid, state, asr, ogg)
+        self._send(code, body)
 
     def do_DELETE(self):
         self._send(405, {"error": "method not allowed"}, close=True)
@@ -820,10 +1184,60 @@ def env_bool(name: str, default: bool) -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def consumer_cli(cat, args, out=None) -> int:
+    out = out or sys.stdout
+    usage = "usage: server.py consumer add <name> | rotate <id> | revoke <id> | list"
+    if not args:
+        print(usage, file=sys.stderr)
+        return 2
+    cmd, rest = args[0], args[1:]
+    if cmd == "add" and len(rest) == 1 and rest[0].strip():
+        cid, token = cat.add_consumer(rest[0].strip())
+        print(f"consumer_id: {cid}\ntoken: {token}\n(shown once; only its SHA-256 hash is stored)",
+              file=out)
+        return 0
+    if cmd == "rotate" and len(rest) == 1:
+        try:
+            token = cat.rotate_consumer(rest[0])
+        except KeyError:
+            print("unknown consumer_id", file=sys.stderr)
+            return 1
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(f"consumer_id: {rest[0]}\ntoken: {token}\n(shown once; the old token no longer works)",
+              file=out)
+        return 0
+    if cmd == "revoke" and len(rest) == 1:
+        if not cat.revoke_consumer(rest[0]):
+            print("unknown consumer_id", file=sys.stderr)
+            return 1
+        print(f"revoked {rest[0]}", file=out)
+        return 0
+    if cmd == "list" and not rest:
+        for c in cat.list_consumers():
+            state = "revoked " + c["revoked_at"] if c["revoked_at"] else "active"
+            print(f"{c['id']}\t{c['name']}\t{state}\tcreated {c['created_at']}", file=out)
+        return 0
+    print(usage, file=sys.stderr)
+    return 2
+
+
+def configure(directory, token, name="OpenCardMic", ogg=True):
+    Config.dir = os.path.abspath(directory)
+    Config.name = name
+    Config.ogg = ogg
+    Config.token = token
+    os.makedirs(Config.dir, exist_ok=True)
+    Config.catalog = catalog_mod.Catalog(Config.dir)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["serve", "qr"], default="serve",
-                    help="serve (default) or qr: print the pairing QR code and exit")
+    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer"], default="serve",
+                    help="serve (default), qr: print the pairing QR code and exit, or "
+                         "consumer add|rotate|revoke|list")
+    ap.add_argument("args", nargs="*", help="arguments of the consumer command")
     ap.add_argument("--host", default=os.environ.get("OCM_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("OCM_PORT", "8791")))
     ap.add_argument("--dir", default=os.environ.get("OCM_DIR", "./recordings"))
@@ -840,11 +1254,12 @@ def main():
 
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    Config.dir = os.path.abspath(a.dir)
-    Config.name = a.name
-    Config.ogg = not a.no_ogg
-    os.makedirs(Config.dir, exist_ok=True)
-    Config.token = a.token or load_or_create_token(Config.dir)
+    if a.command == "consumer":
+        os.makedirs(a.dir, exist_ok=True)
+        cat = catalog_mod.Catalog(os.path.abspath(a.dir))
+        sys.exit(consumer_cli(cat, a.args))
+    os.makedirs(a.dir, exist_ok=True)
+    configure(a.dir, a.token or load_or_create_token(os.path.abspath(a.dir)), a.name, not a.no_ogg)
     Config.public_url = resolve_public_url(a.public_url, a.host, a.port)
     uri = setup_uri(Config.public_url, Config.token, Config.name)
 
@@ -862,10 +1277,11 @@ def main():
                 time.sleep(5)
             else:
                 raise
-    log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s", VERSION, a.host, a.port,
-             Config.dir, Config.ogg)
+    log.info("OpenCardMic %s listening on %s:%d, dir=%s, ogg=%s, server_id=%s", VERSION, a.host,
+             a.port, Config.dir, Config.ogg, Config.catalog.server_id)
     print("\nScan this in the OpenCardMic app (Settings > Server > Scan QR code):\n", flush=True)
     print(pairing_text(uri, a.qr_invert), flush=True)
+    start_maintenance()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
