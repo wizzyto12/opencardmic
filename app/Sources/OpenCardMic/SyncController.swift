@@ -236,7 +236,7 @@ final class SyncController: ObservableObject {
 
     @discardableResult
     func setServer(_ cfg: ServerConfig) -> Bool {
-        if running {
+        if running && serverConfig != nil {
             setupError = "Wait for the current sync to finish"
             return false
         }
