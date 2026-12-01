@@ -31,6 +31,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -847,6 +848,53 @@ def release_waiter(consumer_id) -> None:
             _waiters["by"].pop(consumer_id, None)
 
 
+CALL_HEADER = "X-OpenCardMic-Call"
+CALL_MAX_BYTES = 1024
+_ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _call_time(v):
+    if not isinstance(v, str) or not _ISO_UTC.match(v):
+        raise ValueError("bad timestamp")
+    return datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_call_meta(raw):
+    """Validate the phone's call metadata header; returns normalized compact JSON. Raises ValueError."""
+    if len(raw.encode("utf-8", "replace")) > CALL_MAX_BYTES:
+        raise ValueError("too large")
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        raise ValueError("not json") from None
+    if not isinstance(d, dict):
+        raise ValueError("not an object")
+    if type(d.get("v")) is not int or d["v"] != 1:
+        raise ValueError("unsupported version")
+    if d.get("trigger") != "call":
+        raise ValueError("bad trigger")
+    if d.get("direction") not in ("incoming", "outgoing"):
+        raise ValueError("bad direction")
+    started, ended = d.get("call_started_at"), d.get("call_ended_at")
+    if _call_time(ended) < _call_time(started):
+        raise ValueError("call ends before it starts")
+    dur = d.get("duration_sec")
+    if type(dur) is not int or not 0 <= dur <= 10_000_000:
+        raise ValueError("bad duration")
+    calls = d.get("calls", 1)
+    if type(calls) is not int or not 1 <= calls <= 1000:
+        raise ValueError("bad calls")
+    return json.dumps({"v": 1, "trigger": "call", "direction": d["direction"],
+                       "call_started_at": started, "call_ended_at": ended,
+                       "duration_sec": dur, "calls": calls},
+                      separators=(",", ":"), sort_keys=True)
+
+
+def call_meta_obj(row):
+    raw = row.get("call_meta") if row else None
+    return json.loads(raw) if raw else None
+
+
 class BadRequest(Exception):
     pass
 
@@ -1002,7 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
         ready = bool(row and row["seq"] is not None)
         counts = cat.ack_counts(row["id"]) if ready else {"downloaded": 0, "processed": 0}
         self._send(200, {"name": name, "asr": {"size": size, "sha256": asr_sha},
-                         "ogg_ready": ready, "consumers": counts})
+                         "ogg_ready": ready, "consumers": counts, "call": call_meta_obj(row)})
 
     def _int_param(self, q, key, default, lo, hi):
         vals = q.get(key)
@@ -1060,6 +1108,7 @@ class Handler(BaseHTTPRequestHandler):
             "recorded_at_local": recorded_at_local(r["stem"]), "ready_at": r["ready_at"],
             "files": {"asr": {"size": r["asr_size"], "sha256": r["asr_sha256"]},
                       "ogg": {"size": r["ogg_size"], "sha256": r["ogg_sha256"]}},
+            "call": call_meta_obj(r),
         } for r in rows]
         last = rows[-1]["seq"] if rows else after
         self._send(200, {"server_id": cat.server_id, "items": items,
@@ -1200,6 +1249,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not catalog_mod.HEX64.match(want_sha):
                     return self._send(400, {"error": "bad_digest"}, close=True)
 
+            call_meta = None
+            raw_call = self.headers.get(CALL_HEADER)
+            if raw_call is not None:
+                try:
+                    call_meta = parse_call_meta(raw_call.strip())
+                except ValueError:
+                    return self._send(400, {"error": "bad_call_meta"}, close=True)
+
             final = os.path.join(Config.dir, name)
             local = file_size(final)
             if local is not None and local != size:
@@ -1232,6 +1289,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "digest_mismatch"})
                 if cur is not None:
                     if cur == size and self._stored_sha(name, final, cur) == sha:
+                        if call_meta and Config.catalog is not None:
+                            Config.catalog.upsert_pending(name, size, sha)
+                            Config.catalog.set_call_meta(name, call_meta)
                         self._schedule(name)
                         return self._send(200, {"status": "exists"})
                     return self._send(409, {"status": "conflict", "local_size": cur})
@@ -1241,6 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
                 # raw file is durable; record it as stored / not ready (no seq yet)
                 if Config.catalog is not None:
                     Config.catalog.upsert_pending(name, size, sha)
+                    if call_meta:
+                        Config.catalog.set_call_meta(name, call_meta)
             self._schedule(name)
             # "ogg": false = conversion pending; consumers see it once it is published
             self._send(201, {"status": "stored", "ogg": False})

@@ -64,6 +64,15 @@ The response to an upload token omits `consumer`. Existing health fields remain 
       "files": {
         "asr": {"size": 240000, "sha256": "<64 hex>"},
         "ogg": {"size": 245100, "sha256": "<64 hex>"}
+      },
+      "call": {
+        "v": 1,
+        "trigger": "call",
+        "direction": "incoming",
+        "call_started_at": "2026-12-01T10:15:02Z",
+        "call_ended_at": "2026-12-01T10:19:40Z",
+        "duration_sec": 278,
+        "calls": 1
       }
     }
   ],
@@ -71,6 +80,8 @@ The response to an upload token omits `consumer`. Existing health fields remain 
   "has_more": false
 }
 ```
+
+`call` is additive and is `null` for recordings the phone did not start because of a phone call. When present, the phone started the recording automatically for a call. `direction` is `incoming` or `outgoing` (of the first call), the timestamps are UTC, `duration_sec` is the call length, and `calls` is how many calls overlapped during the recording. The app that carried the call (phone, WhatsApp, Viber) is not known. Older servers and older phones simply omit it; treat a missing `call` like `null`.
 
 ## Download
 
@@ -102,9 +113,9 @@ Acknowledgments never delete recordings on the server or card.
 
 These endpoints require the upload token and sit outside the consumer contract. Consumer tokens get `403`.
 
-The phone calls `GET /v1/recordings/<name>/status`, where `<name>` is the upload filename, such as `20261201_214819.asr`. The response includes the `.asr` size and SHA-256, Ogg readiness, and counts of consumers that reached `downloaded` or `processed`.
+The phone calls `GET /v1/recordings/<name>/status`, where `<name>` is the upload filename, such as `20261201_214819.asr`. The response includes the `.asr` size and SHA-256, Ogg readiness, and counts of consumers that reached `downloaded` or `processed`, and `call` (the same object as in the list, or `null`).
 
-The phone can also send `X-Content-SHA256` on `PUT /v1/recordings/<name>`. See the [receiver guide](../receiver/README.md) for both endpoints.
+The phone can also send `X-Content-SHA256` and, for recordings it started because of a call, `X-OpenCardMic-Call` (compact JSON, at most 1024 bytes; an invalid value gets `400 {"error":"bad_call_meta"}` and nothing is stored) on `PUT /v1/recordings/<name>`. The first valid value is kept; a later upload never overwrites it. See the [receiver guide](../receiver/README.md) for both endpoints.
 
 ## Errors
 

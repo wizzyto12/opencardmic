@@ -191,7 +191,8 @@ class PhoneStatus(Base):
             self.assertEqual(r, {"name": asr_name(1),
                                  "asr": {"size": len(body), "sha256": sha(body)},
                                  "ogg_ready": False,
-                                 "consumers": {"downloaded": 0, "processed": 0}})
+                                 "consumers": {"downloaded": 0, "processed": 0},
+                                 "call": None})
             gate.release.set()
             self.assertTrue(server.wait_idle(30))
 
@@ -202,7 +203,7 @@ class PhoneStatus(Base):
         self.upload(asr_name(1), body)
         row = self.cat.list_ready(0, 1)[0]
         want = {"name": asr_name(1), "asr": {"size": len(body), "sha256": sha(body)},
-                "ogg_ready": True}
+                "ogg_ready": True, "call": None}
         self.assertEqual(self.status(asr_name(1))[2],
                          {**want, "consumers": {"downloaded": 0, "processed": 0}})
         self.ack(t1, row, "downloaded")
@@ -261,6 +262,96 @@ class UploadDigest(Base):
         self.assertEqual((st, r["status"]), (409, "conflict"))
         with open(os.path.join(self.dir, asr_name(1)), "rb") as f:
             self.assertEqual(f.read(), body)
+
+
+class CallMeta(Base):
+    CALL = {"v": 1, "trigger": "call", "direction": "outgoing",
+            "call_started_at": "2026-12-01T10:00:00Z", "call_ended_at": "2026-12-01T10:02:03Z",
+            "duration_sec": 123, "calls": 1}
+
+    def put(self, name, body, call=None, raw=None):
+        h = {"Content-Length": str(len(body))}
+        if raw is not None:
+            h["X-OpenCardMic-Call"] = raw
+        elif call is not None:
+            h["X-OpenCardMic-Call"] = json.dumps(call, separators=(",", ":"))
+        return self.req("PUT", f"/v1/recordings/{name}?size={len(body)}", UPLOAD_TOKEN, body, h)
+
+    def listed(self, tok):
+        return self.list(tok)[2]["items"]
+
+    def test_valid_header_is_stored_listed_and_in_status(self):
+        _, tok = self.add_consumer()
+        self.assertEqual(self.put(asr_name(1), make_asr(5, 1), self.CALL)[0], 201)
+        self.assertTrue(server.wait_idle(30))
+        self.assertEqual(self.listed(tok)[0]["call"], self.CALL)
+        st, _, r = self.req("GET", f"/v1/recordings/{asr_name(1)}/status", UPLOAD_TOKEN)
+        self.assertEqual(r["call"], self.CALL)
+
+    def test_missing_header_is_null(self):
+        _, tok = self.add_consumer()
+        self.put(asr_name(1), make_asr(5, 2))
+        self.assertTrue(server.wait_idle(30))
+        self.assertIsNone(self.listed(tok)[0]["call"])
+
+    def test_invalid_headers_are_rejected_and_store_nothing(self):
+        bad = [
+            "not json", "[]", "1",
+            json.dumps({**self.CALL, "v": 2}),
+            json.dumps({**self.CALL, "trigger": "manual"}),
+            json.dumps({**self.CALL, "direction": "sideways"}),
+            json.dumps({**self.CALL, "call_started_at": "2026-12-01 10:00:00"}),
+            json.dumps({**self.CALL, "call_ended_at": "2026-12-01T09:00:00Z"}),
+            json.dumps({**self.CALL, "duration_sec": -1}),
+            json.dumps({**self.CALL, "duration_sec": True}),
+            json.dumps({**self.CALL, "calls": 0}),
+            json.dumps({**self.CALL, "pad": "x" * 1100}),
+        ]
+        for raw in bad:
+            st, _, r = self.put(asr_name(1), make_asr(5, 3), raw=raw)
+            self.assertEqual((st, r), (400, {"error": "bad_call_meta"}), raw[:40])
+        self.assertEqual(os.listdir(self.dir), [server.STATE_DIR])
+        self.assertIsNone(self.cat.get_by_name(asr_name(1)))
+
+    def test_unknown_extra_keys_are_dropped(self):
+        _, tok = self.add_consumer()
+        self.put(asr_name(1), make_asr(5, 4), {**self.CALL, "future": 1})
+        self.assertTrue(server.wait_idle(30))
+        self.assertEqual(self.listed(tok)[0]["call"], self.CALL)
+
+    def test_reupload_fills_missing_meta_but_never_overwrites(self):
+        _, tok = self.add_consumer()
+        body = make_asr(5, 5)
+        self.assertEqual(self.put(asr_name(1), body)[0], 201)
+        self.assertTrue(server.wait_idle(30))
+        self.assertIsNone(self.listed(tok)[0]["call"])
+        self.assertEqual(self.put(asr_name(1), body, self.CALL)[0], 200)
+        self.assertEqual(self.listed(tok)[0]["call"], self.CALL)
+        other = {**self.CALL, "direction": "incoming"}
+        self.assertEqual(self.put(asr_name(1), body, other)[0], 200)
+        self.assertEqual(self.listed(tok)[0]["call"], self.CALL)
+
+    def test_migration_adds_column_to_an_old_database(self):
+        self.stop()
+        import sqlite3
+        path = os.path.join(self.dir, catalog_mod.STATE_DIR, catalog_mod.DB_NAME)
+        db = sqlite3.connect(path)
+        db.execute("ALTER TABLE recordings RENAME TO old")
+        db.execute("CREATE TABLE recordings (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, "
+                   "stem TEXT NOT NULL, asr_size INTEGER NOT NULL, asr_sha256 TEXT NOT NULL, "
+                   "ogg_size INTEGER, ogg_sha256 TEXT, conv_state TEXT NOT NULL DEFAULT 'pending', "
+                   "conv_error TEXT, attempted_at TEXT, seq INTEGER UNIQUE, ready_at TEXT, "
+                   "created_at TEXT NOT NULL)")
+        db.execute("DROP TABLE old")
+        db.execute("INSERT INTO recordings (id,name,stem,asr_size,asr_sha256,created_at) "
+                   "VALUES ('x','20261201_100000.asr','20261201_100000',1,'a','2026-12-01T10:00:00Z')")
+        db.commit()
+        db.close()
+        self.start()
+        row = self.cat.get_by_name("20261201_100000.asr")
+        self.assertIsNone(row["call_meta"])
+        self.cat.set_call_meta("20261201_100000.asr", "{}")
+        self.assertEqual(self.cat.get_by_name("20261201_100000.asr")["call_meta"], "{}")
 
 
 class ConsumerCli(Base):

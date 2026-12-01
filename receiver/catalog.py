@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS recordings (
   attempted_at TEXT,
   seq INTEGER UNIQUE,
   ready_at TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  call_meta TEXT
 );
 CREATE TABLE IF NOT EXISTS consumers (
   id TEXT PRIMARY KEY,
@@ -93,6 +94,9 @@ class Catalog:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
+        cols = [r[1] for r in self._db.execute("PRAGMA table_info(recordings)").fetchall()]
+        if "call_meta" not in cols:
+            self._db.execute("ALTER TABLE recordings ADD COLUMN call_meta TEXT")
         with self._tx() as db:
             row = db.execute("SELECT value FROM meta WHERE key='server_id'").fetchone()
             if row is None:
@@ -153,6 +157,12 @@ class Catalog:
                 db.execute("UPDATE recordings SET asr_size=?, asr_sha256=? WHERE name=?",
                            (asr_size, asr_sha256, name))
         return self.get_by_name(name)
+
+    def set_call_meta(self, name: str, meta_json: str) -> None:
+        """Store call metadata once; the first value wins."""
+        with self._tx() as db:
+            db.execute("UPDATE recordings SET call_meta=? WHERE name=? AND call_meta IS NULL",
+                       (meta_json, name))
 
     def mark_ready(self, name: str, ogg_size: int, ogg_sha256: str):
         """Assign the next ready seq (only now) and commit. Returns seq (None if already ready)."""
