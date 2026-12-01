@@ -32,8 +32,40 @@ struct DeviceInfo {
     let tailText: String
     let version: String?
 
+    var storage: StorageInfo? { return CardProtocol.parseStorage(deviceInfoTail: tailText) }
+
     /// 1 = on charger; 2 / 0 = off charger (PROTOCOL.md §4 op 24).
     var isCharging: Bool { charging == 1 }
+}
+
+/// Device storage in KB (as reported by the device): used and total.
+struct StorageInfo: Equatable, Codable {
+    let usedKB: Int
+    let totalKB: Int
+
+    var freeKB: Int { return totalKB - usedKB }
+    var freeFraction: Double { return totalKB > 0 ? Double(freeKB) / Double(totalKB) : 0 }
+    /// Warn styling below 10% free.
+    var isLow: Bool { return freeFraction < 0.10 }
+
+    init?(usedKB: Int, totalKB: Int) {
+        guard usedKB >= 0, totalKB > 0, usedKB <= totalKB else { return nil }
+        self.usedKB = usedKB
+        self.totalKB = totalKB
+    }
+
+    /// "used/total" in KB, digits only (at most 12 digits each).
+    static func parse(text: String) -> StorageInfo? {
+        let parts = text.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        func num(_ p: Substring) -> Int? {
+            let t = p.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty, t.utf8.count <= 12, t.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+            return Int(t)
+        }
+        guard let u = num(parts[0]), let t = num(parts[1]) else { return nil }
+        return StorageInfo(usedKB: u, totalKB: t)
+    }
 }
 
 struct Advertised: Equatable {
@@ -60,6 +92,7 @@ enum CardProtocol {
     static let opChannel: UInt8 = 0x0A
     static let opBind: UInt8 = 0x0B
     static let opDeviceInfo: UInt8 = 0x24
+    static let opStorage: UInt8 = 0xE8
     static let opBattery: UInt8 = 0xE1
     static let opRtc: UInt8 = 0xE5
 
@@ -74,7 +107,7 @@ enum CardProtocol {
     // ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to
     // characteristic 6e400003, and nothing in the app writes to any other characteristic.
     //
-    // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1
+    // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     @discardableResult
     static func validate(_ frame: [UInt8]) throws -> [UInt8] {
         guard let op = frame.first else {
@@ -96,6 +129,8 @@ enum CardProtocol {
         case opDeviceInfo:
             ok = payload.isEmpty
         case opBattery:
+            ok = payload.isEmpty
+        case opStorage:
             ok = payload.isEmpty
         default:
             throw ForbiddenCommand(String(format: "opcode 0x%02X is not on the allowlist", Int(op)))
@@ -195,6 +230,26 @@ enum CardProtocol {
                           charging: Int(payload[4]),
                           tailText: text,
                           version: version)
+    }
+
+    /// E8 reply payload (opcode removed): `[strLen][fileCount][ASCII "usedKB/totalKB"]`. A wrong strLen is
+    /// tolerated by reading to the end of the payload; anything unparsable gives nil.
+    static func parseStorage(_ payload: [UInt8]) -> StorageInfo? {
+        guard payload.count >= 3 else { return nil }
+        let declared = Int(payload[0])
+        let end = (declared > 0 && 2 + declared <= payload.count) ? 2 + declared : payload.count
+        let raw = Array(payload[2..<end]).filter { $0 != 0 }
+        guard raw.allSatisfy({ $0 < 0x80 }) else { return nil }
+        return StorageInfo.parse(text: String(decoding: raw, as: UTF8.self))
+    }
+
+    /// Fallback from the 0x24 tail `<version><usedKB>/<totalKB>`, e.g. "v19.29.26224/60802528".
+    static func parseStorage(deviceInfoTail text: String) -> StorageInfo? {
+        var rest = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let r = rest.range(of: "^[vV][0-9]{2}\\.[0-9]{2}\\.[0-9]{2}", options: .regularExpression) {
+            rest = rest[r.upperBound...]
+        }
+        return StorageInfo.parse(text: String(rest))
     }
 
     /// `FF AA <len u16 LE> <ASCII>` button/tag frame -> its text, else nil.

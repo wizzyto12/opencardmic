@@ -10,11 +10,17 @@ struct PairedCard: Codable, Identifiable, Equatable, Hashable {
 }
 
 /// Last values read from a card; never live data.
+struct StorageSnapshot: Codable, Equatable {
+    var info: StorageInfo
+    var at: Date
+}
+
 struct CardMeta: Codable, Equatable {
     var battery: Int?
     var charging: Bool?
     var firmware: String?
     var lastSeen: Date?
+    var storage: StorageSnapshot?
 }
 
 struct Candidate: Identifiable, Equatable {
@@ -52,6 +58,7 @@ enum HomeState: Equatable {
     case cardMissing(String)
     case idle
     case syncing
+    case released(String)
 }
 
 enum RunMode: Equatable {
@@ -126,12 +133,13 @@ enum RecordingState: Equatable {
 }
 
 struct RecordingRow: Identifiable, Equatable {
+    let cardSerial: String
     let name: String
     let date: Date?
     let durationS: Int
     let size: Int
     var state: RecordingState
-    var id: String { return name }
+    var id: String { return cardSerial + "/" + name }
 }
 
 struct TransferProgress: Equatable {
@@ -150,8 +158,14 @@ struct TransferProgress: Equatable {
 }
 
 enum RecordingName {
-    /// "YYYYMMDD_HHMMSS[.ext]" in the calendar's time zone; nil when malformed or not a real date.
-    static func date(from name: String, calendar: Calendar = Calendar.current) -> Date? {
+    /// "YYYYMMDD_HHMMSS[.ext]", Gregorian by default, in the calendar's time zone; nil when malformed or not a real date.
+    static var deviceCalendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone.current
+        return c
+    }
+
+    static func date(from name: String, calendar: Calendar = RecordingName.deviceCalendar) -> Date? {
         let base = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? name
         let chars = Array(base)
         guard chars.count == 15, chars[8] == "_" else { return nil }

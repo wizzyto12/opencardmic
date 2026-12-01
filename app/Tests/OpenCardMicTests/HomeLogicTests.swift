@@ -80,7 +80,7 @@ final class HomeLogicTests: XCTestCase {
 
     func testRecordingsCaption() {
         let states: [RecordingState] = [.onServer, .uploaded, .downloading(0.5), .pendingUpload, .failed("x")]
-        XCTAssertEqual(HomeLogic.recordingsCaption(states: states, running: true), "2 uploading")
+        XCTAssertEqual(HomeLogic.recordingsCaption(states: states, running: true), "2 remaining")
         XCTAssertEqual(HomeLogic.recordingsCaption(states: states, running: false), "2 uploaded")
         XCTAssertEqual(HomeLogic.recordingsCaption(states: [.onServer], running: true), "1 uploaded")
     }

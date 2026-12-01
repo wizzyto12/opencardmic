@@ -65,6 +65,28 @@ enum Fmt {
         return Int((min(1, max(0, fraction)) * 100).rounded(.down))
     }
 
+    /// Device storage is reported in KB; shown with binary units (1 GB = 1024 × 1024 KB).
+    static func storageSize(kb: Int) -> String {
+        let k = Double(max(0, kb))
+        let mb = k / 1024
+        let gb = mb / 1024
+        if gb >= 1 { return "\(oneDecimal(gb)) GB" }
+        if mb >= 1 { return "\(oneDecimal(mb)) MB" }
+        return "\(Int(k)) KB"
+    }
+
+    /// "41.2 GB free of 58.0 GB"
+    static func storageFreeText(_ s: StorageInfo) -> String {
+        return "\(storageSize(kb: s.freeKB)) free of \(storageSize(kb: s.totalKB))"
+    }
+
+    /// Compact Home line: "58 GB · 71% free"
+    static func storageCompact(_ s: StorageInfo) -> String {
+        let gb = Double(s.totalKB) / 1024 / 1024
+        let total = gb >= 1 ? "\(Int(gb.rounded())) GB" : storageSize(kb: s.totalKB)
+        return "\(total) · \(Int((s.freeFraction * 100).rounded(.down)))% free"
+    }
+
     private static let rowDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -83,6 +105,7 @@ enum IdleHeadline: Equatable {
     case upToDate
     case didntFinish
     case ready
+    case stopped
 
     var text: String {
         switch self {
@@ -91,6 +114,7 @@ enum IdleHeadline: Equatable {
         case .upToDate: return "Everything is up to date"
         case .didntFinish: return "Sync didn't finish"
         case .ready: return "Ready to sync"
+        case .stopped: return "Stopped"
         }
     }
 }
@@ -108,7 +132,9 @@ enum HomeLogic {
                              pending: Int,
                              lastSyncOK: Bool,
                              serverOK: Bool,
-                             hasLastSync: Bool) -> IdleHeadline {
+                             hasLastSync: Bool,
+                             stopped: Bool = false) -> IdleHeadline {
+        if stopped { return .stopped }
         for s in states {
             if case .failed = s { return .someFailed }
         }
@@ -136,7 +162,7 @@ enum HomeLogic {
                 default: break
                 }
             }
-            if unfinished > 0 { return "\(unfinished) uploading" }
+            if unfinished > 0 { return "\(unfinished) remaining" }
         }
         return "\(states.filter { isDone($0) }.count) uploaded"
     }
@@ -170,5 +196,83 @@ enum HomeLogic {
         case .uploading: return "Uploading to server"
         case .failed(let message): return "Error: \(message)"
         }
+    }
+
+    static func stopLabel(_ state: StopState) -> String {
+        return state == .stopping ? "Stopping…" : "Stop"
+    }
+
+    static let stoppedDetail = "Completed recordings were kept."
+    static let autoPausedDetail = "Automatic sync is paused. Turn it on in Settings."
+    static let releasedTitle = "Device released"
+    static let releasedLine = "The app won't connect to this device, so other apps can use it."
+
+    static func resolveHomeState(addPhase: AddPhase?,
+                                 bluetooth: BluetoothStatus,
+                                 selectedCard: PairedCard?,
+                                 selectedReleased: Bool,
+                                 runMode: RunMode?,
+                                 cardMissing: Bool) -> HomeState {
+        if let phase = addPhase { return .adding(phase) }
+        switch bluetooth {
+        case .off: return .bluetoothOff
+        case .denied: return .bluetoothDenied
+        case .unsupported: return .bluetoothUnsupported
+        default: break
+        }
+        guard let card = selectedCard else { return .noCard }
+        if selectedReleased && runMode != .sync { return .released(card.name) }
+        if bluetooth == .preparing || bluetooth == .notStarted { return .preparing }
+        if runMode == .sync { return .syncing }
+        if cardMissing { return .cardMissing(card.name) }
+        return .idle
+    }
+
+    /// Automatic, timer, foreground and Bluetooth-restore syncs skip a released device.
+    static func mayAutoSync(autoSync: Bool, selectedReleased: Bool, hasCard: Bool) -> Bool {
+        return autoSync && hasCard && !selectedReleased
+    }
+}
+
+struct RunSummary: Equatable {
+    var text: String
+    var ok: Bool
+
+    static func make(sync: Bool,
+                     stopped: Bool,
+                     cardFound: Bool,
+                     bleSkipped: Bool,
+                     bleError: String?,
+                     downloaded: Int,
+                     failed: Int,
+                     uploaded: Int,
+                     uploadFail: Int,
+                     pending: Int,
+                     serverStatus: ServerStatus) -> RunSummary {
+        if stopped {
+            var parts = ["Stopped", "downloaded \(downloaded)", "uploaded \(uploaded)"]
+            if pending > 0 { parts.append("\(pending) pending") }
+            return RunSummary(text: parts.joined(separator: ", "), ok: false)
+        }
+        var parts: [String] = []
+        if sync {
+            if !cardFound { parts.append("device not found") }
+            if let e = bleError { parts.append("BLE error: \(e)") }
+            parts.append("downloaded \(downloaded)")
+            if failed > 0 { parts.append("failed \(failed)") }
+        }
+        parts.append("uploaded \(uploaded)")
+        if uploadFail > 0 { parts.append("upload failures \(uploadFail)") }
+        if pending > 0 { parts.append("\(pending) pending") }
+        switch serverStatus {
+        case .unauthorized: parts.append("wrong server key")
+        case .unreachable: parts.append("server unavailable")
+        case .notConfigured: parts.append("no server")
+        default: break
+        }
+        let ok = sync
+            ? (cardFound && !bleSkipped && bleError == nil && failed == 0 && uploadFail == 0 && pending == 0)
+            : (uploadFail == 0 && pending == 0)
+        return RunSummary(text: parts.joined(separator: ", "), ok: ok)
     }
 }
