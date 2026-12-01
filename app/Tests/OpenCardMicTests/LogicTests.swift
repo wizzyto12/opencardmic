@@ -45,7 +45,7 @@ final class LogicTests: XCTestCase {
     }
 
     func testSetupURIEncodedValues() {
-        let name = "Мартин PC & Co"
+        let name = "Иван PC & Co"
         let uri = "opencardmic://setup?url=\(enc("https://host.example:8443/base/"))&token=\(enc("a+b/c=d"))&name=\(enc(name))"
         let c = config(SetupURI.parse(uri))
         XCTAssertEqual(c?.url, "https://host.example:8443/base")
@@ -90,13 +90,13 @@ final class LogicTests: XCTestCase {
     // MARK: paired card
 
     func testPairedCardCodableRoundTrip() throws {
-        let card = PairedCard(serial: "RP301010B0017479",
-                              name: "AI Note-ACC4",
+        let card = PairedCard(serial: "RP300000T0000001",
+                              name: "Recorder-0001",
                               peripheralUUID: UUID(uuidString: "11111111-2222-3333-4444-555555555555")!)
         let data = try JSONEncoder().encode([card])
         let back = try JSONDecoder().decode([PairedCard].self, from: data)
         XCTAssertEqual(back, [card])
-        XCTAssertEqual(back.first?.id, "RP301010B0017479")
+        XCTAssertEqual(back.first?.id, "RP300000T0000001")
     }
 
     // MARK: serial matching
@@ -105,12 +105,12 @@ final class LogicTests: XCTestCase {
     private let uuidB = UUID(uuidString: "BBBBBBBB-0000-0000-0000-000000000002")!
 
     private func paired() -> PairedCard {
-        return PairedCard(serial: "RP301010B0017479", name: "AI Note-ACC4", peripheralUUID: uuidA)
+        return PairedCard(serial: "RP300000T0000001", name: "Recorder-0001", peripheralUUID: uuidA)
     }
 
     func testNormalizeSerial() {
-        XCTAssertEqual(CardMatcher.normalizeSerial("RP301010B0017479"), "RP301010B0017479")
-        XCTAssertEqual(CardMatcher.normalizeSerial("RP301010B0017479\u{0}\u{0}"), "RP301010B0017479")
+        XCTAssertEqual(CardMatcher.normalizeSerial("RP300000T0000001"), "RP300000T0000001")
+        XCTAssertEqual(CardMatcher.normalizeSerial("RP300000T0000001\u{0}\u{0}"), "RP300000T0000001")
         XCTAssertEqual(CardMatcher.normalizeSerial("  AB12 \r\n"), "AB12")
         XCTAssertNil(CardMatcher.normalizeSerial(""))
         XCTAssertNil(CardMatcher.normalizeSerial("\u{0}\u{0}  "))
@@ -119,12 +119,12 @@ final class LogicTests: XCTestCase {
     }
 
     func testMatchExactSerial() {
-        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP301010B0017479", advertID: uuidA, paired: paired()), .exact)
-        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP301010B0017479\u{0}", advertID: uuidA, paired: paired()), .exact)
+        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP300000T0000001", advertID: uuidA, paired: paired()), .exact)
+        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP300000T0000001\u{0}", advertID: uuidA, paired: paired()), .exact)
     }
 
     func testMatchSerialWithNewUUIDRefreshes() {
-        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP301010B0017479", advertID: uuidB, paired: paired()), .exactNewUUID)
+        XCTAssertEqual(CardMatcher.decide(advertSerial: "RP300000T0000001", advertID: uuidB, paired: paired()), .exactNewUUID)
     }
 
     func testConflictingSerialNeverMatchesEvenWithSameUUID() {
@@ -139,7 +139,7 @@ final class LogicTests: XCTestCase {
     }
 
     func testNoFuzzySerialMatch() {
-        XCTAssertEqual(CardMatcher.decide(advertSerial: "B0017479", advertID: uuidB, paired: paired()), .noMatch)
+        XCTAssertEqual(CardMatcher.decide(advertSerial: "T0000001", advertID: uuidB, paired: paired()), .noMatch)
         XCTAssertEqual(CardMatcher.decide(advertSerial: "rp301010b0017479", advertID: uuidB, paired: paired()), .noMatch)
     }
 

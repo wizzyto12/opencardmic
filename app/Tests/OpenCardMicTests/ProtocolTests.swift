@@ -102,15 +102,15 @@ final class ProtocolTests: XCTestCase {
     }
 
     func testDecodeManufacturer() {
-        let adv = CardProtocol.decodeManufacturer(Array("SZDJiangRP301010B0017479Y".utf8))
+        let adv = CardProtocol.decodeManufacturer(Array("SZDJiangRP300000T0000001Y".utf8))
         XCTAssertEqual(adv?.clientId, "SZDJiang")
-        XCTAssertEqual(adv?.serial, "RP301010B0017479")
+        XCTAssertEqual(adv?.serial, "RP300000T0000001")
         XCTAssertEqual(adv?.known, true)
 
-        let other = CardProtocol.decodeManufacturer(Array("ARP301163A39\r\n".utf8))
+        let other = CardProtocol.decodeManufacturer(Array("ARP300000A00\r\n".utf8))
         XCTAssertEqual(other?.known, false)
 
-        let rebranded = CardProtocol.decodeManufacturer(Array("Kx7Q2mPaRP301010B0099999".utf8))
+        let rebranded = CardProtocol.decodeManufacturer(Array("Kx7Q2mPaRP300000T0099999".utf8))
         XCTAssertEqual(rebranded?.clientId, "Kx7Q2mPa")
         XCTAssertEqual(rebranded?.known, true)
 

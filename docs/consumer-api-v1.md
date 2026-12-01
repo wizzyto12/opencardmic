@@ -31,7 +31,7 @@ The server stores only SHA-256 hashes of consumer tokens.
   "ok": true,
   "api": 1,
   "server_id": "8a3f2c1e-...",
-  "name": "Martin OpenCardMic",
+  "name": "Home OpenCardMic",
   "capabilities": {"consumer_api": 1, "long_poll": true, "formats": ["asr", "ogg"]},
   "consumer": {"id": "c0ffee00-...", "name": "Meeting Recorder", "scopes": ["recordings:read", "recordings:ack"]}
 }
