@@ -240,6 +240,13 @@ class Catalog:
         return found
 
     # ----------------------------------------------------------------- acks
+    def ack_counts(self, recording_id: str) -> dict:
+        """Distinct consumers whose ack is at least downloaded / processed (processed counts
+        toward downloaded too)."""
+        r = self._q("SELECT COUNT(*) AS d, COALESCE(SUM(state='processed'), 0) AS p "
+                    "FROM acks WHERE recording_id=?", (recording_id,))[0]
+        return {"downloaded": r["d"], "processed": r["p"]}
+
     def put_ack(self, consumer_id: str, recording_id: str, state: str,
                 asr_sha256: str, ogg_sha256: str):
         """Returns (http_code, body)."""

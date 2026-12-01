@@ -820,6 +820,7 @@ def start_maintenance(interval=300.0, batch=50):
 # ===========================================================================
 ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
 FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
+STATUS_PATH = re.compile(r"^/v1/recordings/([^/]+)/status$")
 MAX_ACK_BODY = 4096
 
 _waiters_mu = threading.Lock()
@@ -973,12 +974,35 @@ class Handler(BaseHTTPRequestHandler):
             if p is not None:
                 m = FILE_PATH.match(path)
                 self._download(m.group(1), m.group(2))
+        elif STATUS_PATH.match(path):
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._status_of(STATUS_PATH.match(path).group(1))
         elif path == "/v1/missing" or path.startswith("/v1/recordings/"):
             p = self._require(t0, "upload")
             if p is not None:
                 self._send(405, {"error": "method not allowed"})
         else:
             self._send(404, {"error": "not found"})
+
+    def _status_of(self, name):
+        """Upload-token status of a stored .asr: digest, ogg readiness, consumer ack counts."""
+        if not NAME_RE.match(name):
+            return self._send(400, {"error": "bad_request"})
+        cat = Config.catalog
+        path = os.path.join(Config.dir, name)
+        size = regular_size(path)
+        if not size:
+            return self._send(404, {"error": "not_found"})
+        row = cat.get_by_name(name) if cat else None
+        if row and row["asr_size"] == size:
+            asr_sha = row["asr_sha256"]
+        else:
+            size, asr_sha = sha256_file(path)
+        ready = bool(row and row["seq"] is not None)
+        counts = cat.ack_counts(row["id"]) if ready else {"downloaded": 0, "processed": 0}
+        self._send(200, {"name": name, "asr": {"size": size, "sha256": asr_sha},
+                         "ogg_ready": ready, "consumers": counts})
 
     def _int_param(self, q, key, default, lo, hi):
         vals = q.get(key)
@@ -1170,6 +1194,12 @@ class Handler(BaseHTTPRequestHandler):
             if size > Config.max_body:
                 return self._send(413, {"error": "too large"}, close=True)
 
+            want_sha = self.headers.get("X-Content-SHA256")
+            if want_sha is not None:
+                want_sha = want_sha.strip().lower()
+                if not catalog_mod.HEX64.match(want_sha):
+                    return self._send(400, {"error": "bad_digest"}, close=True)
+
             final = os.path.join(Config.dir, name)
             local = file_size(final)
             if local is not None and local != size:
@@ -1195,6 +1225,11 @@ class Handler(BaseHTTPRequestHandler):
             sha = h.hexdigest()
             with name_lock(name):
                 cur = file_size(final)
+                if want_sha is not None and want_sha != sha:
+                    # nothing is stored; an already stored file makes it a conflict
+                    if cur is not None:
+                        return self._send(409, {"status": "conflict", "local_size": cur})
+                    return self._send(400, {"error": "digest_mismatch"})
                 if cur is not None:
                     if cur == size and self._stored_sha(name, final, cur) == sha:
                         self._schedule(name)

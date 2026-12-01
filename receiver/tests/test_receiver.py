@@ -171,6 +171,98 @@ class Scopes(Base):
         self.assertEqual(self.list(ctok)[0], 200)
 
 
+class PhoneStatus(Base):
+    def status(self, name, token=UPLOAD_TOKEN):
+        return self.req("GET", f"/v1/recordings/{name}/status", token)
+
+    def ack(self, tok, row, state):
+        body = json.dumps({"state": state, "asr_sha256": row["asr_sha256"],
+                           "ogg_sha256": row["ogg_sha256"]})
+        self.assertEqual(self.req("PUT", f"/v1/recordings/{row['id']}/ack", tok, body)[0], 200)
+
+    def test_stored_not_ready(self):
+        body = make_asr(5, 3)
+        with Gate() as gate:
+            self.assertEqual(self.upload(asr_name(1), body, wait=False)[0], 201)
+            self.assertTrue(gate.entered.wait(10))
+            st, hdrs, r = self.status(asr_name(1))
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs["cache-control"], "no-store")
+            self.assertEqual(r, {"name": asr_name(1),
+                                 "asr": {"size": len(body), "sha256": sha(body)},
+                                 "ogg_ready": False,
+                                 "consumers": {"downloaded": 0, "processed": 0}})
+            gate.release.set()
+            self.assertTrue(server.wait_idle(30))
+
+    def test_ready_and_consumer_counts(self):
+        _, t1 = self.add_consumer("one")
+        _, t2 = self.add_consumer("two")
+        body = make_asr(5, 4)
+        self.upload(asr_name(1), body)
+        row = self.cat.list_ready(0, 1)[0]
+        want = {"name": asr_name(1), "asr": {"size": len(body), "sha256": sha(body)},
+                "ogg_ready": True}
+        self.assertEqual(self.status(asr_name(1))[2],
+                         {**want, "consumers": {"downloaded": 0, "processed": 0}})
+        self.ack(t1, row, "downloaded")
+        self.assertEqual(self.status(asr_name(1))[2]["consumers"],
+                         {"downloaded": 1, "processed": 0})
+        self.ack(t2, row, "processed")
+        self.assertEqual(self.status(asr_name(1))[2]["consumers"],
+                         {"downloaded": 2, "processed": 1})
+        self.ack(t1, row, "processed")
+        self.ack(t1, row, "downloaded")
+        self.assertEqual(self.status(asr_name(1))[2]["consumers"],
+                         {"downloaded": 2, "processed": 2})
+
+    def test_unknown_bad_name_and_auth(self):
+        _, ctok = self.add_consumer()
+        self.upload(asr_name(1), make_asr())
+        st, hdrs, r = self.status(asr_name(2))
+        self.assertEqual((st, r), (404, {"error": "not_found"}))
+        self.assertEqual(hdrs["cache-control"], "no-store")
+        for bad in ("..x.asr", "20261201_1.asr", "20261201_100001.ogg", "x"):
+            self.assertEqual(self.status(bad)[0], 400, bad)
+        self.assertEqual(self.status(asr_name(1), ctok)[0], 403)
+        self.assertEqual(self.status(asr_name(1), None)[0], 401)
+        self.assertEqual(self.status(asr_name(1), "bad")[0], 401)
+
+
+class UploadDigest(Base):
+    def put(self, name, body, digest=None):
+        h = {"Content-Length": str(len(body))}
+        if digest is not None:
+            h["X-Content-SHA256"] = digest
+        return self.req("PUT", f"/v1/recordings/{name}?size={len(body)}", UPLOAD_TOKEN, body, h)
+
+    def test_match_and_no_header(self):
+        body = make_asr(5, 5)
+        st, _, r = self.put(asr_name(1), body, sha(body).upper())
+        self.assertEqual((st, r), (201, {"status": "stored", "ogg": False}))
+        self.assertTrue(server.wait_idle(30))
+        self.assertEqual(self.put(asr_name(1), body, sha(body))[0], 200)
+        self.assertEqual(self.put(asr_name(1), body)[0], 200)
+
+    def test_mismatch_stores_nothing(self):
+        body = make_asr(5, 6)
+        st, _, r = self.put(asr_name(1), body, sha(b"other"))
+        self.assertEqual((st, r), (400, {"error": "digest_mismatch"}))
+        self.assertEqual(self.put(asr_name(1), body, "xyz")[0], 400)
+        self.assertEqual(os.listdir(self.dir), [server.STATE_DIR])
+        self.assertIsNone(self.cat.get_by_name(asr_name(1)))
+        self.assertEqual(self.req("GET", f"/v1/recordings/{asr_name(1)}/status", UPLOAD_TOKEN)[0], 404)
+
+    def test_exists_mismatch_is_conflict(self):
+        body = make_asr(5, 7)
+        self.assertEqual(self.put(asr_name(1), body, sha(body))[0], 201)
+        self.assertTrue(server.wait_idle(30))
+        st, _, r = self.put(asr_name(1), body, sha(b"other"))
+        self.assertEqual((st, r["status"]), (409, "conflict"))
+        with open(os.path.join(self.dir, asr_name(1)), "rb") as f:
+            self.assertEqual(f.read(), body)
+
+
 class ConsumerCli(Base):
     def test_add_rotate_revoke_list(self):
         cid, tok = self.add_consumer("A")

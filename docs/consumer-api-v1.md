@@ -91,6 +91,10 @@ With the upload token the `consumer` key is absent. Existing fields stay.
 - Response: `{"ok": true, "consumer_id": "...", "recording_id": "...", "state": "processed", "acked_at": "2026-12-01T08:20:00Z"}`.
 - Acks never delete anything on the server or on the device.
 
+## Phone endpoints (upload token)
+
+Not part of the consumer contract; consumer tokens get `403` here. The phone app uses `GET /v1/recordings/<name>/status` (name = upload filename such as `20261201_214819.asr`) to read a stored recording's `.asr` size/sha256, whether its Ogg is ready, and how many consumers acked it (`downloaded` / `processed`), and may send `X-Content-SHA256` on `PUT /v1/recordings/<name>`. Details: `receiver/README.md`.
+
 ## Errors
 
 JSON body `{"error": "<code>"}` with codes `unauthorized` (401), `forbidden` (403), `not_found` (404), `bad_request` (400), `cursor_reset_required` (409), `digest_mismatch` (409), `too_many_waiters` (429, with `Retry-After`).
