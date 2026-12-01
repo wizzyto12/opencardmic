@@ -1,3 +1,4 @@
 version: 1
 bundleID: com.wizzyto12.opencardmic
 infoPath: Info.plist
+iconPath: ../design/icon/AppIcon-1024.png

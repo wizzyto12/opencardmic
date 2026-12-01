@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="0.35" y2="1">
+      <stop stop-color="#2795FF"/>
+      <stop offset="1" stop-color="#0755D8"/>
+    </linearGradient>
+    <linearGradient id="surface" x1="0" y1="0" x2="0.2" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E9F1FF"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#1983F4"/>
+      <stop offset="1" stop-color="#075DDC"/>
+    </linearGradient>
+    <filter id="shadow" x="-25%" y="-35%" width="150%" height="180%">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#003986" flood-opacity=".22"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#background)"/>
+  <rect x="176" y="286" width="672" height="452" rx="88" fill="url(#surface)" filter="url(#shadow)"/>
+  <g fill="url(#wave)">
+    <rect x="334" y="474" width="40" height="76" rx="20"/>
+    <rect x="410" y="419" width="40" height="186" rx="20"/>
+    <rect x="486" y="368" width="52" height="288" rx="26"/>
+    <rect x="574" y="432" width="40" height="160" rx="20"/>
+    <rect x="650" y="474" width="40" height="76" rx="20"/>
+  </g>
+</svg>
