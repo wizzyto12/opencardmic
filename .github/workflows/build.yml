@@ -1,12 +1,7 @@
 name: Build OpenCardMic
 
-# macOS runner minutes are expensive: build only when the app changes, cancel superseded runs,
-# and run the simulator tests only on demand (workflow_dispatch with tests=true).
+# Builds run only when started by hand (Actions tab or `gh workflow run build.yml`), never on push.
 on:
-  push:
-    paths:
-      - 'app/**'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
     inputs:
       tests:
