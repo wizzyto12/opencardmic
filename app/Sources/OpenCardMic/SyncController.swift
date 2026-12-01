@@ -37,7 +37,7 @@ final class SyncController: ObservableObject {
 
     @Published private(set) var pairedCards: [PairedCard]
     @Published private(set) var selectedSerial: String?
-    @Published internal(set) var cardMeta: [String: CardMeta]
+    @Published var cardMeta: [String: CardMeta]
     @Published private(set) var releasedSerials: Set<String>
     @Published private(set) var addPhase: AddPhase?
     @Published private(set) var bluetooth: BluetoothStatus = .notStarted
@@ -46,7 +46,7 @@ final class SyncController: ObservableObject {
 
     @Published private(set) var runMode: RunMode?
     @Published private(set) var stopState: StopState = .none
-    @Published internal(set) var status = "Done"
+    @Published var status = "Done"
     @Published private(set) var rows: [RecordingRow] = []
     @Published private(set) var pendingUploadCount = 0
     @Published private(set) var lastSync: Date?
