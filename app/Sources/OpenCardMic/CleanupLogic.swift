@@ -109,7 +109,7 @@ struct CleanupInput {
 }
 
 enum CleanupPolicy {
-    /// All conditions of docs/device-cleanup-spec.md, in a fixed order; the first failing one is returned.
+    /// All delete-after-backup conditions, in a fixed order; the first failing one is returned.
     static func evaluate(name: String, _ i: CleanupInput) -> CleanupDecision {
         if !i.settings.enabled { return .blocked(.disabled) }
         if i.released { return .blocked(.released) }
