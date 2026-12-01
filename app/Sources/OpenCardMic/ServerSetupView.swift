@@ -59,6 +59,7 @@ struct ServerSetupView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .setupConfirmation(controller: controller, active: true)
         .onChange(of: controller.serverConfig) { _ in
             close()
         }
@@ -79,9 +80,8 @@ struct ServerSetupView: View {
     }
 
     private func handleCode(_ code: String) {
-        let accepted = controller.applySetup(code)
+        controller.proposeSetup(code, source: .qr)
         showScanner = false
-        if accepted { close() }
     }
 }
 
@@ -206,5 +206,74 @@ struct ManualServerForm: View {
             token = ""
             close()
         }
+    }
+}
+
+struct SetupConfirmationSheet: View {
+    let proposal: ProposedSetup
+    var onConnect: () -> Void
+    var onCancel: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("Upload recordings to this server?")
+                        .font(.title2.bold())
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Server")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Text(proposal.host)
+                            .font(.title3.weight(.semibold))
+                            .textSelection(.enabled)
+                        Text(proposal.config.url)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    Text("Recordings from your devices will be uploaded to this server. Only connect to a server you set up yourself.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    if let old = proposal.replacingHost {
+                        Text("This replaces the current server (\(old)).")
+                            .font(.subheadline)
+                    }
+                    Button { onConnect() } label: {
+                        Text("Connect to \(proposal.host)")
+                    }
+                    .buttonStyle(TileProminentStyle())
+                    Button { onCancel() } label: {
+                        Text("Cancel")
+                    }
+                    .buttonStyle(TileSecondaryStyle())
+                }
+                .padding(26)
+            }
+            .navigationTitle("Connect Server")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.large])
+        .interactiveDismissDisabled()
+    }
+}
+
+struct SetupConfirmationModifier: ViewModifier {
+    @ObservedObject var controller: SyncController
+    var active: Bool
+
+    func body(content: Content) -> some View {
+        content.sheet(item: Binding(get: { active ? controller.proposedSetup : nil },
+                                    set: { if $0 == nil && active { controller.dismissProposedSetup() } })) { proposal in
+            SetupConfirmationSheet(proposal: proposal,
+                                   onConnect: { controller.confirmProposedSetup() },
+                                   onCancel: { controller.dismissProposedSetup() })
+        }
+    }
+}
+
+extension View {
+    func setupConfirmation(controller: SyncController, active: Bool) -> some View {
+        modifier(SetupConfirmationModifier(controller: controller, active: active))
     }
 }

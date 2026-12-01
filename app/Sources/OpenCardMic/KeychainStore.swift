@@ -4,41 +4,44 @@ import Security
 enum KeychainStore {
     static let service = "opencardmic"
 
-    static func read(account: String) -> String? {
-        let query: [String: Any] = [
+    private static func baseQuery(_ account: String) -> [String: Any] {
+        return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecAttrAccount as String: account
         ]
+    }
+
+    static func read(account: String) -> String? {
+        var query = baseQuery(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
+    /// Updates the existing item in place and adds only when none exists, so a failed write never
+    /// destroys the previous working credential. Returns the Security status.
     @discardableResult
-    static func write(_ value: String, account: String) -> Bool {
-        delete(account: account)
-        let attrs: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: Data(value.utf8)
+    static func write(_ value: String, account: String) -> OSStatus {
+        let data = Data(value.utf8)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
         ]
-        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+        let status = SecItemUpdate(baseQuery(account) as CFDictionary, update as CFDictionary)
+        if status != errSecItemNotFound { return status }
+        var attrs = baseQuery(account)
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        attrs[kSecValueData as String] = data
+        return SecItemAdd(attrs as CFDictionary, nil)
     }
 
     @discardableResult
     static func delete(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(baseQuery(account) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 }

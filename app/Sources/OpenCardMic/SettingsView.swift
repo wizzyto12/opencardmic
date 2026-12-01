@@ -1,15 +1,19 @@
 import SwiftUI
 
+enum SettingsRoute: Hashable {
+    case device(String)
+    case logs
+}
+
 struct SettingsView: View {
     @ObservedObject var controller: SyncController
     var onAddDevice: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var path: [String] = []
+    @State private var path: [SettingsRoute] = []
     @State private var showSetup = false
     @State private var showRemoveServer = false
     @State private var forgetTarget: PairedCard?
-    @State private var copied = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -17,7 +21,7 @@ struct SettingsView: View {
                 serverSection
                 syncSection
                 devicesSection
-                logSection
+                diagnosticsSection
                 versionSection
             }
             .navigationTitle("Settings")
@@ -27,8 +31,13 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .navigationDestination(for: String.self) { serial in
-                DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() })
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .device(let serial):
+                    DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() })
+                case .logs:
+                    LogsView(store: controller.logStore, onCopy: { controller.copyLog() })
+                }
             }
             .sheet(isPresented: $showSetup) {
                 ServerSetupView(controller: controller, close: { showSetup = false })
@@ -44,6 +53,7 @@ struct SettingsView: View {
                 }
             }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
+            .setupConfirmation(controller: controller, active: !showSetup)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -92,7 +102,13 @@ struct SettingsView: View {
 
     private var syncSection: some View {
         Section("Sync") {
-            Toggle("Automatic", isOn: $controller.autoSync)
+            Toggle("Automatic", isOn: Binding(get: { controller.autoSync },
+                                              set: { controller.setAutoSync($0) }))
+            if controller.autoPausedByStop {
+                Text("Paused because you stopped the sync.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
         }
     }
 
@@ -141,7 +157,7 @@ struct SettingsView: View {
                         Text(card.name)
                             .font(.headline)
                             .foregroundColor(.primary)
-                        Text("SN \(card.serial)")
+                        Text(controller.isReleased(card.serial) ? "SN \(card.serial) · Released" : "SN \(card.serial)")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.leading)
@@ -168,7 +184,7 @@ struct SettingsView: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
 
             Button {
-                path.append(card.serial)
+                path.append(.device(card.serial))
             } label: {
                 Image(systemName: "info.circle")
                     .font(.title3)
@@ -180,35 +196,13 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: log
+    // MARK: diagnostics
 
-    @ViewBuilder
-    private var logSection: some View {
-        Section("Log") {
-            Button { copyLog() } label: {
-                Label(copied ? "Copied" : "Copy Log",
-                      systemImage: copied ? "checkmark" : "doc.on.doc")
+    private var diagnosticsSection: some View {
+        Section("Diagnostics") {
+            NavigationLink(value: SettingsRoute.logs) {
+                Label("Logs", systemImage: "doc.text")
             }
-            .disabled(controller.logLines.isEmpty)
-            if !controller.logLines.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(controller.logLines.suffix(30).enumerated()), id: \.offset) { item in
-                        Text(item.element)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-    }
-
-    private func copyLog() {
-        controller.copyLog()
-        copied = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            copied = false
         }
     }
 
@@ -294,6 +288,54 @@ struct DeviceInfoView: View {
         }
     }
 
+    private func storageSection(_ snap: StorageSnapshot) -> some View {
+        let low = snap.info.isLow
+        return Section("Storage") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(Fmt.storageFreeText(snap.info))
+                    .foregroundColor(low ? .orange : .primary)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.2))
+                        Capsule()
+                            .fill(low ? Color.orange : Color.blue)
+                            .frame(width: geo.size.width * CGFloat(min(1, max(0, 1 - snap.info.freeFraction))))
+                    }
+                }
+                .frame(height: 6)
+                .accessibilityHidden(true)
+                Text("As of \(Fmt.relative(snap.at))")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info)), as of \(Fmt.relative(snap.at))")
+        }
+    }
+
+    @ViewBuilder
+    private func releaseSection(_ card: PairedCard) -> some View {
+        let released = controller.isReleased(card.serial)
+        Section {
+            if released {
+                Button(controller.isReleasing(card.serial) ? "Releasing…" : "Reconnect") {
+                    controller.reconnectCard(card.serial)
+                }
+                .frame(minHeight: 44)
+                .disabled(controller.isReleasing(card.serial))
+            } else {
+                Button("Release Device") {
+                    controller.releaseCard(card.serial)
+                }
+                .frame(minHeight: 44)
+            }
+        } footer: {
+            Text(released
+                 ? "The app won't connect to this device until you reconnect it, so other apps can use it."
+                 : "Disconnects this device from the app and stops any sync of it, so you can use it with something else. Nothing is deleted from the device.")
+        }
+    }
+
     private func form(_ card: PairedCard) -> some View {
         let meta = controller.cardMeta[serial]
         return Form {
@@ -314,6 +356,10 @@ struct DeviceInfoView: View {
                     }
                 }
             }
+            if let snap = meta?.storage {
+                storageSection(snap)
+            }
+            releaseSection(card)
             Section {
                 Button("Forget This Device", role: .destructive) {
                     forgetTarget = card
@@ -325,5 +371,61 @@ struct DeviceInfoView: View {
         .navigationTitle("Device Info")
         .navigationBarTitleDisplayMode(.inline)
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: onGone)
+    }
+}
+
+struct LogsView: View {
+    @ObservedObject var store: LogStore
+    var onCopy: () -> Void
+
+    @State private var copied = false
+    @State private var atBottom = true
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            List {
+                ForEach(store.entries) { entry in
+                    Text(entry.text)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+                        .id(entry.id)
+                        .onAppear { if entry.id == store.entries.last?.id { atBottom = true } }
+                        .onDisappear { if entry.id == store.entries.last?.id { atBottom = false } }
+                }
+            }
+            .listStyle(.plain)
+            .overlay {
+                if store.entries.isEmpty {
+                    Text("No log lines yet")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .onChange(of: store.entries.last?.id) { id in
+                if atBottom, let id = id {
+                    proxy.scrollTo(id, anchor: .bottom)
+                }
+            }
+        }
+        .navigationTitle("Logs")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    onCopy()
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "Copied" : "Copy Log", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(store.isEmpty)
+            }
+        }
+        .onAppear { store.setVisible(true) }
+        .onDisappear { store.setVisible(false) }
     }
 }

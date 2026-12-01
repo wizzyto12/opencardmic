@@ -8,7 +8,7 @@ struct OpenCardMicApp: App {
         WindowGroup {
             ContentView(controller: controller)
                 .onOpenURL { url in
-                    _ = controller.applySetup(url.absoluteString)
+                    _ = controller.proposeSetup(url.absoluteString, source: .link)
                 }
         }
     }

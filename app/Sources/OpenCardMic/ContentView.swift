@@ -39,8 +39,14 @@ struct ContentView: View {
                     AddDeviceSheet(controller: controller)
                 }
         )
+        .setupConfirmation(controller: controller, active: !showSettings && !showSetup)
         .onChange(of: scenePhase) { phase in
-            controller.setForeground(phase == .active)
+            switch phase {
+            case .active: controller.setScenePhase(.active)
+            case .inactive: controller.setScenePhase(.inactive)
+            case .background: controller.setScenePhase(.background)
+            @unknown default: break
+            }
         }
         .onChange(of: controller.addPhase) { phase in
             updateAddSheet(phase)
@@ -51,7 +57,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            if controller.autoSync { controller.syncNow() }
+            controller.autoSyncNow()
         }
     }
 

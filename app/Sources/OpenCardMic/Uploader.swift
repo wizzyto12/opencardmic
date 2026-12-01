@@ -1,25 +1,18 @@
 import Foundation
 
-enum UploadResult {
-    case stored
-    case exists
-    case conflict
-    case unauthorized
-    case failed(Int)
-}
-
-enum ServerError: Error, LocalizedError {
-    case unauthorized
-
-    var errorDescription: String? {
-        return "Wrong server key"
+/// Refuses redirects that leave the configured origin, so credentials and audio never follow a hop elsewhere.
+final class OriginGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if let from = task.originalRequest?.url, let to = request.url, RedirectPolicy.allows(from: from, to: to) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
-}
-
-enum ServerHealth {
-    case ok
-    case unauthorized
-    case unreachable
 }
 
 struct Uploader {
@@ -38,12 +31,10 @@ struct Uploader {
         return URLSession(configuration: config)
     }()
 
-    private func makeURL(_ path: String) throws -> URL {
-        var b = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        while b.hasSuffix("/") {
-            b.removeLast()
-        }
-        guard let url = URL(string: b + path) else {
+    private static let originGuard = OriginGuard()
+
+    private func makeURL(_ segments: [String], query: [(String, String)] = []) throws -> URL {
+        guard let url = ServerEndpoint.url(base: base, segments: segments, query: query) else {
             throw SyncFailure("Invalid server address")
         }
         return url
@@ -53,39 +44,41 @@ struct Uploader {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
 
-    func ping() async -> Bool {
-        guard let url = try? makeURL("/v1/ping") else { return false }
+    private func status(_ resp: URLResponse) throws -> Int {
+        guard let http = resp as? HTTPURLResponse else { throw SyncFailure("No HTTP response") }
+        return http.statusCode
+    }
+
+    /// Throws only `CancellationError`; every other failure means "not reachable".
+    func ping() async throws -> Bool {
+        guard let url = try? makeURL(["v1", "ping"]) else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = 5
         do {
-            let (data, resp) = try await Uploader.session.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-            return obj["ok"] as? Bool == true
+            let (data, resp) = try await Uploader.session.data(for: req, delegate: Uploader.originGuard)
+            return ResponseValidator.ping(status: try status(resp), body: data)
         } catch {
+            if isCancellationError(error) { throw CancellationError() }
             return false
         }
     }
 
-    func health() async -> ServerHealth {
-        guard let url = try? makeURL("/v1/health") else { return .unreachable }
+    func health() async throws -> ServerHealth {
+        guard let url = try? makeURL(["v1", "health"]) else { return .unreachable }
         var req = URLRequest(url: url)
         req.timeoutInterval = 5
         authorize(&req)
         do {
-            let (_, resp) = try await Uploader.session.data(for: req)
-            switch (resp as? HTTPURLResponse)?.statusCode {
-            case 200: return .ok
-            case 401: return .unauthorized
-            default: return .unreachable
-            }
+            let (data, resp) = try await Uploader.session.data(for: req, delegate: Uploader.originGuard)
+            return ResponseValidator.health(status: try status(resp), body: data)
         } catch {
+            if isCancellationError(error) { throw CancellationError() }
             return .unreachable
         }
     }
 
     func missing(files: [(name: String, size: Int)]) async throws -> [String] {
-        var req = URLRequest(url: try makeURL("/v1/missing"))
+        var req = URLRequest(url: try makeURL(["v1", "missing"]))
         req.httpMethod = "POST"
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -95,40 +88,28 @@ struct Uploader {
             list.append(["name": f.name, "size": f.size])
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: ["files": list])
-        let (data, resp) = try await Uploader.session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
-            throw SyncFailure("/v1/missing: no HTTP response")
+        do {
+            let (data, resp) = try await Uploader.session.data(for: req, delegate: Uploader.originGuard)
+            return try ResponseValidator.missing(status: try status(resp), body: data, requested: files.map { $0.name })
+        } catch {
+            if isCancellationError(error) { throw CancellationError() }
+            throw error
         }
-        if http.statusCode == 401 {
-            throw ServerError.unauthorized
-        }
-        guard http.statusCode == 200 else {
-            throw SyncFailure("/v1/missing returned HTTP \(http.statusCode)")
-        }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let names = obj["missing"] as? [String] else {
-            throw SyncFailure("/v1/missing: invalid JSON")
-        }
-        return names
     }
 
+    /// Cancelling the calling task cancels the request; that surfaces as `CancellationError`.
     func upload(fileURL: URL, name: String, size: Int) async throws -> UploadResult {
-        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
-        var req = URLRequest(url: try makeURL("/v1/recordings/\(encoded)?size=\(size)"))
+        var req = URLRequest(url: try makeURL(["v1", "recordings", name], query: [("size", String(size))]))
         req.httpMethod = "PUT"
         req.timeoutInterval = 120
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         authorize(&req)
-        let (_, resp) = try await Uploader.session.upload(for: req, fromFile: fileURL)
-        guard let http = resp as? HTTPURLResponse else {
-            throw SyncFailure("No HTTP response")
-        }
-        switch http.statusCode {
-        case 200: return .exists
-        case 201: return .stored
-        case 401: return .unauthorized
-        case 409: return .conflict
-        default: return .failed(http.statusCode)
+        do {
+            let (data, resp) = try await Uploader.session.upload(for: req, fromFile: fileURL, delegate: Uploader.originGuard)
+            return ResponseValidator.upload(status: try status(resp), body: data)
+        } catch {
+            if isCancellationError(error) { throw CancellationError() }
+            throw error
         }
     }
 }

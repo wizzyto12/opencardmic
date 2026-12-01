@@ -1,12 +1,6 @@
 import Foundation
 import CoreBluetooth
 
-struct SyncFailure: Error, LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { return message }
-}
-
 /// One advertisement seen while scanning. `serial` is set only when the manufacturer data decodes to a
 /// known client id AND carries a valid serial; a name alone never produces a serial.
 struct ScanHit {
@@ -16,8 +10,11 @@ struct ScanHit {
     let rssi: Int
 }
 
+/// All CoreBluetooth work stays on the main queue. The two delegate conformances are `@preconcurrency`
+/// because CoreBluetooth's protocols are not annotated; the manager is created with `DispatchQueue.main`,
+/// so the main-actor assumption holds (and is checked at runtime).
 @MainActor
-final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     private let logger: @MainActor (String) -> Void
     private let onState: @MainActor (CBManagerState) -> Void
 
@@ -25,23 +22,27 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var peripheral: CBPeripheral?
     private var chars: [String: CBCharacteristic] = [:]
     private(set) var disconnected = false
+    /// Set when a disconnect could not be confirmed: the controller must not reuse this session.
+    private(set) var retired = false
 
-    private var stepCont: CheckedContinuation<Void, Error>?
-    private var stepToken = 0
+    private let stepWaiter = OneShotWaiter<Void>()
+    private let scanWaiter = OneShotWaiter<UUID?>()
+    private let disconnectWaiter = OneShotWaiter<Void>()
+    private var opWaiters: [UInt8: OneShotWaiter<[UInt8]?>] = [:]
     private var terminalError: Error?
     private var seenAdvertised = Set<UUID>()
 
-    private var scanCont: CheckedContinuation<UUID?, Never>?
-    private var scanToken = 0
     private var scanSeen = 0
     private var scanHandler: (@MainActor (ScanHit) -> Bool)?
     private var discovered: [UUID: CBPeripheral] = [:]
 
+    private static let queuedOps: Set<UInt8> = [CardProtocol.opBind, CardProtocol.opDeviceInfo,
+                                                CardProtocol.opList, CardProtocol.opFetch,
+                                                CardProtocol.opChannel, CardProtocol.opStorage]
+    private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
-    private var waiters: [UInt8: (id: Int, cont: CheckedContinuation<[UInt8]?, Never>)] = [:]
-    private var waiterSeq = 0
 
-    private var fileSink: (([UInt8]) -> Void)?
+    private var fileSink: ((Data) -> Void)?
     private var liveBytes = 0
     private var logBytes = 0
 
@@ -62,20 +63,22 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
     }
 
-    /// Clears everything that belongs to a previous operation (the manager is kept).
+    /// Clears everything that belongs to a previous operation (the manager is kept). Any wait still
+    /// pending is resolved (cancelled), never abandoned.
     func resetForNewOperation() {
         terminalError = nil
-        stepToken += 1
-        if let k = stepCont {
-            stepCont = nil
-            k.resume(throwing: SyncFailure("Cancelled"))
-        }
-        failAllWaiters()
+        cancelPendingWaits()
         queues = [:]
         fileSink = nil
         chars = [:]
         peripheral = nil
         disconnected = false
+    }
+
+    /// Resolves every pending wait of the current operation (Stop, teardown).
+    func cancelPendingWaits() {
+        stepWaiter.resolveAny(.failure(CancellationError()))
+        failAllWaiters()
         finishScan(nil)
     }
 
@@ -97,81 +100,64 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         logger(s)
     }
 
-    private func pause(_ seconds: Double) async {
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+    private func pause(_ seconds: Double) async throws {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
     // MARK: single pending step (power-on, connect, discovery, subscribe, write)
 
-    private func step(_ what: String, timeout: Double, _ start: () -> Void) async throws {
+    private func step(_ tag: String, _ what: String, timeout: Double, _ start: () -> Void) async throws {
         if let e = terminalError { throw e }
-        stepToken += 1
-        let token = stepToken
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            self.stepCont = c
-            start()
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                guard let self = self, self.stepToken == token, let k = self.stepCont else { return }
-                self.stepCont = nil
-                let error = SyncFailure("Timed out: \(what)")
-                self.terminalError = error
-                k.resume(throwing: error)
-            }
+        do {
+            try await stepWaiter.wait(tag: tag,
+                                      timeout: timeout,
+                                      onTimeout: { .failure(StepTimeout(what)) },
+                                      start: start)
+        } catch let e as StepTimeout {
+            terminalError = e
+            throw e
         }
-    }
-
-    private func completeStep(_ result: Result<Void, Error>) {
-        guard let k = stepCont else { return }
-        stepCont = nil
-        k.resume(with: result)
     }
 
     // MARK: waiting for notifications per opcode
 
+    private func opWaiter(_ op: UInt8) -> OneShotWaiter<[UInt8]?> {
+        if let w = opWaiters[op] { return w }
+        let w = OneShotWaiter<[UInt8]?>()
+        opWaiters[op] = w
+        return w
+    }
+
     private func deliver(_ op: UInt8, _ payload: [UInt8]) {
-        if let w = waiters[op] {
-            waiters[op] = nil
-            w.cont.resume(returning: payload)
-        } else {
-            var q = queues[op] ?? []
-            q.append(payload)
-            queues[op] = q
-        }
+        if let w = opWaiters[op], w.complete(tag: String(op), .success(payload)) { return }
+        guard CardSession.queuedOps.contains(op) else { return }
+        var q = queues[op] ?? []
+        q.append(payload)
+        if q.count > CardSession.maxQueuedPerOp { q.removeFirst(q.count - CardSession.maxQueuedPerOp) }
+        queues[op] = q
     }
 
     private func drain(_ op: UInt8) {
         queues[op] = nil
     }
 
-    private func wait(_ op: UInt8, timeout: Double) async -> [UInt8]? {
+    /// nil on timeout or a dropped link; throws `CancellationError` when the task is cancelled.
+    private func wait(_ op: UInt8, timeout: Double) async throws -> [UInt8]? {
+        try Task.checkCancellation()
         if var q = queues[op], !q.isEmpty {
             let first = q.removeFirst()
             queues[op] = q
             return first
         }
         if disconnected { return nil }
-        waiterSeq += 1
-        let id = waiterSeq
-        return await withCheckedContinuation { (c: CheckedContinuation<[UInt8]?, Never>) in
-            if let old = self.waiters[op] {
-                old.cont.resume(returning: nil)
-            }
-            self.waiters[op] = (id: id, cont: c)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                guard let self = self, let w = self.waiters[op], w.id == id else { return }
-                self.waiters[op] = nil
-                w.cont.resume(returning: nil)
-            }
-        }
+        let w = opWaiter(op)
+        w.resolveAny(.success(nil))
+        return try await w.wait(tag: String(op), timeout: timeout, onTimeout: { .success(nil) }, start: {})
     }
 
     private func failAllWaiters() {
-        let pending = waiters
-        waiters = [:]
-        for (_, w) in pending {
-            w.cont.resume(returning: nil)
+        for (_, w) in opWaiters {
+            w.resolveAny(.success(nil))
         }
     }
 
@@ -186,7 +172,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         case .poweredOn:
             return
         case .unknown, .resetting:
-            try await step("Bluetooth", timeout: 8) {}
+            try await step("powerOn", "Bluetooth", timeout: 8) {}
         case .poweredOff:
             throw SyncFailure("Bluetooth is off")
         case .unauthorized:
@@ -201,7 +187,8 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     // MARK: scan
 
     /// Scans until `onHit` returns true (the matching peripheral's id is returned), the timeout passes,
-    /// or `cancelScan` is called (both return nil). Every discovered peripheral is retained for `select`.
+    /// or `cancelScan` is called (all return nil). Cancelling the task throws. Every discovered peripheral
+    /// is retained for `select`.
     func scan(timeout: Double, onHit: @escaping @MainActor (ScanHit) -> Bool) async throws -> UUID? {
         try await ensurePoweredOn()
         finishScan(nil)
@@ -209,28 +196,24 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         scanSeen = 0
         seenAdvertised = []
         discovered = [:]
-        scanToken += 1
-        let token = scanToken
-        let found: UUID? = await withCheckedContinuation { (c: CheckedContinuation<UUID?, Never>) in
-            self.scanCont = c
+        defer {
+            scanHandler = nil
+            central?.stopScan()
+        }
+        let found = try await scanWaiter.wait(tag: "scan",
+                                              timeout: timeout,
+                                              onTimeout: { .success(nil) },
+                                              start: {
             self.central?.scanForPeripherals(withServices: nil,
                                              options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                guard let self = self, self.scanToken == token else { return }
-                self.finishScan(nil)
-            }
-        }
-        scanHandler = nil
+        })
         log("Scan finished, devices seen: \(scanSeen)")
         return found
     }
 
     private func finishScan(_ id: UUID?) {
-        guard let c = scanCont else { return }
-        scanCont = nil
         central?.stopScan()
-        c.resume(returning: id)
+        scanWaiter.complete(tag: "scan", .success(id))
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -247,7 +230,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             let hex = mdData.map { CardProtocol.hex([UInt8]($0.prefix(40))) } ?? "—"
             log("Advert: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
         }
-        guard scanCont != nil, let handler = scanHandler else { return }
+        guard scanWaiter.isPending, let handler = scanHandler else { return }
         var serial: String? = nil
         if let md = mdData,
            let adv = CardProtocol.decodeManufacturer([UInt8](md)),
@@ -273,47 +256,59 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         var last: Error = SyncFailure("No connection to the device")
         for i in 1...attempts {
             do {
+                try Task.checkCancellation()
                 log("Connecting, attempt \(i)/\(attempts)")
                 try await connectOnce(p)
                 try await openSession(p)
                 return
             } catch {
+                if isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
                 last = error
                 log("Attempt \(i) failed: \(error.localizedDescription)")
                 failAllWaiters()
-                try await cancelAndWait(p)
-                // The link is confirmed down, so no late callback from it can arrive: a timeout no longer
-                // poisons the next attempt.
+                guard await confirmDisconnected(p) else {
+                    retired = true
+                    throw SyncFailure("Timed out: disconnecting")
+                }
                 terminalError = nil
                 if i < attempts {
-                    await pause(1)
+                    try await pause(1)
                 }
             }
         }
         throw last
     }
 
-    private func cancelAndWait(_ p: CBPeripheral) async throws {
+    /// Cancels the link and waits (bounded, even when the calling task is already cancelled) until the
+    /// disconnect callback arrives. False when it could not be confirmed.
+    private func confirmDisconnected(_ p: CBPeripheral) async -> Bool {
         if p.state == .disconnected {
             disconnected = true
-            return
+            return true
         }
         disconnected = false
-        central?.cancelPeripheralConnection(p)
-        let deadline = Date().addingTimeInterval(5)
-        while !disconnected && p.state != .disconnected {
-            if Date() > deadline {
-                throw SyncFailure("Timed out: disconnecting")
+        let ok: Bool = await Task { @MainActor [self] in
+            do {
+                try await disconnectWaiter.wait(tag: "disconnect",
+                                                timeout: 5,
+                                                onTimeout: { .failure(StepTimeout("disconnecting")) },
+                                                start: { self.central?.cancelPeripheralConnection(p) })
+                return true
+            } catch {
+                return p.state == .disconnected
             }
-            await pause(0.05)
-        }
+        }.value
+        if ok { disconnected = true }
+        return ok
     }
 
     private func connectOnce(_ p: CBPeripheral) async throws {
         disconnected = false
         chars = [:]
         queues = [:]
-        try await step("connecting", timeout: 10) {
+        try await step("connect", "connecting", timeout: 10) {
             self.central?.connect(p, options: nil)
         }
         log("Connected")
@@ -321,13 +316,13 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private func openSession(_ p: CBPeripheral) async throws {
         let svcUUID = CBUUID(string: CardProtocol.serviceUUID)
-        try await step("discovering services", timeout: 6) {
+        try await step("services", "discovering services", timeout: 6) {
             p.discoverServices([svcUUID])
         }
         guard let svc = p.services?.first(where: { $0.uuid == svcUUID }) else {
             throw SyncFailure("Service 6e400001 not found")
         }
-        try await step("discovering characteristics", timeout: 6) {
+        try await step("characteristics", "discovering characteristics", timeout: 6) {
             p.discoverCharacteristics(nil, for: svc)
         }
         for key in [2, 3, 6] where chars[CardProtocol.char(key)] == nil {
@@ -341,11 +336,11 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 continue
             }
             do {
-                try await step("subscribing 000\(n)", timeout: 4) {
+                try await step("subscribe:\(CardProtocol.char(n))", "subscribing 000\(n)", timeout: 4) {
                     p.setNotifyValue(true, for: ch)
                 }
             } catch {
-                if required || terminalError != nil || disconnected { throw error }
+                if required || terminalError != nil || disconnected || isCancellationError(error) { throw error }
                 log("Optional 000\(n) not subscribed: \(error.localizedDescription)")
             }
         }
@@ -353,29 +348,29 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
         drain(CardProtocol.opBind)
         try await send(CardProtocol.encodeBind())
-        if await wait(CardProtocol.opBind, timeout: 3) == nil {
+        if try await wait(CardProtocol.opBind, timeout: 3) == nil {
             throw SyncFailure("No response to bind (0B 01)")
         }
         log("Bind response received")
-        await pause(0.5)
+        try await pause(0.5)
         try await send(CardProtocol.encodeRtc(UInt32(Date().timeIntervalSince1970)))
     }
 
+    /// Cleanup path used after success, error, Stop and release: no commands are sent, the link is just cut.
+    /// The wait for confirmation is bounded and happens even when the caller is cancelled. An unconfirmed
+    /// disconnect retires this session.
     func disconnect() async {
-        finishScan(nil)
-        central?.stopScan()
+        cancelPendingWaits()
         fileSink = nil
-        if let p = peripheral {
-            central?.cancelPeripheralConnection(p)
+        guard let p = peripheral else {
+            log("Disconnected from device")
+            return
         }
-        failAllWaiters()
-        if let p = peripheral, p.state != .disconnected, !disconnected {
-            let deadline = Date().addingTimeInterval(3)
-            while !disconnected && Date() < deadline {
-                await pause(0.05)
-            }
-        } else {
-            await pause(0.1)
+        if p.state == .disconnected {
+            disconnected = true
+        } else if !(await confirmDisconnected(p)) {
+            retired = true
+            log("Disconnect wasn't confirmed; this session will be replaced")
         }
         log("Disconnected from device")
     }
@@ -384,6 +379,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private func send(_ frame: [UInt8]) async throws {
         if let e = terminalError { throw e }
+        try Task.checkCancellation()
         try CardProtocol.validate(frame)
         guard let p = peripheral, let ch = chars[CardProtocol.char(3)] else {
             throw SyncFailure("No connection for writing")
@@ -403,8 +399,6 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         log("-> \(CardProtocol.hex(frame))")
         for (i, writeType) in order.enumerated() {
             do {
-                // Fetch frames are 21 bytes ("04 13 <19-char name>"); with ATT MTU 23 the unacknowledged limit is 20,
-                // so only the chosen write type's own limit applies (a with-response write may use a long write).
                 let limit = p.maximumWriteValueLength(for: writeType)
                 if frame.count > p.maximumWriteValueLength(for: .withoutResponse) {
                     log("Warning: frame \(frame.count) B > no-response limit \(p.maximumWriteValueLength(for: .withoutResponse)) B")
@@ -413,7 +407,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     throw SyncFailure("The frame (\(frame.count) bytes) exceeds the write limit (\(limit))")
                 }
                 if writeType == .withResponse {
-                    try await step("write", timeout: 3) {
+                    try await step("write:\(CardProtocol.char(3))", "write", timeout: 3) {
                         p.writeValue(Data(frame), for: ch, type: .withResponse)
                     }
                 } else {
@@ -425,14 +419,14 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                         if Date() > deadline {
                             throw SyncFailure("Timed out: write queue is full")
                         }
-                        await pause(0.01)
+                        try await pause(0.01)
                     }
                     p.writeValue(Data(frame), for: ch, type: .withoutResponse)
-                    await pause(0.05)
+                    try await pause(0.05)
                 }
                 return
             } catch {
-                if terminalError != nil || disconnected { throw error }
+                if isCancellationError(error) || terminalError != nil || disconnected { throw error }
                 if i == order.count - 1 { throw error }
                 log("Write failed (\(error.localizedDescription)), trying the other type")
             }
@@ -444,7 +438,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     func deviceInfo() async throws -> DeviceInfo {
         drain(CardProtocol.opDeviceInfo)
         try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
-        guard let payload = await wait(CardProtocol.opDeviceInfo, timeout: 3) else {
+        guard let payload = try await wait(CardProtocol.opDeviceInfo, timeout: 3) else {
             throw SyncFailure("No response to 24 (device info)")
         }
         guard let info = CardProtocol.parseDeviceInfo(payload) else {
@@ -453,10 +447,23 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         return info
     }
 
+    /// Read-only E8 query. nil when the device doesn't answer or the reply can't be parsed.
+    func storageInfo() async throws -> StorageInfo? {
+        drain(CardProtocol.opStorage)
+        try await send(CardProtocol.encodeSimple(CardProtocol.opStorage))
+        guard let payload = try await wait(CardProtocol.opStorage, timeout: 2) else {
+            log("No response to E8 (storage)")
+            return nil
+        }
+        let info = CardProtocol.parseStorage(payload)
+        if info == nil { log("Unparsable E8 reply: \(CardProtocol.hex(Array(payload.prefix(40))))") }
+        return info
+    }
+
     func listFiles() async throws -> [FileEntry] {
         drain(CardProtocol.opList)
         try await send(CardProtocol.encodeList())
-        guard var payload = await wait(CardProtocol.opList, timeout: 3) else {
+        guard var payload = try await wait(CardProtocol.opList, timeout: 3) else {
             throw SyncFailure("No response to 03 (file list)")
         }
         var entries: [FileEntry] = []
@@ -470,7 +477,7 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             if page.count < CardProtocol.pageSize {
                 break
             }
-            guard let next = await wait(CardProtocol.opList, timeout: 0.8) else { break }
+            guard let next = try await wait(CardProtocol.opList, timeout: 0.8) else { break }
             payload = next
         }
         return entries
@@ -479,91 +486,90 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     func selectBleChannel() async throws {
         drain(CardProtocol.opChannel)
         try await send(CardProtocol.encodeChannelBle())
-        if await wait(CardProtocol.opChannel, timeout: 2) == nil {
+        if try await wait(CardProtocol.opChannel, timeout: 2) == nil {
             log("No response to 0A 00 (continuing)")
         }
     }
 
-    final class TransferState {
-        var received = 0
-        var last = Date()
-        var writeError: Error?
+    private final class ProgressGate {
+        var last = Date.distantPast
     }
 
+    /// Downloads one file into the caller-provided `<name>.part` through the off-main writer and returns the byte
+    /// count once the file is complete and size-checked. The caller commits it (so it can refuse to replace an
+    /// upload source in flight). On any failure or cancellation only that incomplete `.part` is removed.
+    /// `progress` runs at most four times a second, plus one final call.
     func fetch(name: String,
                expectedSize: Int?,
-               dest: URL,
-               progress: @escaping @MainActor (Int) -> Void) async throws {
-        let fm = FileManager.default
-        let part = dest.appendingPathExtension("part")
-        try? fm.removeItem(at: part)
-        guard fm.createFile(atPath: part.path, contents: nil) else {
-            throw SyncFailure("Couldn't create file \(part.lastPathComponent)")
+               part: URL,
+               progress: @escaping @MainActor (Int) -> Void) async throws -> Int {
+        guard RecordingFilename.isValid(name), part.lastPathComponent == name + ".part" else {
+            throw SyncFailure("The device sent an invalid file name")
         }
-        let fh = try FileHandle(forWritingTo: part)
-        let state = TransferState()
+        if let e = expectedSize, !SizeBounds.isValid(e) {
+            throw SyncFailure("The device reported an impossible size (\(e) bytes)")
+        }
+        if disconnected { throw SyncFailure("The device disconnected") }
+        let fm = FileManager.default
+        let writer = try TransferWriter(url: part, maxBytes: expectedSize ?? SizeBounds.maxRecordingBytes)
+        let gate = ProgressGate()
         let startedAt = Date()
-        fileSink = { bytes in
-            do {
-                try fh.write(contentsOf: Data(bytes))
-            } catch {
-                state.writeError = error
+        fileSink = { data in
+            writer.append(data)
+            let now = Date()
+            if now.timeIntervalSince(gate.last) >= 0.25 {
+                gate.last = now
+                progress(writer.receivedBytes)
             }
-            state.received += bytes.count
-            state.last = Date()
-            progress(state.received)
         }
 
         do {
             drain(CardProtocol.opFetch)
             try await send(try CardProtocol.encodeFetch(name))
-            guard let first = await wait(CardProtocol.opFetch, timeout: 3), let firstStatus = first.first else {
+            guard let first = try await wait(CardProtocol.opFetch, timeout: 3), let firstStatus = first.first else {
                 throw SyncFailure("No response to 04")
             }
             if firstStatus == 0 {
                 throw SyncFailure("The device refused the file (04 00)")
             }
-            state.last = Date()
             var done = firstStatus == 2
             while !done {
-                if let r = await wait(CardProtocol.opFetch, timeout: 0.5) {
+                if let r = try await wait(CardProtocol.opFetch, timeout: 0.5) {
                     let status = r.first ?? 0
                     if status == 0 {
-                        throw SyncFailure("The device reported an error (04 00) after \(state.received) bytes")
+                        throw SyncFailure("The device reported an error (04 00) after \(writer.receivedBytes) bytes")
                     }
                     if status == 2 { done = true }
                 } else {
                     if disconnected {
-                        throw SyncFailure("Connection lost after \(state.received) bytes")
+                        throw SyncFailure("Connection lost after \(writer.receivedBytes) bytes")
                     }
-                    if Date().timeIntervalSince(state.last) > 5 {
-                        throw SyncFailure("Transfer stalled: no data for 5 s after \(state.received) bytes")
+                    if Date().timeIntervalSince(writer.lastAppend) > 5 {
+                        throw SyncFailure("Transfer stalled: no data for 5 s after \(writer.receivedBytes) bytes")
                     }
                 }
-                if let e = state.writeError { throw e }
+                if let f = writer.currentFailure { throw f }
             }
-            await pause(0.3)
+            try await pause(0.3)
+            fileSink = nil
+            let received = try await writer.finish()
+            try Task.checkCancellation()
+            let elapsed = max(0.001, Date().timeIntervalSince(startedAt))
+            let kbps = Double(received) / 1024.0 / elapsed
+            log("Fetch done: received \(received) B, expected \(expectedSize.map { String($0) } ?? "?"), \(String(format: "%.1f", elapsed)) s, \(String(format: "%.1f", kbps)) KB/s")
+            if let expected = expectedSize, received != expected {
+                throw SyncFailure("Wrong size: received \(received), expected \(expected)")
+            }
+            if received <= 0 { throw SyncFailure("The device sent an empty file") }
+            try Task.checkCancellation()
+            progress(received)
+            return received
         } catch {
             fileSink = nil
-            try? fh.close()
+            await writer.abort()
             try? fm.removeItem(at: part)
             throw error
         }
-        fileSink = nil
-        try? fh.close()
-        if let e = state.writeError {
-            try? fm.removeItem(at: part)
-            throw e
-        }
-        let elapsed = max(0.001, Date().timeIntervalSince(startedAt))
-        let kbps = Double(state.received) / 1024.0 / elapsed
-        log("Fetch done: received \(state.received) B, expected \(expectedSize.map { String($0) } ?? "?"), \(String(format: "%.1f", elapsed)) s, \(String(format: "%.1f", kbps)) KB/s")
-        if let expected = expectedSize, state.received != expected {
-            try? fm.removeItem(at: part)
-            throw SyncFailure("Wrong size: received \(state.received), expected \(expected)")
-        }
-        try? fm.removeItem(at: dest)
-        try fm.moveItem(at: part, to: dest)
     }
 
     // MARK: CBCentralManagerDelegate
@@ -572,98 +578,99 @@ final class CardSession: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         onState(central.state)
         switch central.state {
         case .poweredOn:
-            completeStep(.success(()))
+            stepWaiter.complete(tag: "powerOn", .success(()))
         case .unauthorized:
-            completeStep(.failure(SyncFailure("Bluetooth access is off (Settings → OpenCardMic)")))
+            stepWaiter.resolveAny(.failure(SyncFailure("Bluetooth access is off (Settings → OpenCardMic)")))
         case .poweredOff:
-            completeStep(.failure(SyncFailure("Bluetooth is off")))
+            stepWaiter.resolveAny(.failure(SyncFailure("Bluetooth is off")))
         case .unsupported:
-            completeStep(.failure(SyncFailure("Bluetooth LE isn't supported")))
+            stepWaiter.resolveAny(.failure(SyncFailure("Bluetooth LE isn't supported")))
         default:
             break
         }
     }
 
+    private func isCurrent(_ p: CBPeripheral) -> Bool {
+        return peripheral === p
+    }
+
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        completeStep(.success(()))
+        guard isCurrent(peripheral) else { return }
+        stepWaiter.complete(tag: "connect", .success(()))
     }
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        guard isCurrent(peripheral) else { return }
         disconnected = true
-        completeStep(.failure(error ?? SyncFailure("Couldn't connect")))
+        stepWaiter.complete(tag: "connect", .failure(error ?? SyncFailure("Couldn't connect")))
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
+        guard isCurrent(peripheral) else { return }
         disconnected = true
         log("BLE link dropped\(error.map { ": \($0.localizedDescription)" } ?? "")")
-        completeStep(.failure(SyncFailure("The device disconnected")))
+        stepWaiter.resolveAny(.failure(SyncFailure("The device disconnected")))
+        disconnectWaiter.complete(tag: "disconnect", .success(()))
         failAllWaiters()
     }
 
     // MARK: CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        if let error = error {
-            completeStep(.failure(error))
-        } else {
-            completeStep(.success(()))
-        }
+        guard isCurrent(peripheral) else { return }
+        stepWaiter.complete(tag: "services", error.map { .failure($0) } ?? .success(()))
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
-        if let error = error {
-            completeStep(.failure(error))
-            return
+        guard isCurrent(peripheral), service.uuid == CBUUID(string: CardProtocol.serviceUUID) else { return }
+        if error == nil {
+            for ch in service.characteristics ?? [] {
+                chars[ch.uuid.uuidString.uppercased()] = ch
+            }
         }
-        for ch in service.characteristics ?? [] {
-            chars[ch.uuid.uuidString.uppercased()] = ch
-        }
-        completeStep(.success(()))
+        stepWaiter.complete(tag: "characteristics", error.map { .failure($0) } ?? .success(()))
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        if let error = error {
-            completeStep(.failure(error))
-        } else {
-            completeStep(.success(()))
-        }
+        guard isCurrent(peripheral) else { return }
+        let key = characteristic.uuid.uuidString.uppercased()
+        stepWaiter.complete(tag: "subscribe:\(key)", error.map { .failure($0) } ?? .success(()))
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        if let error = error {
-            completeStep(.failure(error))
-        } else {
-            completeStep(.success(()))
-        }
+        guard isCurrent(peripheral) else { return }
+        let key = characteristic.uuid.uuidString.uppercased()
+        stepWaiter.complete(tag: "write:\(key)", error.map { .failure($0) } ?? .success(()))
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        guard isCurrent(peripheral) else { return }
         if let error = error {
             log("Notification error: \(error.localizedDescription)")
             return
         }
-        let bytes = [UInt8](characteristic.value ?? Data())
+        guard let value = characteristic.value else { return }
         let key = characteristic.uuid.uuidString.uppercased()
         if key == CardProtocol.char(6) {
-            fileSink?(bytes)
+            fileSink?(value)
         } else if key == CardProtocol.char(2) {
-            handleFeedback(bytes)
+            handleFeedback([UInt8](value))
         } else if key == CardProtocol.char(4) {
-            liveBytes += bytes.count
+            liveBytes += value.count
         } else if key == CardProtocol.char(7) {
-            logBytes += bytes.count
+            logBytes += value.count
         }
     }
 

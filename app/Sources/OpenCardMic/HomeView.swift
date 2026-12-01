@@ -34,9 +34,27 @@ struct HomeView: View {
 
     @ViewBuilder
     private var primaryContent: some View {
+        if controller.running && controller.addPhase == nil {
+            HeroView(controller: controller, model: controller.transferModel)
+        } else {
+            stateContent
+        }
+    }
+
+    @ViewBuilder
+    private var stateContent: some View {
         switch controller.homeState {
         case .idle, .syncing:
-            HeroView(controller: controller)
+            HeroView(controller: controller, model: controller.transferModel)
+        case .released(let name):
+            RecoveryTile(icon: .device,
+                         title: "\(name) is released",
+                         line: HomeLogic.releasedLine) {
+                if let serial = controller.selectedSerial {
+                    Button("Reconnect") { controller.reconnectCard(serial) }
+                        .buttonStyle(TileProminentStyle())
+                }
+            }
         case .noCard:
             RecoveryTile(icon: .device, title: "No device added", line: nil) {
                 Button { controller.startAddCard() } label: {
@@ -88,7 +106,7 @@ struct HomeView: View {
     private var showsRecordings: Bool {
         if controller.rows.isEmpty { return false }
         switch controller.homeState {
-        case .idle, .syncing, .cardMissing:
+        case .idle, .syncing, .cardMissing, .released:
             return true
         case .noCard, .adding, .bluetoothOff, .bluetoothDenied, .bluetoothUnsupported, .preparing:
             return false
@@ -143,14 +161,21 @@ struct RecordingsHeader: View {
 
 struct HeroView: View {
     @ObservedObject var controller: SyncController
+    @ObservedObject var model: TransferModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             identity
-            if let t = controller.transfer {
-                DownloadProgressView(transfer: t)
+            if let t = model.value {
+                VStack(alignment: .leading, spacing: 16) {
+                    DownloadProgressView(transfer: t)
+                    stopButton
+                }
             } else if controller.running {
-                runningView
+                VStack(alignment: .leading, spacing: 16) {
+                    runningView
+                    stopButton
+                }
             } else {
                 idleView
             }
@@ -160,6 +185,23 @@ struct HeroView: View {
         .heroSurface()
     }
 
+    @ViewBuilder
+    private var stopButton: some View {
+        if controller.running {
+            Button { controller.stopSync() } label: {
+                Text(HomeLogic.stopLabel(controller.stopState))
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.roundedRectangle(radius: 12))
+            .controlSize(.large)
+            .tint(.blue)
+            .disabled(!controller.canStop)
+            .accessibilityLabel(controller.stopState == .stopping ? "Stopping" : "Stop sync")
+        }
+    }
+
     private var identity: some View {
         HStack(spacing: 13) {
             DeviceGlyph()
@@ -167,6 +209,7 @@ struct HeroView: View {
                 Text(controller.selectedCard?.name ?? "")
                     .font(.headline)
                 batteryLabel
+                storageLabel
             }
             Spacer(minLength: 0)
         }
@@ -181,6 +224,16 @@ struct HeroView: View {
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .accessibilityLabel("Battery at last connection: \(battery) percent")
+        }
+    }
+
+    @ViewBuilder
+    private var storageLabel: some View {
+        if let snap = controller.selectedMeta?.storage {
+            Label(Fmt.storageCompact(snap.info), systemImage: "externaldrive")
+                .font(.subheadline)
+                .foregroundColor(snap.info.isLow ? .orange : .secondary)
+                .accessibilityLabel("Device storage at last connection: \(Fmt.storageFreeText(snap.info))")
         }
     }
 
@@ -212,13 +265,16 @@ struct HeroView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(headline.text)
                     .font(.title3.weight(.semibold))
-                if let date = controller.lastSync {
+                if controller.stopState != .stopped, let date = controller.lastSync {
                     TimelineView(.periodic(from: Date(), by: 60)) { context in
                         Text(lastSyncText(date, now: context.date))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
                 }
+            }
+            if controller.stopState == .stopped {
+                stoppedNote
             }
             Button { controller.syncNow() } label: {
                 Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
@@ -231,6 +287,18 @@ struct HeroView: View {
             .tint(.blue)
             .disabled(controller.running || controller.selectedCard == nil || controller.addPhase != nil)
         }
+    }
+
+    private var stoppedNote: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(HomeLogic.stoppedDetail)
+            if controller.autoPausedByStop {
+                Text(HomeLogic.autoPausedDetail)
+            }
+        }
+        .font(.subheadline)
+        .foregroundColor(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func lastSyncText(_ date: Date, now: Date) -> String {

@@ -2,12 +2,14 @@ import Foundation
 import SwiftUI
 import UIKit
 import CoreBluetooth
+import Security
 
 private struct SyncOutcome {
     var bleSkipped = false
     var cardFound = true
     var downloaded = 0
     var failed = 0
+    var deferred = 0
     var bleError: String?
 }
 
@@ -22,78 +24,96 @@ final class SyncController: ObservableObject {
     @Published private(set) var serverStatus: ServerStatus
     @Published private(set) var setupError: String?
     @Published private(set) var cameraAccess: CameraAccess
+    @Published var proposedSetup: ProposedSetup?
 
-    @Published var autoSync: Bool {
+    @Published private(set) var autoSync: Bool {
         didSet {
             defaults.set(autoSync, forKey: "autoSync")
             updateTimer()
         }
     }
+    @Published private(set) var autoPausedByStop = false
 
     @Published private(set) var pairedCards: [PairedCard]
     @Published private(set) var selectedSerial: String?
     @Published private(set) var cardMeta: [String: CardMeta]
+    @Published private(set) var releasedSerials: Set<String>
     @Published private(set) var addPhase: AddPhase?
     @Published private(set) var bluetooth: BluetoothStatus = .notStarted
     @Published private(set) var bluetoothRestricted = false
     @Published private(set) var cardMissing = false
 
     @Published private(set) var runMode: RunMode?
+    @Published private(set) var stopState: StopState = .none
     @Published private(set) var status = "Done"
-    @Published private(set) var transfer: TransferProgress?
     @Published private(set) var rows: [RecordingRow] = []
     @Published private(set) var pendingUploadCount = 0
     @Published private(set) var lastSync: Date?
     @Published private(set) var lastSyncOK: Bool
     @Published private(set) var lastSyncText = "—"
-    @Published private(set) var logLines: [String] = []
+
+    let logStore = LogStore()
+    let transferModel = TransferModel()
 
     var running: Bool { return runMode != nil }
+    var canStop: Bool { return runMode != nil && stopState != .stopping }
     var selectedCard: PairedCard? { return pairedCards.first { $0.serial == selectedSerial } }
     var selectedMeta: CardMeta? { return selectedSerial.flatMap { cardMeta[$0] } }
+    var selectedReleased: Bool { return selectedSerial.map { releasedSerials.contains($0) } ?? false }
 
     var homeState: HomeState {
-        if let phase = addPhase { return .adding(phase) }
-        switch bluetooth {
-        case .off: return .bluetoothOff
-        case .denied: return .bluetoothDenied
-        case .unsupported: return .bluetoothUnsupported
-        default: break
-        }
-        guard let card = selectedCard else { return .noCard }
-        if bluetooth == .preparing || bluetooth == .notStarted { return .preparing }
-        if runMode == .sync { return .syncing }
-        if cardMissing { return .cardMissing(card.name) }
-        return .idle
+        return HomeLogic.resolveHomeState(addPhase: addPhase,
+                                          bluetooth: bluetooth,
+                                          selectedCard: selectedCard,
+                                          selectedReleased: selectedReleased,
+                                          runMode: runMode,
+                                          cardMissing: cardMissing)
+    }
+
+    func isReleased(_ serial: String) -> Bool { return releasedSerials.contains(serial) }
+
+    /// True while a sync of this released device is still being torn down.
+    func isReleasing(_ serial: String) -> Bool {
+        return releasedSerials.contains(serial) && runMode == .sync && serial == selectedSerial
     }
 
     // MARK: private state
 
     private let defaults = UserDefaults.standard
     private var timer: Timer?
-    private var foreground = true
+    private var appPhase: AppPhase = .active
     private var cachedSession: CardSession?
 
+    private var control = RunControl()
+    private var runTask: Task<Void, Never>?
+    private var addTask: Task<Void, Never>?
+    private var addTaskSeq = 0
     private var addToken = 0
     private var addCandidates: [String: Candidate] = [:]
     private var serverCheckToken = 0
+    private var serverID: String?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     private var rate = TransferRate()
-    private var uploadCont: AsyncStream<URL>.Continuation?
+    private var lastRowPercent = -1
+    private var rowIndex: [String: Int] = [:]
+
+    private let storage: StorageWorker
+    private var inventory = PendingInventory()
+    private var inventoryTask: Task<Void, Never>?
+    private var receipts: ReceiptStore
+    private var receiptSaveScheduled = false
+
+    private var uploadCont: AsyncStream<RecordingID>.Continuation?
     private var uploadTask: Task<Void, Never>?
-    private var queuedPaths = Set<String>()
+    private var queuedIDs = Set<RecordingID>()
+    private var replacing = Set<RecordingID>()
     private var uploadsAborted = false
     private var uploadOK = 0
     private var uploadFail = 0
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f
-    }()
-
     private var session: CardSession {
-        if let s = cachedSession { return s }
+        if let s = cachedSession, !s.retired { return s }
         let s = CardSession(log: { [weak self] message in
             self?.log(message)
         }, onState: { [weak self] state in
@@ -126,6 +146,7 @@ final class SyncController: ObservableObject {
             meta = decoded
         }
         self.cardMeta = meta
+        self.releasedSerials = Set(d.stringArray(forKey: "releasedSerials") ?? [])
 
         var config: ServerConfig? = nil
         if let url = d.string(forKey: "server.url"), !url.isEmpty,
@@ -147,12 +168,17 @@ final class SyncController: ObservableObject {
         self.lastSync = d.object(forKey: "lastSync") as? Date
         self.lastSyncOK = d.bool(forKey: "lastSyncOK")
 
-        d.removeObject(forKey: "serverURL")
-        d.removeObject(forKey: "uploadedNames")
-        d.removeObject(forKey: "cardUUID")
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        self.storage = StorageWorker(baseDir: docs.appendingPathComponent("pending", isDirectory: true))
+        self.receipts = ReceiptStore(entries: d.stringArray(forKey: "receipts.v1") ?? [])
 
-        refreshPending()
-        mergePendingRows()
+        d.removeObject(forKey: "serverURL")
+        d.removeObject(forKey: "cardUUID")
+        migrateLegacyReceipts(config: config)
+
+        inventoryTask = Task { [weak self] in
+            await self?.loadInventory()
+        }
         if !cards.isEmpty {
             startBluetooth()
         }
@@ -164,41 +190,72 @@ final class SyncController: ObservableObject {
         }
     }
 
-    // MARK: log
+    private func migrateLegacyReceipts(config: ServerConfig?) {
+        let legacyKeys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("uploadedNames.") }
+        if let cfg = config {
+            let server = ServerKey.normalizedURL(cfg.url)
+            for key in legacyKeys {
+                let serial = String(key.dropFirst("uploadedNames.".count))
+                receipts.migrateLegacy(names: defaults.stringArray(forKey: key) ?? [], server: server, serial: serial)
+            }
+            saveReceipts()
+        }
+        for key in legacyKeys { defaults.removeObject(forKey: key) }
+    }
 
-    func log(_ message: String) {
-        let line = SyncController.timeFormatter.string(from: Date()) + " " + message
-        print(line)
-        logLines.append(line)
-        if logLines.count > 400 {
-            logLines.removeFirst(logLines.count - 400)
+    private func saveReceipts() {
+        defaults.set(receipts.entries, forKey: "receipts.v1")
+    }
+
+    private func scheduleReceiptSave() {
+        if receiptSaveScheduled { return }
+        receiptSaveScheduled = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            self?.receiptSaveScheduled = false
+            self?.saveReceipts()
         }
     }
 
+    // MARK: log
+
+    func log(_ message: String) {
+        logStore.append(message)
+    }
+
     func copyLog() {
-        UIPasteboard.general.string = logLines.joined(separator: "\n")
+        logStore.copy()
     }
 
     // MARK: lifecycle
 
-    func setForeground(_ value: Bool) {
-        let cameForward = value && !foreground
-        foreground = value
+    func setScenePhase(_ new: AppPhase) {
+        let old = appPhase
+        appPhase = new
         updateTimer()
-        if cameForward {
+        switch LifecyclePolicy.action(from: old, to: new) {
+        case .stopRun:
+            if addPhase != nil { cancelAddCard() }
+            if runMode != nil {
+                beginBackgroundCleanup()
+                requestStop(.background)
+            }
+        case .resume:
             refreshBluetooth()
             cameraAccess = CameraAccess.current
-            if autoSync { syncNow() }
+            autoSyncNow()
+        case .none:
+            break
         }
     }
 
     private func updateTimer() {
         timer?.invalidate()
         timer = nil
-        guard autoSync, foreground else { return }
+        guard autoSync, appPhase != .background else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.syncNow()
+                self?.autoSyncNow()
             }
         }
     }
@@ -209,18 +266,66 @@ final class SyncController: ObservableObject {
         }
     }
 
+    private func beginBackgroundCleanup() {
+        if backgroundTaskID != .invalid { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "opencardmic.stop-cleanup") { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundCleanup()
+            }
+        }
+    }
+
+    private func endBackgroundCleanup() {
+        if backgroundTaskID == .invalid { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+
+    // MARK: automatic mode
+
+    /// Only the user changes this from the UI; clearing the "paused by Stop" note with it.
+    func setAutoSync(_ value: Bool) {
+        autoPausedByStop = false
+        autoSync = value
+        if value { autoSyncNow() }
+    }
+
+    func autoSyncNow() {
+        guard autoSync, appPhase != .background else { return }
+        if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil) {
+            syncNow()
+        } else if pendingUploadCount > 0 {
+            retryUploads()
+        }
+    }
+
     // MARK: server config
 
+    /// Parses a setup link or QR payload into a proposal. Nothing is saved or uploaded until the user confirms.
     @discardableResult
-    func applySetup(_ uri: String) -> Bool {
+    func proposeSetup(_ uri: String, source: ProposedSetup.Source) -> Bool {
         switch SetupURI.parse(uri) {
         case .success(let cfg):
-            return setServer(cfg)
+            let replacing = serverConfig.flatMap { URLComponents(string: $0.url)?.host }
+            proposedSetup = ProposedSetup(config: cfg, source: source, replacingHost: replacing)
+            setupError = nil
+            log("Setup proposed for host \(URLComponents(string: cfg.url)?.host ?? "?"); waiting for confirmation")
+            return true
         case .failure(let error):
             setupError = error.localizedDescription
             log("Setup rejected: \(error.localizedDescription)")
             return false
         }
+    }
+
+    func confirmProposedSetup() {
+        guard let p = proposedSetup else { return }
+        proposedSetup = nil
+        setServer(p.config)
+    }
+
+    func dismissProposedSetup() {
+        proposedSetup = nil
     }
 
     @discardableResult
@@ -235,22 +340,21 @@ final class SyncController: ObservableObject {
     }
 
     @discardableResult
-    func setServer(_ cfg: ServerConfig) -> Bool {
+    private func setServer(_ cfg: ServerConfig) -> Bool {
         if running && serverConfig != nil {
             setupError = "Wait for the current sync to finish"
             return false
         }
-        guard KeychainStore.write(cfg.token, account: SyncController.tokenAccount) else {
+        let st = KeychainStore.write(cfg.token, account: SyncController.tokenAccount)
+        guard st == errSecSuccess else {
             setupError = "Couldn't save the key to the Keychain"
+            log("Keychain write failed (\(st)); the previous server settings are unchanged")
             return false
         }
-        let old = serverConfig
         serverConfig = cfg
+        serverID = nil
         defaults.set(cfg.url, forKey: "server.url")
         defaults.set(cfg.name, forKey: "server.name")
-        if old?.url != cfg.url {
-            clearUploadedCaches()
-        }
         setupError = nil
         serverStatus = .checking
         log("Server: \(cfg.name) \(cfg.url)")
@@ -263,11 +367,11 @@ final class SyncController: ObservableObject {
     func clearServer() {
         serverCheckToken += 1
         serverConfig = nil
+        serverID = nil
         serverStatus = .notConfigured
         defaults.removeObject(forKey: "server.url")
         defaults.removeObject(forKey: "server.name")
         KeychainStore.delete(account: SyncController.tokenAccount)
-        clearUploadedCaches()
     }
 
     func clearSetupError() {
@@ -285,43 +389,57 @@ final class SyncController: ObservableObject {
     }
 
     private func checkAndFlush() async {
-        let state = await checkServer()
+        await inventoryTask?.value
+        guard let state = try? await checkServer() else { return }
         if state.isOK && pendingUploadCount > 0 {
             retryUploads()
         }
     }
 
+    /// Throws only `CancellationError`. A cancelled check restores the previous status instead of leaving
+    /// "Checking…" on screen.
     @discardableResult
-    private func checkServer() async -> ServerStatus {
+    private func checkServer() async throws -> ServerStatus {
         guard let cfg = serverConfig else {
             serverStatus = .notConfigured
             return .notConfigured
         }
         serverCheckToken += 1
         let token = serverCheckToken
+        let previous = serverStatus
         serverStatus = .checking
         let up = Uploader(config: cfg)
         var result: ServerStatus
-        if await up.ping() {
-            switch await up.health() {
-            case .ok: result = .ok(cfg.name)
-            case .unauthorized: result = .unauthorized
-            case .unreachable: result = .unreachable
+        var newID: String?
+        do {
+            if try await up.ping() {
+                switch try await up.health() {
+                case .ok(let id):
+                    result = .ok(cfg.name)
+                    newID = id
+                case .unauthorized: result = .unauthorized
+                case .unreachable: result = .unreachable
+                }
+            } else {
+                result = .unreachable
             }
-        } else {
-            result = .unreachable
+        } catch {
+            if token == serverCheckToken, serverStatus == .checking {
+                serverStatus = previous == .checking ? .unreachable : previous
+            }
+            throw CancellationError()
         }
         if token == serverCheckToken && serverConfig == cfg {
             serverStatus = result
+            if newID != nil { serverID = newID }
             log("Server: \(result)")
         }
         return result
     }
 
-    private func clearUploadedCaches() {
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("uploadedNames.") {
-            defaults.removeObject(forKey: key)
-        }
+    private func serverKeys() -> [String] {
+        guard let cfg = serverConfig else { return [] }
+        return ServerKey.keys(url: cfg.url, serverID: serverID)
     }
 
     // MARK: bluetooth
@@ -377,9 +495,8 @@ final class SyncController: ObservableObject {
         if bluetoothUnavailable && addPhase != nil {
             cancelAddCard()
         }
-        if bluetooth == .ready && (previous == .off || previous == .denied)
-            && !pairedCards.isEmpty && foreground && autoSync {
-            syncNow()
+        if bluetooth == .ready && (previous == .off || previous == .denied) && !pairedCards.isEmpty {
+            autoSyncNow()
         }
     }
 
@@ -398,7 +515,7 @@ final class SyncController: ObservableObject {
                 return
             }
         }
-        guard runMode == nil else { return }
+        guard runMode == nil, addTask == nil else { return }
         startBluetooth()
         if bluetooth == .denied || bluetooth == .unsupported {
             addPhase = nil
@@ -408,21 +525,16 @@ final class SyncController: ObservableObject {
         let token = addToken
         addCandidates = [:]
         addPhase = .scanning
-        Task { [weak self] in
+        launchAddTask(after: nil) { [weak self] in
             await self?.runAddScan(token: token)
         }
     }
 
     func cancelAddCard() {
         addToken += 1
-        let wasConnecting = addPhase == .connecting
-        session.cancelScan()
+        addTask?.cancel()
+        cachedSession?.cancelPendingWaits()
         addPhase = nil
-        if wasConnecting {
-            Task { [weak self] in
-                await self?.session.disconnect()
-            }
-        }
     }
 
     func confirmCandidate(_ candidate: Candidate) {
@@ -437,8 +549,21 @@ final class SyncController: ObservableObject {
         let token = addToken
         session.cancelScan()
         addPhase = .connecting
-        Task { [weak self] in
+        let previous = addTask
+        previous?.cancel()
+        launchAddTask(after: previous) { [weak self] in
             await self?.runAddConnect(candidate, token: token)
+        }
+    }
+
+    private func launchAddTask(after previous: Task<Void, Never>?, _ body: @escaping () async -> Void) {
+        addTaskSeq += 1
+        let seq = addTaskSeq
+        addTask = Task { [weak self] in
+            await previous?.value
+            if !Task.isCancelled { await body() }
+            if Task.isCancelled { await self?.session.disconnect() }
+            if self?.addTaskSeq == seq { self?.addTask = nil }
         }
     }
 
@@ -471,7 +596,7 @@ final class SyncController: ObservableObject {
                 return false
             }
         } catch {
-            guard token == addToken else { return }
+            guard token == addToken, !isCancellationError(error) else { return }
             log("Device search: \(error.localizedDescription)")
             if bluetoothUnavailable {
                 addPhase = nil
@@ -493,8 +618,9 @@ final class SyncController: ObservableObject {
             try session.select(candidate.peripheralUUID)
             try await session.connectAndOpen(attempts: 2)
             let info = try await session.deviceInfo()
+            let storage = try await readStorage(session, fallback: info)
             await session.disconnect()
-            guard token == addToken else { return }
+            guard token == addToken, !Task.isCancelled else { return }
             let card = PairedCard(serial: candidate.serial,
                                   name: candidate.name,
                                   peripheralUUID: candidate.peripheralUUID)
@@ -504,21 +630,21 @@ final class SyncController: ObservableObject {
                 pairedCards.append(card)
             }
             selectedSerial = card.serial
-            cardMeta[card.serial] = CardMeta(battery: info.battery,
-                                             charging: info.isCharging,
-                                             firmware: info.version,
-                                             lastSeen: Date())
+            recordMeta(serial: card.serial, info: info, storage: storage)
             savePaired()
-            saveMeta()
             cardMissing = false
-            rows = []
-            mergePendingRows()
+            rebuildRows()
             addPhase = nil
             log("Added device \(card.name) SN \(card.serial)")
-            if autoSync { syncNow() }
+            if autoSync {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    self?.autoSyncNow()
+                }
+            }
         } catch {
             await session.disconnect()
-            guard token == addToken else { return }
+            guard token == addToken, !isCancellationError(error) else { return }
             log("Adding device failed: \(error.localizedDescription)")
             addPhase = .error(error.localizedDescription)
         }
@@ -531,11 +657,10 @@ final class SyncController: ObservableObject {
         if selectedSerial == serial { return true }
         selectedSerial = serial
         cardMissing = false
-        rows = []
-        transfer = nil
-        mergePendingRows()
+        transferModel.value = nil
+        rebuildRows()
         savePaired()
-        if autoSync { syncNow() }
+        autoSyncNow()
         return true
     }
 
@@ -549,17 +674,48 @@ final class SyncController: ObservableObject {
         guard canForget(serial), pairedCards.contains(where: { $0.serial == serial }) else { return false }
         pairedCards.removeAll { $0.serial == serial }
         cardMeta[serial] = nil
+        if releasedSerials.contains(serial) {
+            releasedSerials.remove(serial)
+            saveReleased()
+        }
         if selectedSerial == serial {
             selectedSerial = pairedCards.first?.serial
             cardMissing = false
-            rows = []
-            transfer = nil
-            mergePendingRows()
+            transferModel.value = nil
+            rebuildRows()
         }
         savePaired()
         saveMeta()
         log("Forgot device \(serial)")
         return true
+    }
+
+    // MARK: release / reconnect
+
+    /// Frees the device for other apps: any sync of it is stopped through the normal Stop path (no device
+    /// command, no deletion), the link is cut, and nothing connects to it again until `reconnectCard`.
+    func releaseCard(_ serial: String) {
+        guard pairedCards.contains(where: { $0.serial == serial }), !releasedSerials.contains(serial) else { return }
+        releasedSerials.insert(serial)
+        saveReleased()
+        cardMissing = false
+        log("Released device \(serial)")
+        if runMode == .sync && serial == selectedSerial {
+            requestStop(.release)
+        }
+        if addPhase != nil { cancelAddCard() }
+    }
+
+    func reconnectCard(_ serial: String) {
+        guard releasedSerials.contains(serial) else { return }
+        releasedSerials.remove(serial)
+        saveReleased()
+        log("Reconnected device \(serial)")
+        if serial == selectedSerial { autoSyncNow() }
+    }
+
+    private func saveReleased() {
+        defaults.set(Array(releasedSerials).sorted(), forKey: "releasedSerials")
     }
 
     private func savePaired() {
@@ -582,6 +738,31 @@ final class SyncController: ObservableObject {
         log("Updated peripheral ID for \(serial)")
     }
 
+    /// E8 after bind; a failure other than cancellation only falls back to the storage in the 0x24 tail.
+    private func readStorage(_ s: CardSession, fallback info: DeviceInfo) async throws -> StorageInfo? {
+        do {
+            if let st = try await s.storageInfo() { return st }
+        } catch {
+            if isCancellationError(error) { throw error }
+            log("Storage query failed: \(error.localizedDescription)")
+        }
+        return info.storage
+    }
+
+    private func recordMeta(serial: String, info: DeviceInfo, storage: StorageInfo?) {
+        var meta = CardMeta(battery: info.battery,
+                            charging: info.isCharging,
+                            firmware: info.version,
+                            lastSeen: Date(),
+                            storage: cardMeta[serial]?.storage)
+        if let st = storage {
+            meta.storage = StorageSnapshot(info: st, at: Date())
+            log("Storage: \(Fmt.storageFreeText(st))")
+        }
+        cardMeta[serial] = meta
+        saveMeta()
+    }
+
     private func touchLastSeen(_ serial: String) {
         var m = cardMeta[serial] ?? CardMeta()
         m.lastSeen = Date()
@@ -589,143 +770,190 @@ final class SyncController: ObservableObject {
         saveMeta()
     }
 
-    // MARK: files
-
-    private func baseDir() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("pending", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    // MARK: files and inventory
 
     private func pendingDir(serial: String) -> URL {
-        let dir = baseDir().appendingPathComponent(serial, isDirectory: true)
+        let dir = storage.baseDir.appendingPathComponent(serial, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private func fileSize(_ url: URL) -> Int? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let n = attrs[.size] as? NSNumber else { return nil }
-        return n.intValue
+    private func loadInventory() async {
+        let scan = await storage.scan(removeStaleParts: true)
+        inventory.load(scan.files.map { (id: RecordingID(cardSerial: $0.serial, name: $0.name), url: $0.url, size: $0.size) })
+        if scan.ignored > 0 { log("Ignored \(scan.ignored) pending items with unexpected names") }
+        publishPendingCount()
+        mergePendingRows()
     }
 
-    private func pendingFiles() -> [URL] {
-        let fm = FileManager.default
-        let top = (try? fm.contentsOfDirectory(at: baseDir(), includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        var result: [URL] = []
-        for u in top {
-            if u.lastPathComponent.hasSuffix(".asr") {
-                result.append(u)
-            } else if (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                let inner = (try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: nil)) ?? []
-                result.append(contentsOf: inner.filter { $0.lastPathComponent.hasSuffix(".asr") })
-            }
-        }
-        return result.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
-    private func refreshPending() {
-        pendingUploadCount = pendingFiles().count
-    }
-
-    private func ownerSerial(of url: URL) -> String? {
-        let parent = url.deletingLastPathComponent().lastPathComponent
-        return parent == "pending" ? nil : parent
-    }
-
-    private func uploadedNames(serial: String) -> Set<String> {
-        return Set(defaults.stringArray(forKey: "uploadedNames.\(serial)") ?? [])
-    }
-
-    private func markUploaded(_ url: URL) {
-        guard let serial = ownerSerial(of: url) else { return }
-        var set = uploadedNames(serial: serial)
-        set.insert(url.lastPathComponent)
-        defaults.set(Array(set), forKey: "uploadedNames.\(serial)")
+    private func publishPendingCount() {
+        if pendingUploadCount != inventory.count { pendingUploadCount = inventory.count }
     }
 
     // MARK: rows
 
-    private func pendingRow(_ url: URL) -> RecordingRow {
-        let size = fileSize(url) ?? 0
-        let name = url.lastPathComponent
-        return RecordingRow(name: name,
-                            date: RecordingName.date(from: name),
-                            durationS: size / 4000,
-                            size: size,
+    private func displayName(_ name: String) -> String {
+        let printable = name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+        var s = String(String.UnicodeScalarView(printable))
+        if s.count > 40 { s = String(s.prefix(40)) + "…" }
+        return s
+    }
+
+    private func pendingRow(_ f: PendingFile) -> RecordingRow {
+        return RecordingRow(cardSerial: f.id.cardSerial,
+                            name: f.id.name,
+                            date: RecordingName.date(from: f.id.name),
+                            durationS: f.size / 4000,
+                            size: f.size,
                             state: .pendingUpload)
     }
 
-    private func mergePendingRows() {
-        var changed = false
-        for url in pendingFiles() where !rows.contains(where: { $0.name == url.lastPathComponent }) {
-            rows.append(pendingRow(url))
-            changed = true
-        }
-        if changed {
-            rows.sort { $0.name > $1.name }
-        }
+    private func setRows(_ list: [RecordingRow]) {
+        let sorted = list.sorted { $0.name == $1.name ? $0.cardSerial > $1.cardSerial : $0.name > $1.name }
+        var idx: [String: Int] = [:]
+        idx.reserveCapacity(sorted.count)
+        for (i, r) in sorted.enumerated() { idx[r.id] = i }
+        rowIndex = idx
+        rows = sorted
     }
 
-    private func setCardRows(_ files: [FileEntry]) {
-        let pendingNames = Set(pendingFiles().map { $0.lastPathComponent })
+    private func rebuildRows() {
+        setRows([])
+        mergePendingRows()
+    }
+
+    private func mergePendingRows() {
+        guard let serial = selectedSerial else {
+            if !rows.isEmpty { setRows([]) }
+            return
+        }
+        var list = rows
+        var changed = false
+        for f in inventory.all where f.id.cardSerial == serial && rowIndex[f.id.cardSerial + "/" + f.id.name] == nil {
+            list.append(pendingRow(f))
+            changed = true
+        }
+        if changed { setRows(list) }
+    }
+
+    private func setCardRows(valid: [FileEntry], invalid: [FileEntry], serial: String) {
         var old: [String: RecordingState] = [:]
-        for r in rows {
+        for r in rows where r.cardSerial == serial {
             switch r.state {
             case .uploading, .uploaded, .pendingUpload:
-                old[r.name] = r.state
+                old[r.id] = r.state
             default:
                 break
             }
         }
         var list: [RecordingRow] = []
-        for f in files {
-            let state = old[f.name] ?? (pendingNames.contains(f.name) ? RecordingState.pendingUpload : RecordingState.waiting)
-            list.append(RecordingRow(name: f.name,
+        var seen = Set<String>()
+        for f in valid {
+            let id = RecordingID(cardSerial: serial, name: f.name)
+            let state = old[id.key] ?? (inventory.file(id) != nil ? RecordingState.pendingUpload : RecordingState.waiting)
+            list.append(RecordingRow(cardSerial: serial,
+                                     name: f.name,
                                      date: RecordingName.date(from: f.name),
                                      durationS: f.durationS,
                                      size: f.size ?? f.estimatedSize,
                                      state: state))
+            seen.insert(id.key)
         }
-        let names = Set(files.map { $0.name })
-        for url in pendingFiles() where !names.contains(url.lastPathComponent) {
-            list.append(pendingRow(url))
+        for f in invalid {
+            let name = displayName(f.name)
+            list.append(RecordingRow(cardSerial: serial,
+                                     name: name,
+                                     date: nil,
+                                     durationS: f.durationS,
+                                     size: f.size ?? f.estimatedSize,
+                                     state: .failed("Invalid file name or size from the device")))
         }
-        rows = list.sorted { $0.name > $1.name }
+        for f in inventory.all where f.id.cardSerial == serial && !seen.contains(f.id.key) {
+            list.append(pendingRow(f))
+        }
+        setRows(list)
     }
 
-    private func updateRow(_ name: String, _ state: RecordingState) {
-        if let i = rows.firstIndex(where: { $0.name == name }) {
-            rows[i].state = state
-        }
+    private func updateRow(_ id: RecordingID, _ state: RecordingState) {
+        guard let i = rowIndex[id.key], rows[i].state != state else { return }
+        rows[i].state = state
     }
 
-    private func markOnServer(_ name: String) {
-        if let i = rows.firstIndex(where: { $0.name == name }), rows[i].state == .waiting {
+    private func markOnServer(_ id: RecordingID) {
+        if let i = rowIndex[id.key], rows[i].state == .waiting {
             rows[i].state = .onServer
         }
+    }
+
+    private func normalizeRowsAfterStop() {
+        var list = rows
+        var changed = false
+        for i in list.indices {
+            switch list[i].state {
+            case .downloading:
+                list[i].state = .waiting
+                changed = true
+            case .uploading:
+                list[i].state = .pendingUpload
+                changed = true
+            default:
+                break
+            }
+        }
+        if changed { rows = list }
     }
 
     // MARK: sync entry points
 
     func syncNow() {
-        guard runMode == nil, addPhase == nil, selectedCard != nil else { return }
-        runMode = .sync
-        Task { [weak self] in
-            await self?.runSync(mode: .sync)
-        }
+        guard control.canStart, addTask == nil, addPhase == nil,
+              let card = selectedCard, !releasedSerials.contains(card.serial) else { return }
+        startRun(.sync)
     }
 
     func retryUploads() {
-        guard runMode == nil, addPhase == nil, serverConfig != nil else { return }
-        runMode = .uploadsOnly
-        Task { [weak self] in
-            await self?.runSync(mode: .uploadsOnly)
+        guard control.canStart, addTask == nil, addPhase == nil, serverConfig != nil else { return }
+        startRun(.uploadsOnly)
+    }
+
+    private func startRun(_ mode: RunMode) {
+        let gen = control.begin()
+        runMode = mode
+        stopState = control.stopState
+        status = "Checking server…"
+        runTask = Task { [weak self] in
+            await self?.runSync(mode: mode, gen: gen)
         }
     }
 
-    private func runSync(mode: RunMode) async {
+    /// Stop for the user: cancels the whole current run (download and upload), keeps completed files,
+    /// discards only the current `.part`, and pauses Automatic so nothing restarts by itself.
+    func stopSync() {
+        requestStop(.user)
+    }
+
+    private func requestStop(_ reason: StopReason) {
+        guard control.requestStop(reason) else { return }
+        stopState = control.stopState
+        status = "Stopping…"
+        serverCheckToken += 1
+        uploadCont?.finish()
+        uploadCont = nil
+        runTask?.cancel()
+        uploadTask?.cancel()
+        cachedSession?.cancelPendingWaits()
+        if reason == .user && autoSync {
+            autoPausedByStop = true
+            autoSync = false
+        }
+        log("Stop requested (\(reason))")
+    }
+
+    private func checkRun(_ gen: Int) throws {
+        if Task.isCancelled || !control.isCurrent(gen) { throw CancellationError() }
+    }
+
+    private func runSync(mode: RunMode, gen: Int) async {
         UIApplication.shared.isIdleTimerDisabled = true
         log(mode == .sync ? "=== Sync ===" : "=== Uploading pending ===")
         let info = Bundle.main.infoDictionary
@@ -733,75 +961,83 @@ final class SyncController: ObservableObject {
         let build = info?["CFBundleVersion"] as? String ?? "?"
         log("App version: \(shortVersion) (\(build))")
         cardMissing = false
-        transfer = nil
+        transferModel.value = nil
         uploadOK = 0
         uploadFail = 0
         uploadsAborted = false
 
         var outcome = SyncOutcome()
-        status = "Checking server…"
-        let serverState = await checkServer()
-        var uploader: Uploader? = nil
-        if serverState.isOK, let cfg = serverConfig {
-            let up = Uploader(config: cfg)
-            uploader = up
-            startUploads(up)
-            for url in pendingFiles() {
-                enqueue(url)
+        do {
+            await inventoryTask?.value
+            try checkRun(gen)
+            status = "Checking server…"
+            let serverState = try await checkServer()
+            try checkRun(gen)
+            var uploader: Uploader? = nil
+            if serverState.isOK, let cfg = serverConfig {
+                let up = Uploader(config: cfg)
+                uploader = up
+                startUploads(up)
+                for f in inventory.all { enqueue(f.id) }
+            } else {
+                log("Upload skipped: server isn't ready")
             }
-        } else {
-            log("Upload skipped: server isn't ready")
-        }
 
-        if mode == .sync, let card = selectedCard {
-            outcome = await bleStage(card: card, uploader: uploader)
+            if mode == .sync, let card = selectedCard, !releasedSerials.contains(card.serial) {
+                outcome = await bleStage(card: card, uploader: uploader, gen: gen)
+            }
+            try checkRun(gen)
+            status = "Uploading to server"
+            await finishUploads(cancel: false)
+        } catch {
+            log("Run interrupted")
         }
+        await finishUploads(cancel: control.stopState == .stopping)
 
-        status = "Uploading to server"
-        await finishUploads()
-        refreshPending()
-        transfer = nil
+        let stopped = control.stopState == .stopping
+        let reason = control.stopReason
+        transferModel.value = nil
+        publishPendingCount()
         UIApplication.shared.isIdleTimerDisabled = false
+        saveReceipts()
 
-        var parts: [String] = []
-        if mode == .sync {
-            if !outcome.cardFound {
-                parts.append("device not found")
+        let summary = RunSummary.make(sync: mode == .sync,
+                                      stopped: stopped,
+                                      cardFound: outcome.cardFound,
+                                      bleSkipped: outcome.bleSkipped,
+                                      bleError: outcome.bleError,
+                                      downloaded: outcome.downloaded,
+                                      failed: outcome.failed,
+                                      uploaded: uploadOK,
+                                      uploadFail: uploadFail,
+                                      pending: pendingUploadCount,
+                                      serverStatus: serverStatus)
+        log("Result: \(summary.text)")
+        if stopped {
+            normalizeRowsAfterStop()
+            lastSyncText = summary.text
+            status = reason == .user ? "Stopped" : "Interrupted"
+        } else {
+            if mode == .sync {
+                lastSync = Date()
+                lastSyncOK = summary.ok
+                defaults.set(lastSync, forKey: "lastSync")
+                defaults.set(summary.ok, forKey: "lastSyncOK")
             }
-            if let e = outcome.bleError { parts.append("BLE error: \(e)") }
-            parts.append("downloaded \(outcome.downloaded)")
-            if outcome.failed > 0 { parts.append("failed \(outcome.failed)") }
+            lastSyncText = summary.text
+            status = summary.ok ? "Done" : summary.text
         }
-        parts.append("uploaded \(uploadOK)")
-        if uploadFail > 0 { parts.append("upload failures \(uploadFail)") }
-        if pendingUploadCount > 0 { parts.append("\(pendingUploadCount) pending") }
-        switch serverStatus {
-        case .unauthorized: parts.append("wrong server key")
-        case .unreachable: parts.append("server unavailable")
-        case .notConfigured: parts.append("no server")
-        default: break
-        }
-        let summary = parts.joined(separator: ", ")
-        log("Result: \(summary)")
-
-        let ok = mode == .uploadsOnly
-            ? (uploadFail == 0 && pendingUploadCount == 0)
-            : (outcome.cardFound && !outcome.bleSkipped && outcome.bleError == nil && outcome.failed == 0
-               && uploadFail == 0 && pendingUploadCount == 0)
-        if mode == .sync {
-            lastSync = Date()
-            lastSyncOK = ok
-            defaults.set(lastSync, forKey: "lastSync")
-            defaults.set(ok, forKey: "lastSyncOK")
-        }
-        lastSyncText = summary
-        status = ok ? "Done" : summary
+        control.finish()
+        stopState = control.stopState
         runMode = nil
+        runTask = nil
+        endBackgroundCleanup()
+        if reason == .release { autoSyncNow() }
     }
 
     // MARK: BLE stage
 
-    private func bleStage(card: PairedCard, uploader: Uploader?) async -> SyncOutcome {
+    private func bleStage(card: PairedCard, uploader: Uploader?, gen: Int) async -> SyncOutcome {
         var o = SyncOutcome()
         startBluetooth()
         if bluetoothUnavailable {
@@ -810,12 +1046,14 @@ final class SyncController: ObservableObject {
             log("BLE skipped: Bluetooth is unavailable (\(bluetooth))")
             return o
         }
-        session.resetForNewOperation()
+        let s = session
+        s.resetForNewOperation()
         do {
             status = "Looking for device…"
-            try await session.ensurePoweredOn()
+            try await s.ensurePoweredOn()
+            try checkRun(gen)
             var kind = CardMatch.noMatch
-            let found = try await session.scan(timeout: SyncController.scanSeconds) { hit in
+            let found = try await s.scan(timeout: SyncController.scanSeconds) { hit in
                 let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
                 if m.isMatch {
                     kind = m
@@ -823,224 +1061,303 @@ final class SyncController: ObservableObject {
                 }
                 return false
             }
+            try checkRun(gen)
             guard let id = found else {
                 o.cardFound = false
                 cardMissing = true
                 log("Device \(card.name) (\(card.serial)) not found")
-                await session.disconnect()
+                await s.disconnect()
                 return o
             }
             if kind == .exactNewUUID {
                 updatePeripheralUUID(serial: card.serial, uuid: id)
             }
             touchLastSeen(card.serial)
-            try session.select(id)
+            try s.select(id)
 
             status = "Connecting…"
-            try await session.connectAndOpen()
+            try await s.connectAndOpen()
+            try checkRun(gen)
 
-            status = "Connecting…"
-            let info = try await session.deviceInfo()
-            cardMeta[card.serial] = CardMeta(battery: info.battery,
-                                             charging: info.isCharging,
-                                             firmware: info.version,
-                                             lastSeen: Date())
-            saveMeta()
+            let info = try await s.deviceInfo()
+            let storage = try await readStorage(s, fallback: info)
+            recordMeta(serial: card.serial, info: info, storage: storage)
             log("Device \(card.name) SN \(card.serial) battery \(info.battery)% (\(info.tailText))")
 
             status = "Checking recordings…"
-            let files = try await session.listFiles()
+            let files = try await s.listFiles()
             log("Files on device: \(files.count)")
-            try await session.selectBleChannel()
+            try await s.selectBleChannel()
+            try checkRun(gen)
 
-            await transferFiles(files: files, card: card, uploader: uploader, outcome: &o)
+            try await transferFiles(files: files, card: card, uploader: uploader, gen: gen, outcome: &o)
         } catch {
-            o.bleError = error.localizedDescription
-            if bluetoothUnavailable { o.bleSkipped = true }
-            log("BLE error: \(error.localizedDescription)")
+            if !isCancellationError(error) {
+                o.bleError = error.localizedDescription
+                if bluetoothUnavailable { o.bleSkipped = true }
+                log("BLE error: \(error.localizedDescription)")
+            }
         }
-        await session.disconnect()
+        await s.disconnect()
         return o
     }
 
     private func transferFiles(files: [FileEntry],
                                card: PairedCard,
                                uploader: Uploader?,
-                               outcome o: inout SyncOutcome) async {
-        let ordered = files.sorted { $0.name < $1.name }
-        let dir = pendingDir(serial: card.serial)
-        let uploaded = uploadedNames(serial: card.serial)
-        setCardRows(ordered)
+                               gen: Int,
+                               outcome o: inout SyncOutcome) async throws {
+        let serial = card.serial
+        var valid: [FileEntry] = []
+        var invalid: [FileEntry] = []
+        for f in files.sorted(by: { $0.name < $1.name }) {
+            if RecordingFilename.isValid(f.name) && SizeBounds.isValid(f.size ?? f.estimatedSize) {
+                valid.append(f)
+            } else {
+                invalid.append(f)
+            }
+        }
+        if !invalid.isEmpty {
+            o.failed += invalid.count
+            log("Rejected \(invalid.count) recordings with invalid names or sizes reported by the device")
+        }
+        let dir = pendingDir(serial: serial)
+        setCardRows(valid: valid, invalid: invalid, serial: serial)
 
         var neededNames: Set<String>? = nil
         if let up = uploader, !uploadsAborted {
             status = "Checking recordings…"
             do {
-                let list = ordered.map { (name: $0.name, size: $0.size ?? $0.estimatedSize) }
+                let list = valid.map { (name: $0.name, size: $0.size ?? $0.estimatedSize) }
                 let missing = try await up.missing(files: list)
+                try checkRun(gen)
                 neededNames = Set(missing)
-                log("Server is missing \(missing.count) of \(ordered.count)")
+                log("Server is missing \(missing.count) of \(valid.count)")
             } catch ServerError.unauthorized {
                 uploadsAborted = true
                 serverStatus = .unauthorized
                 log("/v1/missing: wrong server key")
             } catch {
+                if isCancellationError(error) { throw CancellationError() }
                 uploadsAborted = true
                 serverStatus = .unreachable
                 log("/v1/missing failed (\(error.localizedDescription)), working offline")
             }
         }
 
+        let keys = serverKeys()
         var needed: [FileEntry] = []
-        for f in ordered {
+        var unproven = 0
+        for f in valid {
+            let id = RecordingID(cardSerial: serial, name: f.name)
+            let size = f.size ?? f.estimatedSize
+            let proven = receipts.contains(servers: keys, serial: serial, name: f.name, size: size)
             if let names = neededNames {
                 if names.contains(f.name) {
                     needed.append(f)
+                } else if proven {
+                    markOnServer(id)
                 } else {
-                    markOnServer(f.name)
+                    unproven += 1
+                    needed.append(f)
                 }
-            } else if uploaded.contains(f.name) {
-                markOnServer(f.name)
+            } else if proven {
+                markOnServer(id)
             } else {
                 needed.append(f)
             }
         }
+        if unproven > 0 {
+            log("\(unproven) recordings match by name and size only; verifying their content before trusting them")
+        }
 
         let count = needed.count
         for (i, f) in needed.enumerated() {
+            try checkRun(gen)
             if session.disconnected {
                 log("Connection lost, stopping downloads")
                 o.bleError = o.bleError ?? "The device disconnected"
                 break
             }
-            let dest = dir.appendingPathComponent(f.name)
+            let id = RecordingID(cardSerial: serial, name: f.name)
             let expected = f.size
             let total = max(1, expected ?? f.estimatedSize)
-            if let existing = fileSize(dest), existing == total {
+            if inventory.isActive(id) {
+                o.deferred += 1
+                log("\(f.name) is uploading now; a replacement waits for the next sync")
+                continue
+            }
+            guard let dest = PathSafety.pendingFile(base: storage.baseDir, serial: serial, name: f.name) else {
+                o.failed += 1
+                updateRow(id, .failed("Invalid file name"))
+                continue
+            }
+            if let pending = inventory.file(id), pending.size == total {
                 log("\(f.name) already downloaded, waiting to upload")
-                updateRow(f.name, .pendingUpload)
-                enqueue(dest)
+                updateRow(id, .pendingUpload)
+                enqueue(id)
                 continue
             }
             status = "Downloading from device"
-            updateRow(f.name, .downloading(0))
+            updateRow(id, .downloading(0))
             rate.reset()
             rate.add(bytes: 0, at: Date().timeIntervalSinceReferenceDate)
-            transfer = TransferProgress(fileName: f.name,
-                                        receivedBytes: 0,
-                                        totalBytes: total,
-                                        bytesPerSecond: 0,
-                                        etaSeconds: nil,
-                                        fileIndex: i + 1,
-                                        fileCount: count)
-            var lastUI = Date.distantPast
+            lastRowPercent = -1
+            transferModel.value = TransferProgress(fileName: f.name,
+                                                   receivedBytes: 0,
+                                                   totalBytes: total,
+                                                   bytesPerSecond: 0,
+                                                   etaSeconds: nil,
+                                                   fileIndex: i + 1,
+                                                   fileCount: count)
+            let part = dir.appendingPathComponent(f.name + ".part")
             do {
-                try await session.fetch(name: f.name, expectedSize: expected, dest: dest) { [weak self] n in
-                    guard let self = self else { return }
-                    let now = Date()
-                    self.rate.add(bytes: n, at: now.timeIntervalSinceReferenceDate)
-                    if now.timeIntervalSince(lastUI) < 0.25 { return }
-                    lastUI = now
-                    self.publishProgress(name: f.name, received: n, total: total, index: i + 1, count: count)
+                let received = try await session.fetch(name: f.name, expectedSize: expected, part: part) { [weak self] n in
+                    self?.publishProgress(id: id, received: n, total: total, index: i + 1, count: count)
                 }
-                o.downloaded += 1
-                updateRow(f.name, .pendingUpload)
-                refreshPending()
-                log("Downloaded \(f.name)")
-                enqueue(dest)
+                if Task.isCancelled || !control.isCurrent(gen) {
+                    _ = await storage.remove(part)
+                    throw CancellationError()
+                }
+                if try await commitDownload(part: part, dest: dest, id: id, size: received) {
+                    o.downloaded += 1
+                    updateRow(id, .pendingUpload)
+                    publishPendingCount()
+                    log("Downloaded \(f.name)")
+                    enqueue(id)
+                } else {
+                    o.deferred += 1
+                    log("\(f.name) started uploading during the download; the new copy was discarded")
+                    updateRow(id, .pendingUpload)
+                }
             } catch {
+                if isCancellationError(error) || !control.isCurrent(gen) {
+                    _ = await storage.remove(part)
+                    throw CancellationError()
+                }
                 o.failed += 1
-                updateRow(f.name, .failed(error.localizedDescription))
+                updateRow(id, .failed(error.localizedDescription))
                 log("Error on \(f.name): \(error.localizedDescription)")
                 log("Stopping downloads after an error; the rest on the next sync")
                 break
             }
         }
-        transfer = nil
+        transferModel.value = nil
     }
 
-    private func publishProgress(name: String, received: Int, total: Int, index: Int, count: Int) {
-        transfer = TransferProgress(fileName: name,
-                                    receivedBytes: received,
-                                    totalBytes: total,
-                                    bytesPerSecond: rate.bytesPerSecond,
-                                    etaSeconds: rate.eta(remaining: total - received),
-                                    fileIndex: index,
-                                    fileCount: count)
-        updateRow(name, .downloading(min(1, Double(received) / Double(max(1, total)))))
+    /// Moves a completed `.part` over the pending file unless that recording's upload has begun. Reserved
+    /// first, so an upload cannot start between the check and the move.
+    private func commitDownload(part: URL, dest: URL, id: RecordingID, size: Int) async throws -> Bool {
+        if inventory.isActive(id) {
+            _ = await storage.remove(part)
+            return false
+        }
+        replacing.insert(id)
+        defer { replacing.remove(id) }
+        if let err = await storage.replace(dest, with: part) { throw err }
+        inventory.commit(id: id, url: dest, size: size)
+        return true
+    }
+
+    private func publishProgress(id: RecordingID, received: Int, total: Int, index: Int, count: Int) {
+        rate.add(bytes: received, at: Date().timeIntervalSinceReferenceDate)
+        transferModel.value = TransferProgress(fileName: id.name,
+                                               receivedBytes: received,
+                                               totalBytes: total,
+                                               bytesPerSecond: rate.bytesPerSecond,
+                                               etaSeconds: rate.eta(remaining: total - received),
+                                               fileIndex: index,
+                                               fileCount: count)
+        let pct = Fmt.percent(Double(received) / Double(max(1, total)))
+        if pct != lastRowPercent {
+            lastRowPercent = pct
+            updateRow(id, .downloading(min(1, Double(received) / Double(max(1, total)))))
+        }
     }
 
     // MARK: upload queue
 
     private func startUploads(_ uploader: Uploader) {
-        var cont: AsyncStream<URL>.Continuation? = nil
-        let stream = AsyncStream<URL> { c in
+        var cont: AsyncStream<RecordingID>.Continuation? = nil
+        let stream = AsyncStream<RecordingID> { c in
             cont = c
         }
         uploadCont = cont
-        queuedPaths = []
+        queuedIDs = []
         uploadTask = Task { [weak self] in
-            for await url in stream {
+            for await id in stream {
+                if Task.isCancelled { break }
                 guard let self = self else { return }
-                await self.processUpload(url, uploader: uploader)
+                await self.processUpload(id, uploader: uploader)
             }
         }
     }
 
-    private func enqueue(_ url: URL) {
-        guard let cont = uploadCont, !queuedPaths.contains(url.path) else { return }
-        queuedPaths.insert(url.path)
-        cont.yield(url)
+    private func enqueue(_ id: RecordingID) {
+        guard let cont = uploadCont, !queuedIDs.contains(id) else { return }
+        queuedIDs.insert(id)
+        cont.yield(id)
     }
 
-    private func finishUploads() async {
+    private func finishUploads(cancel: Bool) async {
         uploadCont?.finish()
         uploadCont = nil
+        if cancel { uploadTask?.cancel() }
         if let task = uploadTask {
             await task.value
         }
         uploadTask = nil
-        queuedPaths = []
+        queuedIDs = []
     }
 
-    private func processUpload(_ url: URL, uploader: Uploader) async {
-        let name = url.lastPathComponent
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+    private func processUpload(_ id: RecordingID, uploader: Uploader) async {
+        queuedIDs.remove(id)
         if uploadsAborted {
-            updateRow(name, .pendingUpload)
+            updateRow(id, .pendingUpload)
             return
         }
-        let size = fileSize(url) ?? 0
-        updateRow(name, .uploading)
+        guard !replacing.contains(id), let job = inventory.begin(id) else { return }
+        updateRow(id, .uploading)
         do {
-            let result = try await uploader.upload(fileURL: url, name: name, size: size)
+            let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size)
             switch result {
             case .stored, .exists:
-                try? FileManager.default.removeItem(at: url)
-                markUploaded(url)
-                updateRow(name, .uploaded)
+                receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size)
+                scheduleReceiptSave()
+                if inventory.complete(job) {
+                    if let err = await storage.remove(job.url) {
+                        inventory.commit(id: id, url: job.url, size: job.size)
+                        log("Couldn't delete the uploaded file \(id.name): \(err.localizedDescription)")
+                    }
+                } else {
+                    log("\(id.name) was uploaded, but a newer copy is pending and was kept")
+                }
+                updateRow(id, .uploaded)
                 uploadOK += 1
-                log("Uploaded \(name)")
-            case .conflict:
-                updateRow(name, .failed("conflict (409)"))
-                uploadFail += 1
-                log("Conflict on \(name) (409), file stays local")
+                log("Uploaded \(id.name)")
             case .unauthorized:
+                inventory.abandon(job)
                 uploadsAborted = true
                 serverStatus = .unauthorized
-                updateRow(name, .pendingUpload)
-                log("Upload of \(name): wrong server key (401)")
-            case .failed(let code):
-                updateRow(name, .failed("HTTP \(code)"))
+                updateRow(id, .pendingUpload)
+                log("Upload of \(id.name): wrong server key (401)")
+            default:
+                inventory.abandon(job)
+                let message = ResponseValidator.message(for: result) ?? "Upload failed"
+                if result == .forbidden { uploadsAborted = true }
+                updateRow(id, .failed(message))
                 uploadFail += 1
-                log("Upload of \(name) returned HTTP \(code)")
+                log("Upload of \(id.name): \(message); the file stays on this phone")
             }
         } catch {
-            uploadsAborted = true
-            serverStatus = .unreachable
-            updateRow(name, .pendingUpload)
-            log("Upload of \(name) failed: \(error.localizedDescription)")
+            inventory.abandon(job)
+            updateRow(id, .pendingUpload)
+            if !isCancellationError(error) {
+                uploadsAborted = true
+                serverStatus = .unreachable
+                log("Upload of \(id.name) failed: \(error.localizedDescription)")
+            }
         }
-        refreshPending()
+        publishPendingCount()
     }
 }

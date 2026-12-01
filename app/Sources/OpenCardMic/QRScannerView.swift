@@ -27,6 +27,9 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var configured = false
     private var delivered = false
+    private let captureQueue = DispatchQueue(label: "opencardmic.qr.capture")
+    private let stateLock = NSLock()
+    private var wantRunning = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -93,18 +96,28 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     }
 
     private func startSession() {
-        guard configured, !session.isRunning else { return }
-        let s = session
-        DispatchQueue.global(qos: .userInitiated).async {
-            s.startRunning()
-        }
+        setRunning(true)
     }
 
     private func stopSession() {
-        guard configured, session.isRunning else { return }
+        setRunning(false)
+    }
+
+    private func setRunning(_ run: Bool) {
+        stateLock.lock()
+        wantRunning = run
+        stateLock.unlock()
         let s = session
-        DispatchQueue.global(qos: .userInitiated).async {
-            s.stopRunning()
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let want = self.wantRunning
+            self.stateLock.unlock()
+            if want && !s.isRunning {
+                s.startRunning()
+            } else if !want && s.isRunning {
+                s.stopRunning()
+            }
         }
     }
 
