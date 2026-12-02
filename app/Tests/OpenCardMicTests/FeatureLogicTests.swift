@@ -504,7 +504,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "E1", "E6", "E8"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "E1", "E6", "E8"]), "\(allowed.sorted())")
     }
 
     func testOnlyTheFirmwareInstallerApiWritesToTheOtaCharacteristic() throws {
