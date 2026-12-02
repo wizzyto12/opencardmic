@@ -117,7 +117,8 @@ enum CardProtocol {
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
     // allowed only with scope `.firmware`, used by the installer API in CardSession alone: F6 <00|01|04> <16 MD5 bytes>,
-    // F6 02 and E6 <01|02|03>. Everything else stays forbidden.
+    // F6 02 and E6 <01|02|03>. The lock opcodes A5 <32-byte key>, A6 and A7 <32-byte HMAC> are allowed only with scope `.lock`, used by the unlock step in
+    // CardSession alone; A3 (read-only counters) is allowed with an empty payload. Everything else stays forbidden.
     @discardableResult
     static func validate(_ frame: [UInt8], scope: CommandScope = .read) throws -> [UInt8] {
         guard let op = frame.first else {
@@ -151,6 +152,14 @@ enum CardProtocol {
                 && ((payload.count == 17 && [0x00, 0x01, 0x04].contains(payload[0])) || payload == [0x02])
         case opOtaTrigger:
             ok = scope == .firmware && payload.count == 1 && [0x01, 0x02, 0x03].contains(payload[0])
+        case CardLock.opDiagnostics:
+            ok = payload.isEmpty
+        case CardLock.opProvision:
+            ok = scope == .lock && payload.count == CardLock.keyLength
+        case CardLock.opChallenge:
+            ok = scope == .lock && payload.isEmpty
+        case CardLock.opAuth:
+            ok = scope == .lock && payload.count == CardLock.macLength
         case opDelete:
             ok = scope == .cleanup && payload.count >= 2 && Int(payload[0]) == payload.count - 1
                 && RecordingFilename.isValid(String(decoding: payload.dropFirst(), as: UTF8.self))

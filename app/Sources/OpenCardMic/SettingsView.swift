@@ -269,7 +269,37 @@ struct SettingsView: View {
                 .disabled(diagnosticsDisabled)
             Button("Read record state") { controller.runDiagnostic(.readState) }
                 .disabled(diagnosticsDisabled)
+            Button("Read lock counters") { controller.runDiagnostic(.readLock) }
+                .disabled(diagnosticsDisabled)
+            if let d = controller.lockDiagnostics {
+                lockRow("Locked", d.locked ? "yes" : "no")
+                lockRow("Provisioned", d.provisioned ? "yes" : "no")
+                lockRow("Allowed", "\(d.allowed)")
+                lockRow("Would block", "\(d.wouldBlock)")
+                lockRow("Dropped", "\(d.dropped)")
+                lockRow("Total", "\(d.total)")
+                lockRow("Blocked run", "\(d.blockedRun)")
+            } else if let note = controller.lockDiagnosticsNote {
+                Text(note).font(.caption).foregroundColor(.secondary)
+            }
+            if controller.cardLock != .unlocked {
+                Button("Pair this device") { controller.pairDevice() }
+                    .disabled(controller.pairBusy || diagnosticsDisabled)
+            }
+            Text(CardLockStatus.ramNote)
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
+    }
+
+    private func lockRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value).foregroundColor(.secondary).monospacedDigit()
+        }
+        .font(.subheadline)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: version

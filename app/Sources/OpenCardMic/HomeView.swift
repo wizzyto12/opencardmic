@@ -8,6 +8,7 @@ struct HomeView: View {
 
     var body: some View {
         List {
+            lockSection
             firmwareSection
             bannerSection
             primarySection
@@ -18,6 +19,25 @@ struct HomeView: View {
             await controller.refreshServerListAndWait()
         })
         .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
+    }
+
+    @ViewBuilder
+    private var lockSection: some View {
+        if controller.selectedCard != nil, !controller.selectedReleased, controller.cardLock != .unlocked {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(CardLockStatus.lockedTitle, systemImage: "lock.fill")
+                        .font(.headline)
+                    Text(controller.cardLock == .provisionFailed ? CardLockStatus.provisionFailedMessage : CardLockStatus.lockedMessage)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Button(controller.pairBusy ? "Pairing…" : "Pair this device") { controller.pairDevice() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(controller.pairBusy || controller.running || controller.addPhase != nil)
+                }
+                .padding(.vertical, 4)
+            }
+        }
     }
 
     @ViewBuilder

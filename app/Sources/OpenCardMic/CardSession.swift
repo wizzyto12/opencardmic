@@ -29,6 +29,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// The last unsolicited record-state update (opcode 00) seen on this link.
     private(set) var lastRecordState: RecordStateReport?
     var onLinkLost: (@MainActor () -> Void)?
+    /// Set by the controller for the one connection that follows the user's "Pair this device" tap. The key is
+    /// generated only then; every other connection only uses a key that already exists.
+    var allowPairing = false
+    /// Called after every unlock step with the result (see CardLock.swift for the RAM-key note).
+    var onLockStatus: (@MainActor (CardLockStatus) -> Void)?
+    var keyStore: CardKeyStore = KeychainCardKeyStore()
     var onRestore: (@MainActor () -> Void)?
     var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
     var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
@@ -49,7 +55,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opList, CardProtocol.opFetch,
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
-                                                CardProtocol.opDelete, CardProtocol.opOtaPrepare]
+                                                CardProtocol.opDelete, CardProtocol.opOtaPrepare,
+                                                CardProtocol.opBattery, CardLock.opDiagnostics,
+                                                CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth]
     private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
 
@@ -314,6 +322,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                     throw SyncFailure("Timed out: disconnecting")
                 }
                 terminalError = nil
+                if error is CardLockFailure { throw error }
                 if i < attempts {
                     try await pause(1)
                 }
@@ -388,6 +397,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
 
         log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
+        try await unlockCard()
         // Firmware v19 answers 0B 01; v14 never does and ignores everything until E5 sets its clock.
         // So bind is best-effort, E5 always follows, and the 24 reply is the liveness check.
         freshHandshakeInfo = nil
@@ -411,6 +421,43 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             log("No 24 reply after \(ms()) ms")
             throw SyncFailure("Connected, but the device isn't responding to commands.")
         }
+    }
+
+    /// Runs before bind, the clock and every read: a locked card silently drops all of those. The stored key
+    /// lives in the Keychain; the card's copy lives in RAM only, so a rejected key after a restart is
+    /// re-provisioned here without the user noticing. A failure is a `CardLockFailure`, never a timeout.
+    private func unlockCard() async throws {
+        let pairing = allowPairing
+        allowPairing = false
+        var unlocker = CardUnlocker(transport: self, store: keyStore)
+        unlocker.log = { [weak self] in self?.log($0) }
+        let outcome = try await unlocker.unlock(allowPairing: pairing)
+        switch outcome {
+        case .unlocked(let path):
+            log("Card unlocked (\(path))")
+            onLockStatus?(.unlocked)
+        case .needsPairing:
+            log("Card is locked and there is no key yet")
+            onLockStatus?(.needsPairing)
+            throw CardLockFailure(status: .needsPairing)
+        case .provisionFailed:
+            log("Card is locked and didn't accept the key")
+            onLockStatus?(.provisionFailed)
+            throw CardLockFailure(status: .provisionFailed)
+        case .noResponse:
+            throw SyncFailure("Connected, but the device isn't responding to commands.")
+        }
+    }
+
+    /// A3 counters; nil when the firmware has no A3.
+    func lockDiagnostics() async throws -> CardLockDiagnostics? {
+        guard let payload = try await exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: 3) else {
+            return nil
+        }
+        guard let d = CardLockDiagnostics.parse(payload) else {
+            throw SyncFailure("Unexpected A3 reply: \(CardProtocol.hex(payload))")
+        }
+        return d
     }
 
     /// The 24 reply read at the end of the handshake, reusable once within a few seconds so callers
@@ -459,7 +506,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             if canNoResp { order.append(.withoutResponse) }
         }
         if order.isEmpty { throw SyncFailure("Characteristic 0003 doesn't support writes") }
-        log("-> \(CardProtocol.hex(frame))")
+        log("-> \(frame[0] == CardLock.opProvision ? "a5 <key hidden>" : CardProtocol.hex(frame))")
         for (i, writeType) in order.enumerated() {
             do {
                 let limit = p.maximumWriteValueLength(for: writeType)
@@ -933,5 +980,14 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let shown = bytes.count > 40 ? Array(bytes[0..<40]) : bytes
         log("<- \(CardProtocol.hex(shown))\(bytes.count > 40 ? " … (\(bytes.count) B)" : "")")
         deliver(op, payload)
+    }
+}
+
+extension CardSession: CardLockTransport {
+    func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+        drain(reply)
+        let lockOps: Set<UInt8> = [CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth]
+        try await send(frame, scope: lockOps.contains(frame[0]) ? .lock : .read)
+        return try await wait(reply, timeout: timeout)
     }
 }

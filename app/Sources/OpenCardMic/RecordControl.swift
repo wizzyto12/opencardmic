@@ -59,6 +59,7 @@ enum CommandScope: Equatable {
     case recording
     case cleanup
     case firmware
+    case lock
 }
 
 extension CardProtocol {

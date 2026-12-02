@@ -80,6 +80,11 @@ final class SyncController: ObservableObject {
     @Published var callSettings = CallRecordingSettings()
     @Published var cleanup = CleanupSettings()
     @Published var diagnosticBusy = false
+    /// Result of the last unlock step. `.unlocked` until a connection proves otherwise.
+    @Published var cardLock: CardLockStatus = .unlocked
+    @Published var pairBusy = false
+    @Published var lockDiagnostics: CardLockDiagnostics?
+    @Published var lockDiagnosticsNote: String?
     var callMachine = CallRecordingMachine()
     var callTracker = CallTracker()
     var callMeta = CallMetaStore()
@@ -182,6 +187,9 @@ final class SyncController: ObservableObject {
         })
         s.onLinkLost = { [weak self] in
             self?.linkLost()
+        }
+        s.onLockStatus = { [weak self] status in
+            self?.cardLock = status
         }
         s.onRestore = { [weak self] in
             self?.refreshFeatures()
@@ -380,7 +388,7 @@ final class SyncController: ObservableObject {
     }
 
     func autoSyncNow() {
-        guard autoSync, appPhase != .background, callMachine.app == nil else { return }
+        guard autoSync, appPhase != .background, callMachine.app == nil, cardLock == .unlocked else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
             && !FirmwarePolicy.syncPaused(firmwareStatus) {
             syncNow()

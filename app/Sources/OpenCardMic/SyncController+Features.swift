@@ -10,6 +10,7 @@ enum DiagnosticAction {
     case startTest
     case stop
     case readState
+    case readLock
 }
 
 extension SyncController {
@@ -170,7 +171,7 @@ extension SyncController {
 
     func startPersistentLoop() {
         guard persistentTask == nil, persistentWanted, !control.running, addTask == nil, !firmwareBusy,
-              bluetooth == .ready else { return }
+              bluetooth == .ready, cardLock == .unlocked, !pairBusy else { return }
         persistentSeq += 1
         let seq = persistentSeq
         persistentTask = Task { [weak self] in
@@ -215,6 +216,11 @@ extension SyncController {
                 evaluateCallSoon()
             } catch {
                 if Task.isCancelled || isCancellationError(error) { break }
+                if error is CardLockFailure {
+                    log("Device is locked; not retrying until the device is paired")
+                    await s.disconnect()
+                    break
+                }
                 failures += 1
                 log("Keeping the device connected failed: \(error.localizedDescription)")
                 await s.disconnect()
@@ -453,6 +459,14 @@ extension SyncController {
             case .readState:
                 let info = try await s.deviceInfo()
                 log("Diagnostics: record state \(RecordState(code: info.recState)), last update \(String(describing: s.lastRecordState))")
+            case .readLock:
+                if let d = try await s.lockDiagnostics() {
+                    lockDiagnostics = d
+                    lockDiagnosticsNote = nil
+                } else {
+                    lockDiagnostics = nil
+                    lockDiagnosticsNote = "This firmware didn't answer A3 (lock counters are test firmware only)."
+                }
             }
             if !persistentWanted { await s.disconnect() }
         } catch {
@@ -460,6 +474,38 @@ extension SyncController {
             await session.disconnect()
         }
         startPersistentLoop()
+    }
+
+    // MARK: pairing
+
+    /// "Pair this device": the only place a key is ever generated. Opens one connection with pairing allowed;
+    /// the unlock step creates the 32-byte key, stores it in the Keychain and provisions it with A5.
+    func pairDevice() {
+        guard !pairBusy, !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil,
+              let card = selectedCard, !selectedReleased else {
+            log("Pairing unavailable: needs an idle app and a device that isn't released")
+            return
+        }
+        pairBusy = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.pausePersistentLoop()
+            let s = self.session
+            do {
+                if s.isOpen { await s.disconnect() }
+                s.allowPairing = true
+                try await self.openLink(card, connectTimeout: 20, scan: false)
+                self.log("Device paired")
+                if !self.persistentWanted { await s.disconnect() }
+            } catch {
+                self.log("Pairing failed: \(error.localizedDescription)")
+                await s.disconnect()
+            }
+            s.allowPairing = false
+            self.pairBusy = false
+            self.startPersistentLoop()
+            if self.cardLock == .unlocked { self.autoSyncNow() }
+        }
     }
 
     // MARK: delete from device after backup
