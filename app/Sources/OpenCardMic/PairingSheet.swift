@@ -11,7 +11,7 @@ struct PairingSheet: View {
 
     var body: some View {
         content
-            .sheetStyle(height: 508)
+            .sheetStyle(height: SheetHeights.height(SheetHeights.pairing(for: controller.pairingPhase)))
             .onChange(of: controller.pairingPhase) { phase in
                 announce(phase)
             }

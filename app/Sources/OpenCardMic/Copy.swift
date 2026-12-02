@@ -31,13 +31,26 @@ enum Copy {
         static let downloading = "Downloading"
         static let installing = "Installing"
         static let installEstimate = "About 1 minute"
-        static let keepNear = "Keep your phone near the device"
+        static let keepOpenAndNear = "Keep the app open and your phone near the device."
+        static let screenStaysAwake = "Your screen will stay awake."
         static let restarting = "Restarting the device"
         static func updated(_ version: String) -> String { return "Updated to v\(version)" }
         static let failedTitle = "Update didn't finish"
         static func stillOn(_ version: String) -> String { return "Your device is still on v\(version)." }
         static let checking = "Checking the update"
         static let keepNearby = "Keep the device nearby."
+    }
+
+    enum DeviceInfo {
+        static let firmwareHeader = "Firmware"
+        static let version = "Version"
+        static let checkForUpdates = "Check for Updates"
+        static let checking = "Checking…"
+        static let upToDate = "Up to date"
+        static let updateAvailable = "Update available"
+        static let updateRequired = "Update required"
+        static let checkFailed = "Couldn't check for updates."
+        static let tryAgain = "Try again"
     }
 
     enum Link {
@@ -48,7 +61,7 @@ enum Copy {
     }
 
     enum Calls {
-        static let settingsFooterOn = "Automatically starts and stops call recording for calls from any app. Keeps the app running in the background and uses noticeably more battery."
+        static let settingsFooter = "Starts and stops recording for calls from any app. Uses noticeably more battery."
         static let closedTitle = "Call recording is off"
         static let closedBody = "OpenCardMic was closed. Open it to keep recording calls."
     }

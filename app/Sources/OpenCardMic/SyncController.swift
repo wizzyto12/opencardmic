@@ -77,6 +77,8 @@ final class SyncController: ObservableObject {
     }
     @Published var firmwareAttention = false
     @Published var firmwareChecking = false
+    /// The last server check failed: Device Info says so instead of claiming "Up to date".
+    @Published var firmwareCheckFailed = false
     let firmwareModel = FirmwareUpdateModel()
     let firmwareInstaller = FirmwareInstaller()
     var firmwareTask: Task<Void, Never>?

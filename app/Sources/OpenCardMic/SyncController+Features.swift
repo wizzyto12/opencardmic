@@ -46,6 +46,8 @@ extension SyncController {
     func setCallEnabled(_ value: Bool) {
         callSettings.enabled = value
         defaults.set(value, forKey: "call.enabled")
+        // Off stops the automatic/background capability together and removes any pending closure reminder.
+        if !value { clearAppClosedWarning() }
         // The app-closed warning needs the permission as much as the start/end notices do.
         if value { Notifier.requestPermission() }
         refreshFeatures()

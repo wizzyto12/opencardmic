@@ -19,7 +19,7 @@ enum Notifier {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        // A quiet, ordinary notification: not time-sensitive, no sound.
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         let done = DispatchSemaphore(value: 0)
         UNUserNotificationCenter.current().add(request) { _ in done.signal() }

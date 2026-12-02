@@ -21,6 +21,24 @@ struct FirmwareUpdateSheet: View {
         return false
     }
 
+    private var heightKind: SheetHeights.Update {
+        switch model.state {
+        case .ready:
+            if let release = controller.firmwareStatus.release,
+               controller.firmwareSlot(release).text != nil { return .blocked }
+            return .available
+        case .running(let p):
+            switch p.phase {
+            case .downloading: return .downloading
+            case .installing: return .installing
+            case .restarting: return .restartingOrUpdated
+            }
+        case .done: return .restartingOrUpdated
+        case .failed, .verifying: return .failed
+        case .pairing: return .pairing
+        }
+    }
+
     private var versionText: String? {
         guard let release = controller.firmwareStatus.release else { return nil }
         guard let current = controller.firmwareVersion else { return "v\(release.version)" }
@@ -29,7 +47,7 @@ struct FirmwareUpdateSheet: View {
 
     var body: some View {
         content
-            .sheetStyle(height: 560, dismissable: !isRunning)
+            .sheetStyle(height: SheetHeights.height(heightKind), dismissable: !isRunning)
             .onAppear { controller.firmwareScreenOpened() }
             .onDisappear { controller.firmwareScreenClosed() }
             .task {
@@ -140,12 +158,14 @@ struct FirmwareUpdateSheet: View {
                 bar(progress, label: "Downloading", measured: true)
             case .installing:
                 SheetTitle(text: "Installing")
-                Text("About 1 minute").font(.footnote).foregroundColor(.secondary)
-                bar(progress, label: "Installing", measured: measured)
-                Text("Keep your phone near the device")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
+                bar(progress, label: "Installing", measured: measured, estimate: Copy.Update.installEstimate)
+                VStack(spacing: 4) {
+                    Text(Copy.Update.keepOpenAndNear)
+                    Text(Copy.Update.screenStaysAwake)
+                }
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
             }
         }, actions: {
             // The slot keeps its height when Cancel goes away, so nothing above it moves.
@@ -161,17 +181,21 @@ struct FirmwareUpdateSheet: View {
     }
 
     @ViewBuilder
-    private func bar(_ progress: FirmwareProgress, label: String, measured: Bool) -> some View {
+    private func bar(_ progress: FirmwareProgress, label: String, measured: Bool, estimate: String? = nil) -> some View {
         VStack(spacing: 8) {
             if measured {
                 ProgressView(value: min(1, max(0, progress.fraction.isFinite ? progress.fraction : 0)))
                     .tint(.blue)
                     .accessibilityLabel(label)
                     .accessibilityValue("\(progress.percent) percent")
-                Text("\(progress.percent)%")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundColor(.secondary)
-                    .accessibilityHidden(true)
+                HStack {
+                    if let estimate = estimate { Text(estimate) }
+                    Spacer(minLength: 8)
+                    Text("\(progress.percent)%").monospacedDigit()
+                }
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
             } else {
                 // Verification has no measured progress: a full bar would read as "done".
                 ProgressView()

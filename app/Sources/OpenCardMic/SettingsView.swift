@@ -122,9 +122,7 @@ struct SettingsView: View {
         } header: {
             Text("Calls")
         } footer: {
-            Text(controller.callSettings.enabled
-                 ? Copy.Calls.settingsFooterOn
-                 : "When on, the device records phone calls and the app downloads them afterwards.")
+            Text(Copy.Calls.settingsFooter)
         }
     }
 
@@ -439,45 +437,53 @@ struct DeviceInfoView: View {
         }
     }
 
+    /// Firmware section: the installed version, then one full-width action that follows the check.
     @ViewBuilder
-    private func firmwareStatusLine(_ card: PairedCard) -> some View {
-        if card.serial == controller.selectedSerial {
+    private func firmwareSection(_ card: PairedCard, meta: CardMeta?) -> some View {
+        let version = shownFirmware(card, meta: meta)
+        let selected = card.serial == controller.selectedSerial
+        if version != nil || selected {
+            Section {
+                LabeledContent(Copy.DeviceInfo.version) { Text(version ?? "—") }
+                if selected { firmwareAction }
+            } header: {
+                Text(Copy.DeviceInfo.firmwareHeader)
+            } footer: {
+                if selected, !controller.firmwareChecking, !controller.firmwareCheckFailed,
+                   controller.firmwareStatus == .upToDate {
+                    Text(Copy.DeviceInfo.upToDate)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var firmwareAction: some View {
+        if controller.firmwareChecking {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text(Copy.DeviceInfo.checking).foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .accessibilityElement(children: .combine)
+        } else if controller.firmwareCheckFailed {
+            VStack(spacing: 4) {
+                Text(Copy.DeviceInfo.checkFailed).font(.subheadline).foregroundColor(.secondary)
+                Button(Copy.DeviceInfo.tryAgain) { controller.checkFirmware(.explicit) }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+        } else {
             switch controller.firmwareStatus {
             case .available, .required:
                 Button { openFirmware() } label: {
-                    HStack(spacing: 4) {
-                        Text("Update")
-                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                    }
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    Text(controller.firmwareStatus.isRequired ? Copy.DeviceInfo.updateRequired : Copy.DeviceInfo.updateAvailable)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .buttonStyle(.borderless)
                 .accessibilityHint("Opens Device Update")
-            case .upToDate:
-                VStack(alignment: .trailing, spacing: 2) {
-                    if controller.firmwareChecking {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Checking for updates…")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .frame(minHeight: 44)
-                        .accessibilityElement(children: .combine)
-                    } else {
-                        Text("Up to date")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        Button("Check for Updates") { controller.checkFirmware(.explicit) }
-                            .font(.subheadline)
-                            .buttonStyle(.borderless)
-                            .frame(minHeight: 44)
-                    }
+            default:
+                Button { controller.checkFirmware(.explicit) } label: {
+                    Text(Copy.DeviceInfo.checkForUpdates).frame(maxWidth: .infinity, minHeight: 44)
                 }
-            case .unknown:
-                EmptyView()
             }
         }
     }
@@ -499,14 +505,6 @@ struct DeviceInfoView: View {
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
                 }
-                if let firmware = shownFirmware(card, meta: meta) {
-                    LabeledContent("Firmware") {
-                        VStack(alignment: .trailing, spacing: 4) {
-                            Text(firmware)
-                            firmwareStatusLine(card)
-                        }
-                    }
-                }
                 if let battery = meta?.battery {
                     LabeledContent("Battery") {
                         Text("\(battery)% last seen")
@@ -514,6 +512,7 @@ struct DeviceInfoView: View {
                     }
                 }
             }
+            firmwareSection(card, meta: meta)
             if meta?.storage != nil || (meta?.cleanupDeleted ?? 0) > 0 {
                 storageSection(meta?.storage, deleted: meta?.cleanupDeleted ?? 0)
             }

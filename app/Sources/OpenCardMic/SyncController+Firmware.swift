@@ -92,6 +92,7 @@ extension SyncController {
         guard FirmwarePolicy.shouldCheck(lastAttempt: attempt, now: Date(), trigger: otherServer ? .explicit : trigger) else { return }
         let serial = card.serial
         firmwareChecking = true
+        firmwareCheckFailed = false
         defaults.set(Date(), forKey: attemptKey(serial))
         firmwareCheckTask = Task { [weak self] in
             do {
@@ -102,6 +103,7 @@ extension SyncController {
                     self.defaults.set(serverKey, forKey: self.releaseServerKey(serial))
                     self.defaults.set(serverKey, forKey: self.checkedServerKey(serial))
                     self.defaults.set(true, forKey: self.checkOKKey(serial))
+                    self.firmwareCheckFailed = false
                     self.updateFirmwareStatus()
                     self.log("Firmware check: device \(version), server offers \(release.map { $0.version.description } ?? "nothing") → \(String(describing: self.firmwareStatus))")
                 }
@@ -110,6 +112,7 @@ extension SyncController {
                     self?.log("Firmware check failed: \(error.localizedDescription)")
                     if let me = self, me.currentServerKey == serverKey {
                         me.defaults.set(false, forKey: me.checkOKKey(serial))
+                        me.firmwareCheckFailed = true
                         me.defaults.set(serverKey, forKey: me.checkedServerKey(serial))
                         me.updateFirmwareStatus()
                     }

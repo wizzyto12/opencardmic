@@ -54,8 +54,9 @@ struct SheetStyle: ViewModifier {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     func body(content: Content) -> some View {
+        // One selected content-sized detent per state; larger text sizes use the full sheet so nothing is clipped.
         let styled = content
-            .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(height), .large])
+            .presentationDetents(typeSize >= .xxxLarge ? [.large] : [.height(height), .large])
             .presentationDragIndicator(dismissable ? .visible : .hidden)
             .interactiveDismissDisabled(!dismissable)
         if #available(iOS 16.4, *) {
@@ -67,7 +68,7 @@ struct SheetStyle: ViewModifier {
 }
 
 extension View {
-    /// `height` is the default content height (508 pairing, 560 update); larger Dynamic Type sizes use the full sheet.
+    /// `height` comes from `SheetHeights` (reference 390 x 844 screen); the detent change animates 0.35 s ease-in-out.
     func sheetStyle(height: CGFloat, dismissable: Bool = true) -> some View {
         modifier(SheetStyle(height: height, dismissable: dismissable))
     }
@@ -122,7 +123,7 @@ struct ResultStep: View {
                     Text(name).font(.footnote).foregroundColor(.secondary)
                 }
                 if showDots {
-                    PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses)
+                    PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses, confirmed: true)
                 }
                 switch kind {
                 case .success:
@@ -168,32 +169,106 @@ struct SheetCaption: View {
 }
 
 /// Five dots, filled from the device-reported presses. One accessibility element, individual dots hidden.
+/// Motion follows the spec: each new press fills blue (0.30 s) with a soft 1.10 swell; once all five are in and have
+/// settled, the dots sweep to green left to right; Reduce Motion drops the scale and the stagger.
 struct PressDots: View {
     var filled: Int
     var presses: Int?
+    /// Five presses are in and the device is being authenticated or already paired: the dots may turn green.
+    var confirmed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scales: [CGFloat] = Array(repeating: 1, count: PairingFlow.requiredPresses)
+    @State private var seenFilled = 0
+    @State private var green = false
 
     var body: some View {
         HStack(spacing: 14) {
             ForEach(0..<PairingFlow.requiredPresses, id: \.self) { i in
-                // Each dot pops in with a short spring when the device reports its press. Reduce Motion: plain fade.
                 ZStack {
                     Circle()
-                        .stroke(i < filled ? Color.blue : Color.secondary, lineWidth: 1.5)
+                        .stroke(color(i), lineWidth: 1.5)
                     Circle()
-                        .fill(Color.blue)
-                        .scaleEffect(i < filled || reduceMotion ? 1 : 0.2)
+                        .fill(color(i))
                         .opacity(i < filled ? 1 : 0)
                 }
                 .frame(width: 14, height: 14)
-                .animation(reduceMotion ? .easeOut(duration: 0.1) : .spring(response: 0.3, dampingFraction: 0.5),
+                .scaleEffect(scales[i])
+                .animation(reduceMotion ? .easeInOut(duration: PairingMotion.reducedFade) : .easeInOut(duration: PairingMotion.fillDuration),
                            value: i < filled)
+                .animation(reduceMotion ? .easeInOut(duration: PairingMotion.reducedFade)
+                                        : .easeInOut(duration: PairingMotion.sweepDuration)
+                                            .delay(PairingMotion.sweepDelay(index: i, reduceMotion: false)),
+                           value: green)
                 .accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Device button presses")
         .accessibilityValue(PairingFlow.progressValue(presses) ?? "Waiting for device")
+        .onAppear {
+            seenFilled = filled
+            if confirmed && filled >= PairingFlow.requiredPresses { green = true }
+        }
+        .onChange(of: filled) { value in pressed(to: value) }
+        .onChange(of: confirmed) { value in settleToGreen(value) }
+    }
+
+    private func color(_ i: Int) -> Color {
+        if i < filled { return green ? .green : .blue }
+        return .secondary
+    }
+
+    /// Only dots that are new swell; polling that repeats the same count animates nothing.
+    private func pressed(to value: Int) {
+        defer { seenFilled = value }
+        guard value > seenFilled, !reduceMotion else { return }
+        for i in seenFilled..<min(value, PairingFlow.requiredPresses) {
+            withAnimation(.spring(response: PairingMotion.popSpringResponse, dampingFraction: PairingMotion.popSpringDamping,
+                                  blendDuration: PairingMotion.popSpringBlend)) {
+                scales[i] = CGFloat(PairingMotion.popScale)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + PairingMotion.popReleaseDelay) {
+                withAnimation(.spring(response: PairingMotion.popSpringResponse, dampingFraction: PairingMotion.popSpringDamping,
+                                      blendDuration: PairingMotion.popSpringBlend)) {
+                    scales[i] = 1
+                }
+            }
+        }
+        if confirmed && value >= PairingFlow.requiredPresses { settleToGreen(true) }
+    }
+
+    private func settleToGreen(_ on: Bool) {
+        guard on, filled >= PairingFlow.requiredPresses else {
+            if !on { green = false }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PairingMotion.settleAfterFifth) {
+            if confirmed { green = true }
+        }
+    }
+}
+
+/// The success mark: opacity 0 to 1 and scale 0.96 to 1, ease-in-out 0.36 s, after the all-green hold. Reduce Motion:
+/// a 0.20 s opacity fade only. It is only ever created after real success.
+struct CheckmarkPop: View {
+    var delay: Double = PairingMotion.timeline(reduceMotion: false).checkmarkStart - PairingMotion.settleAfterFifth
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown = false
+
+    var body: some View {
+        Image(systemName: "checkmark.circle")
+            .font(.system(size: 44))
+            .foregroundColor(.green)
+            .opacity(shown ? 1 : 0)
+            .scaleEffect(shown || reduceMotion ? 1 : CGFloat(PairingMotion.checkmarkStartScale))
+            .accessibilityHidden(true)
+            .onAppear {
+                let wait = reduceMotion ? 0 : delay
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                    withAnimation(reduceMotion ? .easeInOut(duration: PairingMotion.reducedFade)
+                                               : .easeInOut(duration: PairingMotion.checkmarkDuration)) { shown = true }
+                }
+            }
     }
 }
 
@@ -225,7 +300,7 @@ struct PairingProgressStep: View {
                     SheetTitle(text: Copy.Pairing.pressTitle)
                     SheetCaption(text: Copy.Pairing.pressCaption)
                 }
-                PressDots(filled: PairingFlow.filledDots(phase), presses: presses)
+                PressDots(filled: PairingFlow.filledDots(phase), presses: presses, confirmed: phase == .authenticating)
                     .padding(.top, 6)
                 if phase == .authenticating {
                     HStack(spacing: 8) {
@@ -242,27 +317,5 @@ struct PairingProgressStep: View {
         }, actions: {
             SecondaryActionButton(title: Copy.Pairing.cancel, action: onCancel)
         })
-    }
-}
-
-/// The success checkmark: scales in with a spring; Reduce Motion shows it at once.
-struct CheckmarkPop: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var shown = false
-
-    var body: some View {
-        Image(systemName: "checkmark.circle")
-            .font(.system(size: 44))
-            .foregroundColor(.green)
-            .scaleEffect(shown || reduceMotion ? 1 : 0.3)
-            .opacity(shown || reduceMotion ? 1 : 0)
-            .accessibilityHidden(true)
-            .onAppear {
-                if reduceMotion {
-                    shown = true
-                } else {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.5)) { shown = true }
-                }
-            }
     }
 }
