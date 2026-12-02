@@ -260,7 +260,7 @@ final class CardLockTests: XCTestCase {
         let r = try await unlocker(card, store).unlock()
         XCTAssertEqual(r, .unlocked(.notLocked))
         XCTAssertNil(store.key)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x24], "A3, then 24 to tell a plain card from a locked one")
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24], "A3, bind and clock, then 24")
     }
 
     func testTotallySilentCardIsNoResponseNotLockedAndNotStock() async throws {
@@ -327,7 +327,7 @@ final class CardLockTests: XCTestCase {
         card.locked = false
         let result = try await handshake(card, MemoryKeyStore()).run()
         guard case .ready = result else { return XCTFail("\(result)") }
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x24, 0x0B, 0xE5, 0x24])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24, 0x0B, 0xE5, 0x24])
     }
 
     func testNeedsPairingAfterFirmwareRestartIsNotAFailure() {
@@ -515,6 +515,40 @@ final class CardLockTests: XCTestCase {
         let r2 = try await u2.unlock()
         XCTAssertEqual(r2, .noResponse)
         XCTAssertTrue(learned2.isEmpty, "nothing is remembered from silence")
+    }
+
+    /// A stock card whose clock is unset ignores every command, 24 included, until E5 arrives. It also ignores A3.
+    private final class UnsetClockStockCard: CardLockTransport {
+        var clockSet = false
+        var sent: [[UInt8]] = []
+        func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+            sent.append(frame)
+            switch frame[0] {
+            case 0xE5: clockSet = true; return nil
+            case 0x24: return clockSet ? [0, 0, 0, 0x21, 0, 2, 4] + Array("v14.0.0".utf8) : nil
+            default: return nil
+            }
+        }
+    }
+
+    func testStockCardWithUnsetClockAnswers24OnlyAfterTheClockIsSent() async throws {
+        let card = UnsetClockStockCard()
+        var learned: [LockKnowledge] = []
+        var u = CardUnlocker(transport: card, store: MemoryKeyStore())
+        u.onKnowledge = { learned.append($0) }
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .unlocked(.notLocked), "recognised as a plain card, not 'can't reach'")
+        XCTAssertEqual(learned, [.stock])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24], "bind and clock come before the 24 probe")
+        XCTAssertEqual(card.sent[1], [0x0B, 0x01])
+    }
+
+    func testLockedDeviceDropsBindAndClockHarmlessly() async throws {
+        let card = FakeCard(); card.noA3 = true; card.locked = true
+        var u = unlocker(card, MemoryKeyStore())
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .noResponse)
+        XCTAssertFalse(card.sent.contains { $0[0] == 0xA5 }, "no key or pairing frame is ever sent from the probe")
     }
 
     func testKnownStockDeviceStillAsksA3SoAFirmwareUpgradeIsNoticed() async throws {

@@ -216,6 +216,8 @@ enum LinkTimeouts {
     static let a3LockCapable: Double = 10
     static let a3Unknown: Double = 5
     static let a3Stock: Double = 2
+    /// For frames sent only for their effect (bind, clock): the answer, if any, is not needed.
+    static let noReplyWait: Double = 0.3
     /// Total time a lock-capable device that stays silent is reconnected and retried before "Can't reach the device".
     static let silentRetryBudget: TimeInterval = 30
 }
@@ -271,7 +273,12 @@ struct CardUnlocker {
                 return .unlocked(.notLocked)
             case .unknown:
                 // Silence alone proves nothing: a stock device answers 24, a locked one drops it.
-                log("A3 got no reply: asking 24 to tell a plain card from a locked one")
+                log("A3 got no reply: bind + clock, then 24 to tell a plain card from a locked one")
+                // A stock card with an unset clock answers nothing until it has the time (what the old handshake does
+                // first). A locked device drops both frames without harm. No reply is expected, so no real wait.
+                _ = try await transport.exchange(CardProtocol.encodeBind(), reply: CardProtocol.opBind, timeout: LinkTimeouts.noReplyWait)
+                _ = try await transport.exchange(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: now(), timeZone: .current)),
+                                                 reply: CardProtocol.opRtc, timeout: LinkTimeouts.noReplyWait)
                 if try await transport.exchange(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo), reply: CardProtocol.opDeviceInfo,
                                                 timeout: LinkTimeouts.a3Unknown) != nil {
                     log("24 answered but A3 did not: a plain card without a lock")
