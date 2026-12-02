@@ -17,6 +17,57 @@ final class CallMetadataTests: XCTestCase {
         XCTAssertNil(t.current)
     }
 
+    func testIncomingAnsweredWhileRinging() {
+        var t = CallTracker()
+        _ = t.observe([CountedCall(id: "a", outgoing: false)], now: t0)
+        XCTAssertEqual(t.current?.answered, false)
+        _ = t.observe([CountedCall(id: "a", outgoing: false, connected: true)], now: t0.addingTimeInterval(5))
+        let done = t.observe([], now: t0.addingTimeInterval(60))
+        XCTAssertEqual(done?.answered, true)
+    }
+
+    func testConnectedOnlyDeliveredAtTheEnd() {
+        var t = CallTracker()
+        _ = t.observe([CountedCall(id: "a", outgoing: false)], now: t0)
+        let done = t.observe([], connectedSignal: true, now: t0.addingTimeInterval(43))
+        XCTAssertEqual(done?.answered, true)
+    }
+
+    func testMissedAndDeclinedIncomingStayUnanswered() {
+        var t = CallTracker()
+        _ = t.observe([CountedCall(id: "a", outgoing: false)], now: t0)
+        let done = t.observe([], now: t0.addingTimeInterval(20))
+        XCTAssertEqual(done?.answered, false)
+        XCTAssertEqual(done?.direction, .incoming)
+    }
+
+    func testOutgoingNeverConnectedIsAnswered() {
+        var t = CallTracker()
+        _ = t.observe([CountedCall(id: "o", outgoing: true)], now: t0)
+        XCTAssertEqual(t.current?.answered, true)
+        XCTAssertEqual(t.observe([], now: t0.addingTimeInterval(9))?.answered, true)
+    }
+
+    func testMissedThenAnsweredOverlapIsAnswered() {
+        var t = CallTracker()
+        _ = t.observe([CountedCall(id: "a", outgoing: false)], now: t0)
+        _ = t.observe([CountedCall(id: "a", outgoing: false), CountedCall(id: "b", outgoing: false)], now: t0.addingTimeInterval(5))
+        _ = t.observe([CountedCall(id: "b", outgoing: false, connected: true)], now: t0.addingTimeInterval(10))
+        XCTAssertEqual(t.observe([], now: t0.addingTimeInterval(30))?.answered, true)
+    }
+
+    func testOldPersistedInfoDecodesAsAnswered() throws {
+        let json = #"{"direction":"incoming","callStartedAt":0,"calls":1}"#
+        let info = try JSONDecoder().decode(CallInfo.self, from: Data(json.utf8))
+        XCTAssertTrue(info.answered)
+        XCTAssertNil(info.callEndedAt)
+    }
+
+    func testHeaderOmitsAnsweredAndStaysV1() throws {
+        let info = CallInfo(direction: .incoming, callStartedAt: t0, callEndedAt: t0.addingTimeInterval(5), calls: 1, answered: false)
+        XCTAssertFalse(try XCTUnwrap(info.headerValue()).contains("answered"))
+    }
+
     func testOutgoingCallCountsFromDialing() {
         var t = CallTracker()
         _ = t.observe([CountedCall(id: "o", outgoing: true)], now: t0)

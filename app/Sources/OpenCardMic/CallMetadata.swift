@@ -12,6 +12,8 @@ struct CallInfo: Codable, Equatable {
     var callStartedAt: Date
     var callEndedAt: Date?
     var calls: Int = 1
+    /// In-app only (not sent to the server): false for an incoming call that was never answered.
+    var answered: Bool = true
 
     var durationSec: Int? {
         guard let end = callEndedAt else { return nil }
@@ -44,9 +46,25 @@ struct CallInfo: Codable, Equatable {
     }
 }
 
+extension CallInfo {
+    private enum CodingKeys: String, CodingKey {
+        case direction, callStartedAt, callEndedAt, calls, answered
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        direction = try c.decode(CallDirection.self, forKey: .direction)
+        callStartedAt = try c.decode(Date.self, forKey: .callStartedAt)
+        callEndedAt = try c.decodeIfPresent(Date.self, forKey: .callEndedAt)
+        calls = try c.decodeIfPresent(Int.self, forKey: .calls) ?? 1
+        answered = try c.decodeIfPresent(Bool.self, forKey: .answered) ?? true
+    }
+}
+
 struct CountedCall: Equatable {
     let id: String
     let outgoing: Bool
+    var connected: Bool = false
 }
 
 /// Follows the counted calls and turns each stretch with at least one into a `CallInfo`.
@@ -64,8 +82,12 @@ struct CallTracker {
     }
 
     /// Returns the episode that just ended (the counted calls dropped to none), if any.
-    mutating func observe(_ counted: [CountedCall], now: Date) -> CallInfo? {
+    /// `connectedSignal`: a call was reported connected, even if it is no longer in `counted` (it may only
+    /// be delivered together with its end). Outgoing calls always count as answered: VoIP apps never report it.
+    mutating func observe(_ counted: [CountedCall], connectedSignal: Bool = false, now: Date) -> CallInfo? {
         let ids = Set(counted.map { $0.id })
+        let answeredNow = connectedSignal || counted.contains { $0.connected || $0.outgoing }
+        if answeredNow { current?.answered = true }
         if counted.isEmpty {
             seen = []
             adopting = false
@@ -76,7 +98,7 @@ struct CallTracker {
         }
         if current == nil {
             current = CallInfo(direction: counted[0].outgoing ? .outgoing : .incoming, callStartedAt: now,
-                               callEndedAt: nil, calls: counted.count)
+                               callEndedAt: nil, calls: counted.count, answered: answeredNow)
             seen = ids
             return nil
         }

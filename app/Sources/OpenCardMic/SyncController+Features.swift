@@ -1,5 +1,6 @@
 import Foundation
 import CoreBluetooth
+import UIKit
 
 // Call recording, persistent connection, Diagnostics and delete-after-backup. All decisions live in the
 // Foundation-only types (CallRecordingMachine, CleanupPolicy, RecordControl); this file only wires them to
@@ -87,7 +88,9 @@ extension SyncController {
 
     /// Feeds the counted calls to the tracker and keeps the app-started recording's call info current.
     func trackCalls() {
-        let ended = callTracker.observe(callMonitor.countedCalls, now: Date())
+        let counted = callMonitor.countedCalls
+        let ended = callTracker.observe(counted, connectedSignal: callMonitor.connectedSeen, now: Date())
+        if counted.isEmpty { callMonitor.clearConnectedSeen() }
         let before = callMachine.app?.call
         callMachine.attachCall(ended ?? callTracker.current)
         if callMachine.app?.call != before { saveCallApp() }
@@ -259,6 +262,25 @@ extension SyncController {
 
     // MARK: call recording
 
+    /// Keeps the app running long enough for the BLE start/stop command when a call interrupts the app.
+    @MainActor
+    final class CallBackgroundTask {
+        private var id = UIBackgroundTaskIdentifier.invalid
+
+        func begin() {
+            guard id == .invalid else { return }
+            id = UIApplication.shared.beginBackgroundTask(withName: "opencardmic.call") { [weak self] in
+                Task { @MainActor in self?.end() }
+            }
+        }
+
+        func end() {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+    }
+
     func evaluateCallSoon() {
         callDirty = true
         guard callTask == nil else { return }
@@ -294,6 +316,9 @@ extension SyncController {
             return
         }
         if diagnosticBusy || addTask != nil { return }
+        let bgTask = CallBackgroundTask()
+        bgTask.begin()
+        defer { bgTask.end() }
         let plan = CallPreemptionPolicy.plan(enabled: settings.enabled, released: released, activeCalls: calls,
                                              appRecording: callMachine.app != nil, runActive: control.running,
                                              stopping: control.stopState == .stopping)
@@ -345,13 +370,24 @@ extension SyncController {
                 let verdict = try await s.stopRecording()
                 if verdict == .stopped {
                     trackCalls()
-                    archiveCall(callMachine.app)
+                    let finished = callMachine.app
+                    var deleted = false
+                    if MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename),
+                       let raw = finished?.filename {
+                        let name = (raw as NSString).lastPathComponent
+                        deleted = (try? await s.deleteFile(name: name)) ?? false
+                        log(deleted ? "Missed call: deleted the ringing recording \(name)"
+                                    : "Missed call: could not delete the ringing recording \(name); it will sync normally")
+                    }
+                    if !deleted { archiveCall(finished) }
                     callMachine.finished()
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording stopped")
-                    if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-                    syncAfter = true
+                    if !deleted {
+                        if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
+                        syncAfter = true
+                    }
                     callDirty = true
                 } else {
                     log("Call recording: the stop was not confirmed (\(verdict)); will retry on the next wake")

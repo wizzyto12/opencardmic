@@ -329,10 +329,31 @@ final class CallCountingTests: XCTestCase {
         XCTAssertFalse(CallCounting.counts(outgoing: true, connected: false, ended: true))
     }
 
-    func testIncomingCountsOnlyWhenAnswered() {
-        XCTAssertFalse(CallCounting.counts(outgoing: false, connected: false, ended: false))
+    func testIncomingCountsFromRinging() {
+        XCTAssertTrue(CallCounting.counts(outgoing: false, connected: false, ended: false))
         XCTAssertTrue(CallCounting.counts(outgoing: false, connected: true, ended: false))
         XCTAssertFalse(CallCounting.counts(outgoing: false, connected: true, ended: true))
+        XCTAssertFalse(CallCounting.counts(outgoing: false, connected: false, ended: true))
+    }
+
+    func testMissedCallDecision() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let end = t0.addingTimeInterval(20)
+        let missed = CallInfo(direction: .incoming, callStartedAt: t0, callEndedAt: end, calls: 1, answered: false)
+        XCTAssertTrue(MissedCallPolicy.shouldDelete(missed, filename: "20261202111102.asr"))
+        XCTAssertTrue(MissedCallPolicy.shouldDelete(missed, filename: "/dir/20261202111102.asr"))
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(missed, filename: nil))
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(missed, filename: ""))
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(nil, filename: "a.asr"))
+        var answered = missed
+        answered.answered = true
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(answered, filename: "a.asr"))
+        var ongoing = missed
+        ongoing.callEndedAt = nil
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(ongoing, filename: "a.asr"))
+        var outgoing = missed
+        outgoing.direction = .outgoing
+        XCTAssertFalse(MissedCallPolicy.shouldDelete(outgoing, filename: "a.asr"))
     }
 }
 

@@ -66,12 +66,20 @@ enum CallAction: Equatable {
     case forget
 }
 
-/// Outgoing calls count from dialing because VoIP apps such as WhatsApp and Viber may never mark
-/// an outgoing call as connected in CallKit. Incoming calls count only once answered.
+/// Every call that has not ended counts from its first event, ringing included: while an incoming call
+/// rings iOS interrupts the keep-alive audio and suspends the app, so waiting for "connected" is too late.
 enum CallCounting {
     static func counts(outgoing: Bool, connected: Bool, ended: Bool) -> Bool {
-        if ended { return false }
-        return connected || outgoing
+        return !ended
+    }
+}
+
+/// A recording started for an incoming call that nobody answered is deleted from the device again.
+enum MissedCallPolicy {
+    static func shouldDelete(_ info: CallInfo?, filename: String?) -> Bool {
+        guard let info = info, info.callEndedAt != nil, !info.answered, info.direction == .incoming else { return false }
+        guard let raw = filename else { return false }
+        return !(raw as NSString).lastPathComponent.isEmpty
     }
 }
 
