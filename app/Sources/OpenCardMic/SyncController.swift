@@ -40,6 +40,12 @@ final class SyncController: ObservableObject {
         didSet {
             updateFirmwareStatus()
             scheduleListRebuild()
+            if oldValue != selectedSerial {
+                // The lock belongs to the device that reported it; another device starts unlocked until it says otherwise.
+                if pairBusy { cancelPairing() }
+                pairingPresented = false
+                cardLock = .unlocked
+            }
         }
     }
     @Published var cardMeta: [String: CardMeta]
@@ -67,6 +73,7 @@ final class SyncController: ObservableObject {
     @Published var firmwareStatus: FirmwareStatus = .unknown
     @Published var firmwareBusy = false
     @Published var firmwareAttention = false
+    @Published var firmwareChecking = false
     let firmwareModel = FirmwareUpdateModel()
     let firmwareInstaller = FirmwareInstaller()
     var firmwareTask: Task<Void, Never>?
@@ -81,13 +88,16 @@ final class SyncController: ObservableObject {
     @Published var cleanup = CleanupSettings()
     @Published var diagnosticBusy = false
     /// Result of the last unlock step. `.unlocked` until a connection proves otherwise.
-    @Published var cardLock: CardLockStatus = .unlocked
+    @Published var cardLock: CardLockStatus = .unlocked {
+        didSet { cardLockChanged(from: oldValue) }
+    }
     @Published var pairBusy = false
-    /// Button presses seen by the device while pairing (nil before the first answer).
-    @Published var pairPresses: Int?
-    @Published var pairingState: CardPairingState?
-    @Published var lockDiagnostics: CardLockDiagnostics?
-    @Published var lockDiagnosticsNote: String?
+    /// The pairing sheet, its content and what it was opened for.
+    @Published var pairingPresented = false
+    @Published var pairingPhase: PairingPhase = .intro
+    @Published var pairingContext: PairingContext = .normal
+    var pairTask: Task<Void, Never>?
+    var pairToken = 0
     var callMachine = CallRecordingMachine()
     var callTracker = CallTracker()
     var callMeta = CallMetaStore()
@@ -104,6 +114,12 @@ final class SyncController: ObservableObject {
     var selectedCard: PairedCard? { return pairedCards.first { $0.serial == selectedSerial } }
     var selectedMeta: CardMeta? { return selectedSerial.flatMap { cardMeta[$0] } }
     var selectedReleased: Bool { return selectedSerial.map { releasedSerials.contains($0) } ?? false }
+
+    /// The selected device is locked and has no working key: only battery, pairing, release and forget remain.
+    /// Every other path (sync, calls, cleanup, diagnostics, firmware) checks this before it sends a command.
+    var accessLimited: Bool {
+        return LimitedAccess.isLimited(lock: cardLock, hasCard: selectedCard != nil, released: selectedReleased)
+    }
 
     var homeState: HomeState {
         return HomeLogic.resolveHomeState(addPhase: addPhase,
@@ -339,6 +355,7 @@ final class SyncController: ObservableObject {
                 requestStop(.background)
             }
         case .resume:
+            recheckFirmwareOnForeground()
             refreshBluetooth()
             cameraAccess = CameraAccess.current
             autoSyncNow()
@@ -391,7 +408,7 @@ final class SyncController: ObservableObject {
     }
 
     func autoSyncNow() {
-        guard autoSync, appPhase != .background, callMachine.app == nil, cardLock == .unlocked else { return }
+        guard autoSync, appPhase != .background, callMachine.app == nil, cardLock == .unlocked, !pairBusy else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
             && !FirmwarePolicy.syncPaused(firmwareStatus) {
             syncNow()
@@ -817,6 +834,8 @@ final class SyncController: ObservableObject {
         releasedSerials.insert(serial)
         saveReleased()
         cardMissing = false
+        if pairBusy && serial == selectedSerial { cancelPairing() }
+        pairingPresented = false
         log("Released device \(serial)")
         if runMode == .sync && serial == selectedSerial {
             requestStop(.release)
@@ -1028,6 +1047,7 @@ final class SyncController: ObservableObject {
 
     func syncNow() {
         guard control.canStart, !firmwareBusy, !FirmwarePolicy.syncPaused(firmwareStatus), addTask == nil, addPhase == nil,
+              !accessLimited, !pairBusy,
               let card = selectedCard, !releasedSerials.contains(card.serial) else { return }
         startRun(.sync)
     }
@@ -1039,7 +1059,7 @@ final class SyncController: ObservableObject {
 
     func startRun(_ mode: RunMode) {
         if firmwareBusy { return }
-        if mode == .sync && FirmwarePolicy.syncPaused(firmwareStatus) { return }
+        if mode == .sync && (FirmwarePolicy.syncPaused(firmwareStatus) || accessLimited || pairBusy) { return }
         let gen = control.begin()
         runMode = mode
         stopState = control.stopState

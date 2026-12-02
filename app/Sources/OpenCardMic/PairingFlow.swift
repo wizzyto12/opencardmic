@@ -85,3 +85,15 @@ enum LimitedAccess {
         }
     }
 }
+
+enum DeviceRowText {
+    /// Second line of a device row in Settings. Never invents a percentage.
+    static func subtitle(released: Bool, battery: Int?) -> String {
+        switch (released, battery) {
+        case (true, let b?): return "Released · Last battery: \(b)%"
+        case (true, nil): return "Released"
+        case (false, let b?): return "Last battery: \(b)%"
+        case (false, nil): return "Battery unavailable"
+        }
+    }
+}

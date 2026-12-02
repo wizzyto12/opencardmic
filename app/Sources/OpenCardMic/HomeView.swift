@@ -7,59 +7,31 @@ struct HomeView: View {
     @State private var player = InlinePlayer()
 
     var body: some View {
-        List {
-            lockSection
-            firmwareSection
-            bannerSection
-            primarySection
-            recordingsSection
-        }
-        .listStyle(.insetGrouped)
-        .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil) {
-            await controller.refreshServerListAndWait()
-        })
-        .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
-    }
-
-    private var lockMessage: String {
-        switch controller.cardLock {
-        case .pairRejected: return CardLockStatus.pairRejectedMessage
-        case .pairTimedOut: return CardLockStatus.pairTimedOutMessage
-        default: return CardLockStatus.lockedMessage
-        }
-    }
-
-    @ViewBuilder
-    private var lockSection: some View {
-        if controller.selectedCard != nil, !controller.selectedReleased, controller.cardLock != .unlocked {
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(CardLockStatus.lockedTitle, systemImage: "lock.fill")
-                        .font(.headline)
-                    if controller.pairBusy {
-                        Text(CardLockStatus.pairInstruction)
-                            .font(.subheadline)
-                        if let n = controller.pairPresses {
-                            Text(CardLockStatus.pairProgress(n))
-                                .font(.title3.monospacedDigit())
-                        }
-                    } else {
-                        Text(lockMessage)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    Button(controller.pairBusy ? "Pairing…" : "Pair this device") { controller.pairDevice() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(controller.pairBusy || controller.running || controller.addPhase != nil)
+        Group {
+            if controller.accessLimited {
+                LimitedHomeView(controller: controller)
+            } else {
+                List {
+                    bannerSection
+                    primarySection
+                    firmwareSection
+                    recordingsSection
                 }
-                .padding(.vertical, 4)
+                .listStyle(.insetGrouped)
+                .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil) {
+                    controller.checkFirmware(force: true)
+                    await controller.refreshServerListAndWait()
+                })
+                .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
             }
         }
     }
 
+    /// Below the device surface; only for a real release and never while the device is locked.
     @ViewBuilder
     private var firmwareSection: some View {
-        if controller.selectedCard != nil, !controller.selectedReleased, let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
+        if controller.selectedCard != nil, !controller.selectedReleased, !controller.accessLimited,
+           let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
             Section {
                 Button { openFirmware() } label: {
                     HStack(spacing: 10) {
@@ -67,7 +39,7 @@ struct HomeView: View {
                             .foregroundColor(notice.required ? .orange : .blue)
                             .accessibilityHidden(true)
                         Text(notice.text)
-                            .font(.subheadline)
+                            .font(.body)
                             .foregroundColor(.primary)
                         Spacer(minLength: 8)
                         Image(systemName: "chevron.right")
@@ -264,10 +236,15 @@ struct ListFooterRow: View {
         case .moreFailed:
             failure("Couldn't load more recordings.", action: retryMore, label: "Retry loading more recordings")
         case .empty:
-            Text("No recordings to show.")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .frame(minHeight: 44)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No recordings yet")
+                    .font(.headline)
+                Text("Record on your device, then tap Sync Now.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -562,9 +539,9 @@ struct HeroView: View {
                 stoppedNote
             }
             Button { controller.syncNow() } label: {
-                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                Text("Sync Now")
                     .font(.headline)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 28)
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: 12))
@@ -612,7 +589,7 @@ struct DownloadProgressView: View {
                     .foregroundColor(.blue)
             }
             .accessibilityHidden(true)
-            Text(transfer.fileName)
+            Text(title)
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(2)
@@ -623,8 +600,17 @@ struct DownloadProgressView: View {
                 .accessibilityLabel("Downloading from device")
                 .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
                 .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
+            Text("Recording \(transfer.fileIndex) of \(transfer.fileCount)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
             speedLine
         }
+    }
+
+    private var title: String {
+        if let date = RecordingName.date(from: transfer.fileName) { return Fmt.rowDate(date) }
+        return transfer.fileName
     }
 
     @ViewBuilder

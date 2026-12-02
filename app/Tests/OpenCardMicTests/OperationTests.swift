@@ -154,7 +154,7 @@ final class RunControlTests: XCTestCase {
         XCTAssertFalse(s.text.contains("server unavailable"))
         XCTAssertFalse(s.text.contains("BLE error"))
         XCTAssertEqual(HomeLogic.stopLabel(.stopping), "Stopping…")
-        XCTAssertEqual(HomeLogic.stopLabel(.none), "Stop")
+        XCTAssertEqual(HomeLogic.stopLabel(.none), "Stop Sync")
         XCTAssertEqual(HomeLogic.idleHeadline(states: [], pending: 0, lastSyncOK: true, serverOK: true,
                                               hasLastSync: true, stopped: true), .stopped)
     }

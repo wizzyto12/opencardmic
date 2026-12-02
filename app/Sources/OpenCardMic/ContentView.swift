@@ -16,18 +16,21 @@ struct ContentView: View {
                 .navigationTitle("OpenCardMic")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button { showSettings = true } label: {
-                            Image(systemName: "gearshape")
+                        // Not even present while the device is locked.
+                        if !controller.accessLimited {
+                            Button { showSettings = true } label: {
+                                Image(systemName: "gearshape")
+                            }
+                            .accessibilityLabel("Settings")
+                            .disabled(controller.addPhase != nil)
                         }
-                        .accessibilityLabel("Settings")
-                        .disabled(controller.addPhase != nil)
                     }
                 }
                 .sheet(isPresented: $showSetup) {
                     ServerSetupView(controller: controller, close: { showSetup = false })
                 }
-                .navigationDestination(isPresented: $showFirmware) {
-                    FirmwareUpdateView(controller: controller)
+                .sheet(isPresented: $showFirmware) {
+                    FirmwareUpdateSheet(controller: controller, close: { showFirmware = false })
                 }
         }
         .tint(.blue)
@@ -37,6 +40,13 @@ struct ContentView: View {
                 showSettings = false
             })
         }
+        .background(
+            Color.clear
+                .sheet(isPresented: Binding(get: { controller.pairingPresented && !showFirmware && !showSettings },
+                                            set: { if !$0 { controller.pairingSheetDismissed() } })) {
+                    PairingSheet(controller: controller)
+                }
+        )
         .background(
             Color.clear
                 .sheet(isPresented: $addSheetShown, onDismiss: addSheetDismissed) {
@@ -58,12 +68,23 @@ struct ContentView: View {
         .onChange(of: controller.firmwareAttention) { attention in
             if attention && !showSettings { showFirmware = true }
         }
+        .onChange(of: controller.accessLimited) { limited in
+            // A device that turns out to be locked takes every other screen away; only pairing remains.
+            guard limited else { return }
+            showSettings = false
+            addAfterSettings = false
+            if controller.firmwareModel.state == .ready { showFirmware = false }
+        }
+        .onChange(of: controller.pairingPresented) { presented in
+            if presented { showFirmware = false }
+        }
         .onChange(of: controller.setupError) { error in
             if error != nil && !showSettings && !showSetup {
                 showSetup = true
             }
         }
         .onAppear {
+            controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
         }
     }

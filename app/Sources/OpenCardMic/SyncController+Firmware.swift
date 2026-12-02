@@ -24,6 +24,7 @@ extension SyncController {
 
     private func releaseKey(_ serial: String) -> String { return "firmware.release.\(serial)" }
     private func checkedKey(_ serial: String) -> String { return "firmware.checked.\(serial)" }
+    private func attemptKey(_ serial: String) -> String { return "firmware.attempt.\(serial)" }
     private func releaseServerKey(_ serial: String) -> String { return "firmware.releaseServer.\(serial)" }
     private func checkedServerKey(_ serial: String) -> String { return "firmware.checkedServer.\(serial)" }
     private func checkOKKey(_ serial: String) -> String { return "firmware.checkOK.\(serial)" }
@@ -102,14 +103,18 @@ extension SyncController {
     // MARK: server check
 
     /// Asks the server for the release that fits the selected device: at most every 6 hours unless forced.
-    func checkFirmware(force: Bool) {
+    func checkFirmware(force: Bool, foreground: Bool = false) {
         guard firmwareCheckTask == nil, !firmwareBusy,
               let card = selectedCard, let version = firmwareVersion, let cfg = serverConfig else { return }
         let last = defaults.object(forKey: checkedKey(card.serial)) as? Date
+        let attempt = defaults.object(forKey: attemptKey(card.serial)) as? Date
         let serverKey = ServerKey.normalizedURL(cfg.url)
         let otherServer = defaults.string(forKey: checkedServerKey(card.serial)) != serverKey
-        guard FirmwarePolicy.shouldCheck(lastChecked: last, now: Date(), force: force || otherServer) else { return }
+        let trigger: FirmwarePolicy.CheckTrigger = (force || otherServer) ? .forced : (foreground ? .foreground : .background)
+        guard FirmwarePolicy.shouldCheck(lastChecked: last, lastAttempt: attempt, now: Date(), trigger: trigger) else { return }
         let serial = card.serial
+        firmwareChecking = true
+        defaults.set(Date(), forKey: attemptKey(serial))
         firmwareCheckTask = Task { [weak self] in
             do {
                 let release = try await FirmwareCatalog(config: cfg).latest(serial: serial, version: version)
@@ -135,7 +140,13 @@ extension SyncController {
                 }
             }
             self?.firmwareCheckTask = nil
+            self?.firmwareChecking = false
         }
+    }
+
+    /// App launch or return to the foreground: re-checks when the last attempt is older than 15 minutes.
+    func recheckFirmwareOnForeground() {
+        checkFirmware(force: false, foreground: true)
     }
 
     // MARK: Update screen
@@ -155,10 +166,17 @@ extension SyncController {
         return FirmwarePolicy.preflight(preflightInput(snapshot: snap), release: release)
     }
 
+    /// The one-line slot of the install sheet; re-evaluated on every call, so the next blocker replaces a resolved one.
+    func firmwareSlot(_ release: FirmwareRelease) -> FirmwareSlot {
+        let hasSnapshot = firmwareModel.snapshot?.serial == selectedSerial
+        return FirmwareSlot.resolve(hasSnapshot: hasSnapshot, readFailed: firmwareModel.readError != nil,
+                                    blockers: firmwareBlockers(release))
+    }
+
     private func preflightInput(snapshot s: FirmwareSnapshot) -> FirmwarePreflightInput {
         let phone = firmwarePhoneState()
-        return FirmwarePreflightInput(deviceBattery: s.battery, deviceRecording: s.recording, deviceWifiOn: s.wifiOn,
-                                      deviceUsbOn: s.usbOn, deviceFreeKB: s.freeKB, phoneCallActive: phone.callActive,
+        return FirmwarePreflightInput(deviceBattery: s.battery, deviceRecording: s.recording,
+                                      deviceFreeKB: s.freeKB, phoneCallActive: phone.callActive,
                                       phoneBattery: phone.battery, phoneCharging: phone.charging)
     }
 
@@ -181,7 +199,10 @@ extension SyncController {
                 defaults.removeObject(forKey: pendingKey)
             }
             firmwareModel.state = .ready
-        case .done:
+        case .done, .verifying:
+            firmwareModel.state = .ready
+        case .pairing:
+            if pairBusy { cancelPairing() }
             firmwareModel.state = .ready
         case .ready, .running:
             break
@@ -192,6 +213,7 @@ extension SyncController {
     /// Reads the device so the Update screen can show what blocks the update. Keeps the link open while the screen is up.
     func refreshFirmwareSnapshot(maxAge: TimeInterval) async {
         guard !firmwareBusy, !firmwareRefreshing, !control.running, addTask == nil, addPhase == nil,
+              !accessLimited, !pairBusy,
               let card = selectedCard, !selectedReleased else { return }
         if let at = firmwareModel.snapshot?.at, firmwareModel.snapshot?.serial == card.serial,
            Date().timeIntervalSince(at) < maxAge { return }
@@ -226,12 +248,14 @@ extension SyncController {
     // MARK: install
 
     func startFirmwareUpdate() {
-        guard !firmwareBusy, let card = selectedCard, !selectedReleased,
+        guard !firmwareBusy, !accessLimited, !pairBusy, let card = selectedCard, !selectedReleased,
               let release = firmwareStatus.release, let cfg = serverConfig else { return }
         switch firmwareModel.state {
-        case .running, .done: return
+        case .running, .done, .pairing, .verifying: return
         case .ready, .failed: break
         }
+        // Checked again at install time, not only when the sheet opened.
+        guard firmwareSlot(release).installEnabled else { return }
         firmwareBusy = true
         firmwareModel.state = .running(FirmwareProgress(phase: .downloading, fraction: 0, cancelable: true))
         firmwareTask = Task { [weak self] in
@@ -337,6 +361,12 @@ extension SyncController {
             }
             try Task.checkCancellation()
 
+            // Not blockers: the app switches USB-disk mode and Wi-Fi off itself, as part of "Installing".
+            let prepare = FirmwarePrepare(send: { frame, reply in try await s.firmwareExchange(frame, reply: reply) },
+                                          log: { [weak self] message in self?.log(message) })
+            try await prepare.run(usbOn: info.usbOn, wifiOn: info.wifiOn)
+            try Task.checkCancellation()
+
             let hooks = FirmwareInstaller.Hooks(
                 session: s,
                 log: { [weak self] message in self?.log(message) },
@@ -358,7 +388,7 @@ extension SyncController {
             // so it is installed but locked. Either way the pairing prompt is already on the home screen, and the
             // pending-install record (kept below once E6 was sent) is resolved by the version check after pairing.
             log("Firmware update paused: the device is locked and needs pairing")
-            result = .ready
+            result = FirmwareContinuation.failureIsSafe(pendingPhase: storedPendingPhase()) ? .ready : .pairing
         } catch {
             if isCancellationError(error) {
                 log("Firmware update cancelled after \(ms()) ms")
@@ -366,7 +396,8 @@ extension SyncController {
             } else {
                 let text = FirmwareFailureText.make((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                 log("Firmware update failed after \(ms()) ms: \(error.localizedDescription)")
-                result = .failed(text)
+                // After the apply trigger the outcome is unknown until a fresh read: no "still on vX", no retry.
+                result = FirmwareContinuation.failureIsSafe(pendingPhase: storedPendingPhase()) ? .failed(text) : .verifying
             }
         }
 
@@ -391,5 +422,22 @@ extension SyncController {
         updateFirmwareStatus()
         refreshFeatures()
         if case .done = result { autoSyncNow() }
+        if case .pairing = result {
+            // Begin a real pairing attempt before the sheet shows live progress.
+            pairDevice(context: .firmwareInstalled)
+            if !pairBusy { firmwareModel.state = .ready }
+        }
+        if case .ready = result, accessLimited {
+            // Locked before anything was applied: ordinary pairing on the limited Home.
+            pairingContext = .normal
+            pairingPhase = .intro
+            pairingPresented = true
+        }
+    }
+
+    private func storedPendingPhase() -> FirmwarePhase? {
+        guard let data = defaults.data(forKey: pendingKey),
+              let stored = try? JSONDecoder().decode(PendingInstall.self, from: data) else { return nil }
+        return stored.phase
     }
 }

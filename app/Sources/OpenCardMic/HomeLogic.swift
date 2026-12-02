@@ -200,7 +200,7 @@ enum HomeLogic {
     }
 
     static func stopLabel(_ state: StopState) -> String {
-        return state == .stopping ? "Stopping…" : "Stop"
+        return state == .stopping ? "Stopping…" : "Stop Sync"
     }
 
     static let stoppedDetail = "Completed recordings were kept."

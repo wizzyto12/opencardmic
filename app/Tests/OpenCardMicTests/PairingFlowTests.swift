@@ -60,4 +60,11 @@ final class PairingFlowTests: XCTestCase {
             XCTAssertTrue(LimitedAccess.allows(a, limited: false), "\(a)")
         }
     }
+
+    func testDeviceRowSubtitle() {
+        XCTAssertEqual(DeviceRowText.subtitle(released: false, battery: 96), "Last battery: 96%")
+        XCTAssertEqual(DeviceRowText.subtitle(released: true, battery: 96), "Released · Last battery: 96%")
+        XCTAssertEqual(DeviceRowText.subtitle(released: true, battery: nil), "Released")
+        XCTAssertEqual(DeviceRowText.subtitle(released: false, battery: nil), "Battery unavailable")
+    }
 }

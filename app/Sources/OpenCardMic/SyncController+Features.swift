@@ -10,7 +10,6 @@ enum DiagnosticAction {
     case startTest
     case stop
     case readState
-    case readLock
 }
 
 extension SyncController {
@@ -155,7 +154,7 @@ extension SyncController {
         updateLimitWatchdog()
         log("The device stopped the call recording on its own")
         if callSettings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-        if control.canStart && addTask == nil && addPhase == nil, let card = selectedCard, !releasedSerials.contains(card.serial) {
+        if control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
             startRun(.sync)
         }
     }
@@ -296,7 +295,7 @@ extension SyncController {
     }
 
     private func evaluateCallOnce() async {
-        if firmwareBusy { return }
+        if firmwareBusy || accessLimited || pairBusy { return }
         let settings = callSettings
         let serial = callMachine.app?.serial ?? selectedSerial
         guard let card = pairedCards.first(where: { $0.serial == serial }) else {
@@ -419,7 +418,7 @@ extension SyncController {
     // MARK: diagnostics
 
     func runDiagnostic(_ action: DiagnosticAction) {
-        guard !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil, let card = selectedCard, !selectedReleased else {
+        guard !diagnosticBusy, !control.running, !firmwareBusy, !accessLimited, !pairBusy, addTask == nil, let card = selectedCard, !selectedReleased else {
             log("Diagnostics unavailable: needs an idle app and a device that isn't released")
             return
         }
@@ -455,16 +454,6 @@ extension SyncController {
             case .readState:
                 let info = try await s.deviceInfo()
                 log("Diagnostics: record state \(RecordState(code: info.recState)), last update \(String(describing: s.lastRecordState))")
-            case .readLock:
-                if let d = try await s.lockDiagnostics() {
-                    lockDiagnostics = d
-                    lockDiagnosticsNote = nil
-                    pairingState = try await s.pairingState()
-                } else {
-                    lockDiagnostics = nil
-                    pairingState = nil
-                    lockDiagnosticsNote = "This firmware didn't answer A3 (lock counters are test firmware only)."
-                }
             }
             if !persistentWanted { await s.disconnect() }
         } catch {
@@ -474,55 +463,13 @@ extension SyncController {
         startPersistentLoop()
     }
 
-    // MARK: pairing
-
-    /// "Pair this device": the only place a key is ever generated. Opens one connection with pairing allowed;
-    /// the unlock step waits for the user's 5 button presses (A8), then stores a new key and sends it with A5.
-    func pairDevice() {
-        guard !pairBusy, !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil,
-              let card = selectedCard, !selectedReleased else {
-            log("Pairing unavailable: needs an idle app and a device that isn't released")
-            return
-        }
-        pairBusy = true
-        pairPresses = nil
-        Task { [weak self] in
-            guard let self = self else { return }
-            await self.pausePersistentLoop()
-            let s = self.session
-            do {
-                if s.isOpen { await s.disconnect() }
-                s.allowPairing = true
-                s.onPairProgress = { [weak self] n in self?.pairPresses = n }
-                try await self.openLink(card, connectTimeout: 20, scan: false)
-                self.log("Device paired")
-                if self.defaults.data(forKey: self.pendingKey) != nil {
-                    // A firmware install is waiting for its version check (24 was dropped while locked).
-                    if let info = try? await s.deviceInfo() {
-                        self.firmwareObserved(serial: card.serial, info: info, storage: nil)
-                    }
-                }
-                if !self.persistentWanted { await s.disconnect() }
-            } catch {
-                self.log("Pairing failed: \(error.localizedDescription)")
-                await s.disconnect()
-            }
-            s.allowPairing = false
-            s.onPairProgress = nil
-            self.pairBusy = false
-            self.pairPresses = nil
-            self.startPersistentLoop()
-            if self.cardLock == .unlocked { self.autoSyncNow() }
-        }
-    }
-
     // MARK: delete from device after backup
 
     /// Runs at the end of a sync, after uploads, while the device is still connected. Every decision is
     /// logged; the batch stops on the first failure or ambiguity.
     func runCleanup(card: PairedCard, uploader: Uploader, gen: Int) async {
         let settings = cleanup
-        guard settings.enabled else { return }
+        guard settings.enabled, !accessLimited else { return }
         let s = session
         let keys = serverKeys()
         var deleted = 0

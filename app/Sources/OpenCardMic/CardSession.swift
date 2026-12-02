@@ -478,25 +478,6 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         return outcome
     }
 
-    /// A8 pairing progress; nil when the firmware has no A8.
-    func pairingState() async throws -> CardPairingState? {
-        guard let payload = try await exchange(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, timeout: 3) else {
-            return nil
-        }
-        return CardPairingState.parse(payload)
-    }
-
-    /// A3 counters; nil when the firmware has no A3.
-    func lockDiagnostics() async throws -> CardLockDiagnostics? {
-        guard let payload = try await exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: 3) else {
-            return nil
-        }
-        guard let d = CardLockDiagnostics.parse(payload) else {
-            throw SyncFailure("Unexpected A3 reply: \(CardProtocol.hex(payload))")
-        }
-        return d
-    }
-
     /// The 24 reply read at the end of the handshake, reusable once within a few seconds so callers
     /// don't ask twice.
     private var freshHandshakeInfo: (DeviceInfo, Date)?
