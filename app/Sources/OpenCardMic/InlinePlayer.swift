@@ -75,16 +75,16 @@ final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         for o in observers { NotificationCenter.default.removeObserver(o) }
     }
 
-    func tap(_ name: String, config: ServerConfig?) {
-        let command = state.tap(name)
+    func tap(_ key: String, name: String, config: ServerConfig?) {
+        let command = state.tap(key)
         switch command {
-        case .load(let n):
+        case .load(let k):
             stopAudio()
             guard let config = config else {
-                state.failed(n)
+                state.failed(k)
                 return
             }
-            load(n, config: config)
+            load(key: k, name: name, config: config)
         case .cancelLoad:
             loadTask?.cancel()
             loadTask = nil
@@ -97,7 +97,7 @@ final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 player?.play()
                 startTimer()
             } else {
-                state.failed(name)
+                state.failed(key)
                 stopAudio()
             }
         }
@@ -111,11 +111,11 @@ final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         releaseSession()
     }
 
-    private func load(_ name: String, config: ServerConfig) {
+    private func load(key: String, name: String, config: ServerConfig) {
         loadTask?.cancel()
         loadTask = Task { [self] in
             guard let file = InlinePlaybackRules.cacheFileName(for: name) else {
-                state.failed(name)
+                state.failed(key)
                 return
             }
             let dest = AudioFetcher.cacheDirectory.appendingPathComponent(file)
@@ -128,23 +128,23 @@ final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 try Task.checkCancellation()
                 guard let p = try? AVAudioPlayer(contentsOf: dest), p.prepareToPlay() else {
                     try? FileManager.default.removeItem(at: dest)
-                    state.failed(name)
+                    state.failed(key)
                     return
                 }
                 p.delegate = self
                 guard activateSession(), p.play() else {
-                    state.failed(name)
+                    state.failed(key)
                     releaseSession()
                     return
                 }
                 player = p
-                state.loaded(name)
+                state.loaded(key)
                 startTimer()
                 AudioFetcher.trimCache(keeping: file)
             } catch is CancellationError {
             } catch {
                 if isCancellationError(error) { return }
-                state.failed(name)
+                state.failed(key)
             }
         }
     }

@@ -78,13 +78,6 @@ final class HomeLogicTests: XCTestCase {
         XCTAssertEqual(IdleHeadline.someFailed.text, "Some recordings couldn't be transferred")
     }
 
-    func testRecordingsCaption() {
-        let states: [RecordingState] = [.onServer, .uploaded, .downloading(0.5), .pendingUpload, .failed("x")]
-        XCTAssertEqual(HomeLogic.recordingsCaption(states: states, running: true), "2 remaining")
-        XCTAssertEqual(HomeLogic.recordingsCaption(states: states, running: false), "2 uploaded")
-        XCTAssertEqual(HomeLogic.recordingsCaption(states: [.onServer], running: true), "1 uploaded")
-    }
-
     func testBannerTable() {
         XCTAssertEqual(HomeLogic.banner(status: .notConfigured, pending: 0, running: false), .connectServer)
         XCTAssertEqual(HomeLogic.banner(status: .unauthorized, pending: 3, running: false), .wrongKey)
@@ -100,8 +93,6 @@ final class HomeLogicTests: XCTestCase {
     func testWaitingTextAndStateText() {
         XCTAssertEqual(HomeLogic.waitingText(1), "1 recording waiting to upload")
         XCTAssertEqual(HomeLogic.waitingText(4), "4 recordings waiting to upload")
-        XCTAssertEqual(HomeLogic.stateAccessibility(.downloading(0.426)), "Downloading, 42 percent")
-        XCTAssertEqual(HomeLogic.stateAccessibility(.failed("HTTP 500")), "Error: HTTP 500")
         XCTAssertEqual(RecordingState.failed("x").label, "Error: x")
         XCTAssertEqual(RecordingState.onServer.label, "On server")
     }

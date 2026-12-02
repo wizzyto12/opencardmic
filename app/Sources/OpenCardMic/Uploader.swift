@@ -117,6 +117,21 @@ struct Uploader {
         }
     }
 
+    func phoneRecordings(limit: Int, cursor: String?) async throws -> ServerListResult {
+        var query = [("limit", String(limit))]
+        if let cursor = cursor { query.append(("cursor", cursor)) }
+        var req = URLRequest(url: try makeURL(["v1", "phone", "recordings"], query: query))
+        req.timeoutInterval = 15
+        authorize(&req)
+        do {
+            let (data, resp) = try await Uploader.session.data(for: req, delegate: Uploader.originGuard)
+            return ServerListParser.parse(status: try status(resp), body: data)
+        } catch {
+            if isCancellationError(error) { throw CancellationError() }
+            throw error
+        }
+    }
+
     /// `GET /v1/recordings/<name>/status`: what the server holds for this recording. Only the delete-after-backup
     /// check uses it; transport errors throw, cancellation surfaces as `CancellationError`.
     func status(name: String) async throws -> StatusResult {

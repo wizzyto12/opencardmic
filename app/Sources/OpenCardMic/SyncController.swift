@@ -37,7 +37,10 @@ final class SyncController: ObservableObject {
 
     @Published private(set) var pairedCards: [PairedCard]
     @Published private(set) var selectedSerial: String? {
-        didSet { updateFirmwareStatus() }
+        didSet {
+            updateFirmwareStatus()
+            scheduleListRebuild()
+        }
     }
     @Published var cardMeta: [String: CardMeta]
     @Published private(set) var releasedSerials: Set<String>
@@ -46,10 +49,16 @@ final class SyncController: ObservableObject {
     @Published private(set) var bluetoothRestricted = false
     @Published private(set) var cardMissing = false
 
-    @Published private(set) var runMode: RunMode?
+    @Published private(set) var runMode: RunMode? {
+        didSet { scheduleListRebuild() }
+    }
     @Published private(set) var stopState: StopState = .none
     @Published var status = "Done"
-    @Published private(set) var rows: [RecordingRow] = []
+    @Published private(set) var rows: [RecordingRow] = [] {
+        didSet { scheduleListRebuild() }
+    }
+    @Published var listRows: [UnifiedRow] = []
+    @Published var serverList = ServerListStatus()
     @Published private(set) var pendingUploadCount = 0
     @Published private(set) var lastSync: Date?
     @Published private(set) var lastSyncOK: Bool
@@ -97,6 +106,10 @@ final class SyncController: ObservableObject {
                                           cardMissing: cardMissing)
     }
 
+    func markServerUnauthorized() {
+        serverStatus = .unauthorized
+    }
+
     func isReleased(_ serial: String) -> Bool { return releasedSerials.contains(serial) }
 
     /// True while a sync of this released device is still being torn down.
@@ -126,7 +139,28 @@ final class SyncController: ObservableObject {
     private var rowIndex: [String: Int] = [:]
 
     let storage: StorageWorker
-    var inventory = PendingInventory()
+    var inventory = PendingInventory() {
+        didSet { scheduleListRebuild() }
+    }
+    var deviceListings: [String: DeviceListing] = [:] {
+        didSet {
+            scheduleListRebuild()
+            saveDeviceListings()
+        }
+    }
+    var serverCache: ServerListCache? {
+        didSet { scheduleListRebuild() }
+    }
+    var confirmedOnServer = Set<String>() {
+        didSet { scheduleListRebuild() }
+    }
+    var listRebuildPending = false
+    var serverListTask: Task<Void, Never>?
+    var serverListLoad: ServerListLoad?
+    var serverListSeq = 0
+    var serverListDirty = false
+    var serverLoadMoreFailed = false
+    let recordingsStore = RecordingsCacheStore()
     private var inventoryTask: Task<Void, Never>?
     var receipts: ReceiptStore
     private var receiptSaveScheduled = false
@@ -211,6 +245,7 @@ final class SyncController: ObservableObject {
         d.removeObject(forKey: "serverURL")
         d.removeObject(forKey: "cardUUID")
         migrateLegacyReceipts(config: config)
+        loadRecordingsCache()
 
         loadFeatureSettings()
         updateFirmwareStatus()
@@ -297,6 +332,7 @@ final class SyncController: ObservableObject {
             cameraAccess = CameraAccess.current
             autoSyncNow()
             refreshFeatures()
+            refreshServerList()
         case .none:
             break
         }
@@ -405,6 +441,8 @@ final class SyncController: ObservableObject {
             log("Keychain write failed (\(st)); the previous server settings are unchanged")
             return false
         }
+        let sameServer = serverConfig.map { ServerKey.normalizedURL($0.url) == ServerKey.normalizedURL(cfg.url) } ?? false
+        resetServerList(keepCache: sameServer)
         serverConfig = cfg
         serverID = nil
         defaults.set(cfg.url, forKey: "server.url")
@@ -420,6 +458,7 @@ final class SyncController: ObservableObject {
 
     func clearServer() {
         serverCheckToken += 1
+        resetServerList(keepCache: false)
         serverConfig = nil
         serverID = nil
         serverStatus = .notConfigured
@@ -444,6 +483,7 @@ final class SyncController: ObservableObject {
 
     private func checkAndFlush() async {
         await inventoryTask?.value
+        refreshServerList()
         guard let state = try? await checkServer() else { return }
         if state.isOK && pendingUploadCount > 0 {
             retryUploads()
@@ -737,6 +777,7 @@ final class SyncController: ObservableObject {
         guard canForget(serial), pairedCards.contains(where: { $0.serial == serial }) else { return false }
         pairedCards.removeAll { $0.serial == serial }
         cardMeta[serial] = nil
+        deviceListings[serial] = nil
         if releasedSerials.contains(serial) {
             releasedSerials.remove(serial)
             saveReleased()
@@ -1111,6 +1152,7 @@ final class SyncController: ObservableObject {
         runMode = nil
         runTask = nil
         endBackgroundCleanup()
+        refreshServerList()
         if reason == .release { autoSyncNow() }
         refreshFeatures()
     }
@@ -1213,6 +1255,7 @@ final class SyncController: ObservableObject {
         }
         let dir = pendingDir(serial: serial)
         setCardRows(valid: valid, invalid: invalid, serial: serial)
+        recordDeviceListing(serial: serial, files: files)
 
         var neededNames: Set<String>? = nil
         if let up = uploader, !uploadsAborted {
@@ -1426,6 +1469,7 @@ final class SyncController: ObservableObject {
                 }
                 receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size, sha256: sha)
                 scheduleReceiptSave()
+                confirmedOnServer.insert(id.key)
                 if inventory.complete(job) {
                     if let err = await storage.remove(job.url) {
                         inventory.commit(id: id, url: job.url, size: job.size)

@@ -535,6 +535,7 @@ extension SyncController {
                         break batch
                     }
                     deleted += 1
+                    removeFromDeviceListing(serial: card.serial, name: entry.name)
                     log("Cleanup: deleted \(entry.name)")
                 }
             }

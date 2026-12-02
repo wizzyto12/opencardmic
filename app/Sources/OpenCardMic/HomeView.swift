@@ -14,6 +14,9 @@ struct HomeView: View {
             recordingsSection
         }
         .listStyle(.insetGrouped)
+        .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil) {
+            await controller.refreshServerListAndWait()
+        })
         .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
     }
 
@@ -134,59 +137,272 @@ struct HomeView: View {
         }
     }
 
-    private var showsRecordings: Bool {
-        if controller.rows.isEmpty { return false }
-        switch controller.homeState {
-        case .idle, .syncing, .cardMissing, .released:
-            return true
-        case .noCard, .adding, .bluetoothOff, .bluetoothDenied, .bluetoothUnsupported, .preparing:
-            return false
-        }
-    }
-
-    private var recordingsTitle: String {
-        if case .cardMissing = controller.homeState { return "Last seen" }
-        return "Recordings"
-    }
-
-    @ViewBuilder
     private var recordingsSection: some View {
-        if showsRecordings {
-            let states = controller.rows.map { $0.state }
-            Section {
-                ForEach(controller.rows) { row in
-                    RecordingRowView(row: row, player: player, config: controller.serverConfig)
-                }
-            } header: {
-                RecordingsHeader(title: recordingsTitle,
-                                 caption: HomeLogic.recordingsCaption(states: states, running: controller.running))
+        let rows = controller.listRows
+        let configured = controller.serverConfig != nil
+        let status = controller.serverList
+        let note = HomeLogic.serverListNote(status, configured: configured, now: Date())
+        let footer = HomeLogic.listFooter(status, configured: configured, rowCount: rows.count, noteShown: note != nil)
+        let freshness = HomeLogic.freshness(status, configured: configured)
+        let checkedAt = controller.deviceCheckedAt
+        return Section {
+            if let note = note {
+                ServerNoteRow(note: note) { controller.refreshServerList() }
             }
+            ForEach(rows) { row in
+                RecordingRowView(row: row,
+                                 player: player,
+                                 config: controller.serverConfig,
+                                 deviceCheckedAt: checkedAt,
+                                 freshness: freshness)
+                    .onAppear {
+                        guard let index = rows.firstIndex(where: { $0.id == row.id }),
+                              HomeLogic.shouldLoadMore(index: index, count: rows.count, status) else { return }
+                        controller.loadMoreServerRecordings()
+                    }
+            }
+            if footer != .none {
+                ListFooterRow(footer: footer,
+                              retryFirst: { controller.refreshServerList() },
+                              retryMore: { controller.loadMoreServerRecordings(retry: true) })
+            }
+        } header: {
+            RecordingsHeader(rows: rows,
+                             deviceCheckedAt: checkedAt,
+                             refresh: configured ? { controller.refreshServerList() } : nil)
         }
     }
 }
 
-struct RecordingsHeader: View {
-    var title: String
-    var caption: String
+private struct RecordingsRefresh: ViewModifier {
+    var enabled: Bool
+    var action: () async -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.refreshable { await action() }
+        } else {
+            content
+        }
+    }
+}
+
+struct ServerNoteRow: View {
+    var note: ServerListNote
+    var retry: () -> Void
 
     var body: some View {
-        ViewThatFits {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.title2.bold())
-                Spacer(minLength: 8)
-                Text(caption).font(.caption).foregroundColor(.secondary)
+        HStack(alignment: .center, spacing: 8) {
+            Text(note.text)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if note.retry {
+                Button("Retry", action: retry)
+                    .buttonStyle(.borderless)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Retry loading server recordings")
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.title2.bold())
+        }
+        .frame(minHeight: 44)
+    }
+}
+
+struct ListFooterRow: View {
+    var footer: ListFooter
+    var retryFirst: () -> Void
+    var retryMore: () -> Void
+
+    var body: some View {
+        switch footer {
+        case .none:
+            EmptyView()
+        case .loadingServer:
+            loading("Loading server recordings…")
+        case .loadingMore:
+            loading("Loading more recordings…")
+        case .serverFailed:
+            failure("Couldn't load server recordings.", action: retryFirst, label: "Retry loading server recordings")
+        case .moreFailed:
+            failure("Couldn't load more recordings.", action: retryMore, label: "Retry loading more recordings")
+        case .empty:
+            Text("No recordings to show.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .frame(minHeight: 44)
+        }
+    }
+
+    private func loading(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(text)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func failure(_ text: String, action: @escaping () -> Void, label: String) -> some View {
+        HStack(spacing: 8) {
+            Text(text)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("Retry", action: action)
+                .buttonStyle(.borderless)
+                .frame(minHeight: 44)
+                .accessibilityLabel(label)
+        }
+        .frame(minHeight: 44)
+    }
+}
+
+struct RecordingsHeader: View {
+    var rows: [UnifiedRow]
+    var deviceCheckedAt: Date?
+    var refresh: (() -> Void)?
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 60)) { context in
+            VStack(alignment: .leading, spacing: 0) {
+                titleBlock(now: context.date)
+                if !rows.isEmpty {
+                    LocationLegend()
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+                }
+            }
+            .foregroundColor(.primary)
+            .textCase(nil)
+            .padding(.top, 14)
+            .padding(.bottom, rows.isEmpty ? 4 : 0)
+        }
+    }
+
+    @ViewBuilder
+    private func titleBlock(now: Date) -> some View {
+        let block = VStack(alignment: .leading, spacing: 4) {
+            Text(HomeLogic.recordingsTitle).font(.title2.bold())
+            if let caption = HomeLogic.deviceCheckedCaption(rows: rows, checkedAt: deviceCheckedAt, now: now) {
                 Text(caption).font(.caption).foregroundColor(.secondary)
             }
         }
-        .foregroundColor(.primary)
-        .textCase(nil)
-        .padding(.top, 14)
-        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+        if let refresh = refresh {
+            block.accessibilityAction(named: "Refresh recordings") { refresh() }
+        } else {
+            block
+        }
+    }
+}
+
+struct LocationLegend: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        Group {
+            if typeSize.isAccessibilitySize {
+                vertical
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    horizontal
+                    vertical
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(HomeLogic.legendAccessibility)
+    }
+
+    private var horizontal: some View {
+        HStack(spacing: 14) {
+            item(.device, "Device")
+            item(.phone, "iPhone")
+            item(.server, "Server")
+        }
+    }
+
+    private var vertical: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            item(.device, "Device")
+            item(.phone, "iPhone")
+            item(.server, "Server")
+        }
+    }
+
+    private func item(_ kind: LocationKind, _ label: String) -> some View {
+        HStack(spacing: 5) {
+            LocationGlyph(kind: kind, legend: true)
+            Text(label)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .fixedSize()
+    }
+}
+
+enum LocationKind {
+    case device
+    case phone
+    case server
+}
+
+struct LocationGlyph: View {
+    let kind: LocationKind
+    let legend: Bool
+    @ScaledMetric(relativeTo: .caption) private var scale: CGFloat = 1
+
+    init(kind: LocationKind, legend: Bool = false) {
+        self.kind = kind
+        self.legend = legend
+    }
+
+    private var cell: CGSize {
+        return legend ? CGSize(width: 15, height: 17) : CGSize(width: 18, height: 20)
+    }
+
+    var body: some View {
+        glyph
+            .frame(width: cell.width * scale, height: cell.height * scale)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var glyph: some View {
+        switch kind {
+        case .device:
+            let width: CGFloat = (legend ? 15 : 17) * scale
+            ZStack {
+                Image(systemName: "rectangle.fill")
+                    .resizable()
+                    .frame(width: width, height: width * 12 / 17)
+                    .foregroundColor(.secondary)
+                Image(systemName: "waveform")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: width * 9 / 17, height: width * 7 / 17)
+                    .foregroundColor(Color(uiColor: .secondarySystemGroupedBackground))
+            }
+        case .phone:
+            symbol("iphone")
+        case .server:
+            symbol("server.rack")
+        }
+    }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: 15 * scale, weight: .regular))
+            .environment(\.symbolVariants, .none)
+            .foregroundColor(.secondary)
     }
 }
 
@@ -412,15 +628,14 @@ struct DownloadProgressView: View {
 }
 
 struct RecordingRowView: View {
-    var row: RecordingRow
+    var row: UnifiedRow
     @ObservedObject var player: InlinePlayer
     var config: ServerConfig?
+    var deviceCheckedAt: Date?
+    var freshness: ServerListFreshness
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var playable: Bool {
-        return InlinePlaybackRules.isPlayable(state: row.state, name: row.name)
-    }
-
-    private var phase: RowPlayback { return player.state.phase(for: row.name) }
+    private var phase: RowPlayback { return player.state.phase(for: row.id) }
 
     private var title: String {
         if let date = row.date { return Fmt.rowDate(date) }
@@ -431,56 +646,108 @@ struct RecordingRowView: View {
         return "\(Fmt.duration(row.durationS)) · \(Fmt.size(row.size))"
     }
 
-    private var failureMessage: String? {
-        if case .failed(let message) = row.state { return message }
-        return nil
+    private var hasLocations: Bool { return row.onDevice || row.onPhone || row.onServer }
+
+    private func play() {
+        player.tap(row.id, name: row.name, config: config)
     }
 
     var body: some View {
         HStack(spacing: 13) {
             leadingIcon
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.body.weight(.medium))
-                Text(metaText)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                if let message = failureMessage {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundColor(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 8)
-            RecordingStateView(state: row.state)
-                .frame(minWidth: 26)
-                .accessibilityHidden(true)
+            content
         }
         .frame(minHeight: 52)
         .overlay(alignment: .bottom) { progressLine }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title), \(Fmt.spokenDuration(row.durationS)), \(Fmt.size(row.size)), \(HomeLogic.stateAccessibility(row.state))")
-        .accessibilityActions {
-            if playable {
-                Button(playActionName) { player.tap(row.name, config: config) }
+        .accessibilityLabel(HomeLogic.recordingAccessibility(row: row,
+                                                              playback: phase,
+                                                              fraction: player.state.fraction(for: row.id),
+                                                              deviceCheckedAt: deviceCheckedAt,
+                                                              freshness: freshness,
+                                                              now: Date()))
+        .modifier(PlaybackActions(enabled: row.playable, name: HomeLogic.playActionName(phase), action: play))
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if typeSize.isAccessibilitySize {
+            stacked
+        } else {
+            ViewThatFits(in: .horizontal) {
+                inline
+                stacked
             }
         }
     }
 
-    private var playActionName: String {
-        switch phase {
-        case .idle, .paused: return "Play recording"
-        case .playing: return "Pause playback"
-        case .loading: return "Cancel loading"
-        case .failed: return "Retry playback"
+    private var inline: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    titleText
+                    metaLine
+                }
+                Spacer(minLength: 8)
+                LocationsGroup(row: row)
+            }
+            failureText
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            titleText
+            metaLine
+            if hasLocations {
+                LocationsGroup(row: row)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, 4)
+            }
+            failureText
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(.body.weight(.medium))
+            .foregroundColor(.primary)
+    }
+
+    private var metaLine: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Text(metaText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TransferSuffix(transfer: row.transfer)
+                    .padding(.leading, row.transfer.isActive ? 7 : 0)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(metaText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TransferSuffix(transfer: row.transfer)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var failureText: some View {
+        if let message = row.failure {
+            Text(message)
+                .font(.caption)
+                .foregroundColor(.red)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
     private var leadingIcon: some View {
-        if playable {
-            Button { player.tap(row.name, config: config) } label: {
+        if row.playable {
+            Button(action: play) {
                 playGlyph
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -491,7 +758,7 @@ struct RecordingRowView: View {
         } else {
             Image(systemName: "waveform")
                 .frame(width: 25)
-                .foregroundColor(.primary)
+                .foregroundColor(.secondary)
                 .accessibilityHidden(true)
         }
     }
@@ -518,7 +785,7 @@ struct RecordingRowView: View {
                 ZStack(alignment: .leading) {
                     Rectangle().fill(Color.secondary.opacity(0.25))
                     Rectangle().fill(Color.blue)
-                        .frame(width: geo.size.width * CGFloat(player.state.fraction(for: row.name)))
+                        .frame(width: geo.size.width * CGFloat(player.state.fraction(for: row.id)))
                 }
             }
             .frame(height: 2)
@@ -527,33 +794,70 @@ struct RecordingRowView: View {
     }
 }
 
-struct RecordingStateView: View {
-    var state: RecordingState
+private struct PlaybackActions: ViewModifier {
+    var enabled: Bool
+    var name: String
+    var action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { action() }
+                .accessibilityAction(named: name) { action() }
+        } else {
+            content
+        }
+    }
+}
+
+struct LocationsGroup: View {
+    var row: UnifiedRow
 
     var body: some View {
-        switch state {
-        case .onServer, .uploaded:
-            Image(systemName: "checkmark.circle")
-                .font(.title3)
-                .foregroundColor(.secondary)
-        case .waiting:
-            Image(systemName: "arrow.down.circle")
-                .font(.title3)
-                .foregroundColor(.secondary)
+        HStack(spacing: 7) {
+            if row.onDevice { LocationGlyph(kind: .device) }
+            if row.onPhone { LocationGlyph(kind: .phone) }
+            if row.onServer { LocationGlyph(kind: .server) }
+        }
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
+}
+
+struct TransferSuffix: View {
+    var transfer: Transfer
+
+    var body: some View {
+        switch transfer {
         case .downloading(let progress):
-            ProgressRing(value: progress)
-        case .pendingUpload:
-            Image(systemName: "arrow.up.circle")
-                .font(.title3)
-                .foregroundColor(.secondary)
+            HStack(spacing: 4) {
+                arrow("arrow.down.circle")
+                Text("\(Fmt.percent(progress))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityHidden(true)
         case .uploading:
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.title3)
-                .foregroundColor(.blue)
-        case .failed:
-            Image(systemName: "exclamationmark.circle")
-                .font(.title3)
-                .foregroundColor(.red)
+            arrow("arrow.up.circle")
+                .accessibilityHidden(true)
+        case .none, .queuedDownload, .queuedUpload:
+            EmptyView()
+        }
+    }
+
+    private func arrow(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 15, weight: .regular))
+            .foregroundColor(.blue)
+    }
+}
+
+extension Transfer {
+    var isActive: Bool {
+        switch self {
+        case .downloading, .uploading: return true
+        case .none, .queuedDownload, .queuedUpload: return false
         }
     }
 }

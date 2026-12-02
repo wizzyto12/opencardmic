@@ -97,6 +97,29 @@ enum Fmt {
     static func rowDate(_ date: Date) -> String {
         return rowDateFormatter.string(from: date)
     }
+
+    private static let spokenDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMMM d, yyyy 'at' HH:mm"
+        return f
+    }()
+
+    static func spokenDate(_ date: Date) -> String {
+        return spokenDateFormatter.string(from: date)
+    }
+
+    static func spokenSize(_ bytes: Int) -> String {
+        let units = ["bytes", "kilobytes", "megabytes", "gigabytes", "terabytes"]
+        var v = Double(max(0, bytes))
+        var i = 0
+        while v >= 1000 && i < units.count - 1 {
+            v /= 1000
+            i += 1
+        }
+        if i == 0 { return Int(v) == 1 ? "1 byte" : "\(Int(v)) bytes" }
+        return "\(oneDecimal(v)) \(units[i])"
+    }
 }
 
 enum IdleHeadline: Equatable {
@@ -157,20 +180,6 @@ enum HomeLogic {
         }
     }
 
-    static func recordingsCaption(states: [RecordingState], running: Bool) -> String {
-        if running {
-            var unfinished = 0
-            for s in states {
-                switch s {
-                case .waiting, .downloading, .pendingUpload, .uploading: unfinished += 1
-                default: break
-                }
-            }
-            if unfinished > 0 { return "\(unfinished) remaining" }
-        }
-        return "\(states.filter { isDone($0) }.count) uploaded"
-    }
-
     static func banner(status: ServerStatus, pending: Int, running: Bool) -> BannerKind? {
         switch status {
         case .notConfigured:
@@ -188,18 +197,6 @@ enum HomeLogic {
 
     static func waitingText(_ count: Int) -> String {
         return count == 1 ? "1 recording waiting to upload" : "\(count) recordings waiting to upload"
-    }
-
-    static func stateAccessibility(_ state: RecordingState) -> String {
-        switch state {
-        case .onServer: return "On server"
-        case .uploaded: return "Uploaded to server"
-        case .waiting: return "Waiting to download"
-        case .downloading(let p): return "Downloading, \(Fmt.percent(p)) percent"
-        case .pendingUpload: return "Waiting to upload"
-        case .uploading: return "Uploading to server"
-        case .failed(let message): return "Error: \(message)"
-        }
     }
 
     static func stopLabel(_ state: StopState) -> String {
@@ -278,5 +275,154 @@ struct RunSummary: Equatable {
             ? (cardFound && !bleSkipped && bleError == nil && failed == 0 && uploadFail == 0 && pending == 0)
             : (uploadFail == 0 && pending == 0)
         return RunSummary(text: parts.joined(separator: ", "), ok: ok)
+    }
+}
+
+enum ServerListFreshness: Equatable {
+    case current
+    case savedAt(Date)
+    case saved
+}
+
+enum ListFooter: Equatable {
+    case none
+    case loadingServer
+    case serverFailed
+    case loadingMore
+    case moreFailed
+    case empty
+}
+
+struct ServerListNote: Equatable {
+    let text: String
+    let retry: Bool
+}
+
+extension HomeLogic {
+    static let recordingsTitle = "Recordings"
+    static let loadMoreWindow = 10
+
+    static func deviceCheckedCaption(rows: [UnifiedRow], checkedAt: Date?, now: Date) -> String? {
+        guard rows.contains(where: { $0.onDevice }) else { return nil }
+        guard let date = checkedAt else { return "Device checked earlier" }
+        return "Device checked \(Fmt.relative(date, now: now))"
+    }
+
+    static func serverListNote(_ s: ServerListStatus, configured: Bool, now: Date) -> ServerListNote? {
+        guard configured, s.hasCache else { return nil }
+        if s.lastRefreshFailed {
+            if let at = s.fetchedAt {
+                return ServerListNote(text: "Couldn't refresh server recordings. Last updated \(Fmt.relative(at, now: now)).", retry: true)
+            }
+            return ServerListNote(text: "Couldn't refresh server recordings. Showing saved recordings.", retry: true)
+        }
+        if s.loadingFirst {
+            if let at = s.fetchedAt {
+                return ServerListNote(text: "Server list last updated \(Fmt.relative(at, now: now)).", retry: false)
+            }
+            return ServerListNote(text: "Showing saved server recordings.", retry: false)
+        }
+        return nil
+    }
+
+    static func listFooter(_ s: ServerListStatus, configured: Bool, rowCount: Int, noteShown: Bool) -> ListFooter {
+        if configured {
+            if !s.hasCache {
+                return s.lastRefreshFailed && !s.loadingFirst ? .serverFailed : .loadingServer
+            }
+            if !s.lastRefreshFailed {
+                if s.loadMoreFailed { return .moreFailed }
+                if s.loadingMore { return .loadingMore }
+            }
+        }
+        if rowCount == 0 && !noteShown { return .empty }
+        return .none
+    }
+
+    static func freshness(_ s: ServerListStatus, configured: Bool) -> ServerListFreshness {
+        guard configured, s.hasCache, s.loadingFirst || s.lastRefreshFailed else { return .current }
+        if let at = s.fetchedAt { return .savedAt(at) }
+        return .saved
+    }
+
+    static func shouldLoadMore(index: Int, count: Int, _ s: ServerListStatus) -> Bool {
+        guard s.hasMore, !s.loadingFirst, !s.loadingMore, !s.loadMoreFailed else { return false }
+        return index >= count - loadMoreWindow
+    }
+
+    static func playActionName(_ phase: RowPlayback) -> String {
+        switch phase {
+        case .idle, .paused: return "Play recording"
+        case .playing: return "Pause playback"
+        case .loading: return "Cancel loading"
+        case .failed: return "Retry playback"
+        }
+    }
+
+    static let legendAccessibility = "Locations: Device, iPhone, Server. Icons show confirmed copies. Device copies reflect the last check."
+
+    static func recordingAccessibility(row: UnifiedRow,
+                                       playback: RowPlayback,
+                                       fraction: Double,
+                                       deviceCheckedAt: Date?,
+                                       freshness: ServerListFreshness,
+                                       now: Date) -> String {
+        var parts: [String] = []
+        let title = row.date.map { Fmt.spokenDate($0) } ?? row.name
+        parts.append("\(title).")
+        parts.append("Duration: \(Fmt.spokenDuration(row.durationS)).")
+        parts.append("Size: \(Fmt.spokenSize(row.size)).")
+
+        if row.onDevice {
+            if let at = deviceCheckedAt {
+                parts.append("On device at last check, \(Fmt.relative(at, now: now)).")
+            } else {
+                parts.append("On device at last check.")
+            }
+        }
+        if row.onPhone {
+            switch row.transfer {
+            case .uploading, .queuedUpload: parts.append("On iPhone.")
+            default: parts.append("On iPhone, waiting to upload.")
+            }
+        }
+        if row.onServer {
+            switch freshness {
+            case .current: parts.append("On server.")
+            case .savedAt(let at): parts.append("On server. Server list last updated \(Fmt.relative(at, now: now)).")
+            case .saved: parts.append("On server. Showing saved server recordings.")
+            }
+        }
+        if !row.onDevice && !row.onPhone && !row.onServer {
+            parts.append("Location not confirmed.")
+        }
+
+        switch row.transfer {
+        case .none: break
+        case .queuedDownload: parts.append("Waiting to download from device this sync.")
+        case .downloading(let p): parts.append("Downloading from device, \(Fmt.percent(p)) percent.")
+        case .queuedUpload: parts.append("Waiting to upload to server.")
+        case .uploading: parts.append("Uploading to server.")
+        }
+
+        if row.playable {
+            switch playback {
+            case .idle: parts.append("Ready to play.")
+            case .loading: parts.append("Loading audio.")
+            case .failed: parts.append("Playback failed.")
+            case .playing, .paused:
+                let total = max(0, row.durationS)
+                let elapsed = min(total, max(0, Int((fraction.isFinite ? fraction : 0) * Double(total))))
+                let word = playback == .playing ? "Playing" : "Paused"
+                parts.append("\(word), \(Fmt.spokenDuration(elapsed)) of \(Fmt.spokenDuration(total)).")
+            }
+        } else {
+            parts.append("Playback unavailable.")
+        }
+
+        if let message = row.failure {
+            parts.append("Transfer error: \(message).")
+        }
+        return parts.joined(separator: " ")
     }
 }
