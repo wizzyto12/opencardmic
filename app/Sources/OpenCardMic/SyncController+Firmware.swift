@@ -24,6 +24,13 @@ extension SyncController {
 
     private func releaseKey(_ serial: String) -> String { return "firmware.release.\(serial)" }
     private func checkedKey(_ serial: String) -> String { return "firmware.checked.\(serial)" }
+    private func releaseServerKey(_ serial: String) -> String { return "firmware.releaseServer.\(serial)" }
+    private func checkedServerKey(_ serial: String) -> String { return "firmware.checkedServer.\(serial)" }
+    private func checkOKKey(_ serial: String) -> String { return "firmware.checkOK.\(serial)" }
+
+    private var currentServerKey: String? {
+        return serverConfig.map { ServerKey.normalizedURL($0.url) }
+    }
     private var pendingKey: String { return "firmware.pending" }
 
     private func storedRelease(_ serial: String) -> FirmwareRelease? {
@@ -43,7 +50,11 @@ extension SyncController {
     func updateFirmwareStatus() {
         var new = FirmwareStatus.unknown
         if let card = selectedCard {
-            new = FirmwarePolicy.status(device: firmwareVersion, release: storedRelease(card.serial))
+            new = FirmwarePolicy.status(device: firmwareVersion,
+                                        release: storedRelease(card.serial),
+                                        releaseServer: defaults.string(forKey: releaseServerKey(card.serial)),
+                                        currentServer: currentServerKey,
+                                        lastCheckOK: defaults.bool(forKey: checkOKKey(card.serial)))
         }
         if new != firmwareStatus { firmwareStatus = new }
     }
@@ -56,7 +67,7 @@ extension SyncController {
             let free = storage?.freeKB ?? info.storage?.freeKB
             firmwareModel.snapshot = FirmwareSnapshot(serial: serial, battery: info.battery,
                                                       recording: !RecordState(code: info.recState).isIdle,
-                                                      wifiOn: info.wifiOn, freeKB: free, at: Date())
+                                                      wifiOn: info.wifiOn, usbOn: info.usbOn, freeKB: free, at: Date())
             firmwareModel.readError = nil
         }
         updateFirmwareStatus()
@@ -69,7 +80,11 @@ extension SyncController {
         guard let data = defaults.data(forKey: pendingKey),
               let pending = try? JSONDecoder().decode(PendingInstall.self, from: data),
               let outcome = PendingInstallResolver.resolve(pending, serial: serial, deviceVersion: version, now: Date()) else { return }
-        defaults.removeObject(forKey: pendingKey)
+        if let kept = PendingInstallResolver.afterOutcome(pending, outcome), let kept2 = try? JSONEncoder().encode(kept) {
+            defaults.set(kept2, forKey: pendingKey)
+        } else {
+            defaults.removeObject(forKey: pendingKey)
+        }
         switch outcome {
         case .updated(let v):
             log("Firmware: the pending update finished, device is on \(v)")
@@ -91,18 +106,33 @@ extension SyncController {
         guard firmwareCheckTask == nil, !firmwareBusy,
               let card = selectedCard, let version = firmwareVersion, let cfg = serverConfig else { return }
         let last = defaults.object(forKey: checkedKey(card.serial)) as? Date
-        guard FirmwarePolicy.shouldCheck(lastChecked: last, now: Date(), force: force) else { return }
+        let serverKey = ServerKey.normalizedURL(cfg.url)
+        let otherServer = defaults.string(forKey: checkedServerKey(card.serial)) != serverKey
+        guard FirmwarePolicy.shouldCheck(lastChecked: last, now: Date(), force: force || otherServer) else { return }
         let serial = card.serial
         firmwareCheckTask = Task { [weak self] in
             do {
                 let release = try await FirmwareCatalog(config: cfg).latest(serial: serial, version: version)
                 guard let self = self else { return }
-                self.storeRelease(release, serial: serial)
-                self.defaults.set(Date(), forKey: self.checkedKey(serial))
-                self.updateFirmwareStatus()
-                self.log("Firmware check: device \(version), server offers \(release.map { $0.version.description } ?? "nothing") → \(String(describing: self.firmwareStatus))")
+                if self.currentServerKey == serverKey {
+                    self.storeRelease(release, serial: serial)
+                    self.defaults.set(serverKey, forKey: self.releaseServerKey(serial))
+                    self.defaults.set(serverKey, forKey: self.checkedServerKey(serial))
+                    self.defaults.set(true, forKey: self.checkOKKey(serial))
+                    self.defaults.set(Date(), forKey: self.checkedKey(serial))
+                    self.updateFirmwareStatus()
+                    self.log("Firmware check: device \(version), server offers \(release.map { $0.version.description } ?? "nothing") → \(String(describing: self.firmwareStatus))")
+                }
             } catch {
-                if !isCancellationError(error) { self?.log("Firmware check failed: \(error.localizedDescription)") }
+                if !isCancellationError(error) {
+                    self?.log("Firmware check failed: \(error.localizedDescription)")
+                    if let me = self, me.currentServerKey == serverKey {
+                        me.defaults.set(false, forKey: me.checkOKKey(serial))
+                        me.defaults.set(serverKey, forKey: me.checkedServerKey(serial))
+                        me.defaults.set(FirmwarePolicy.failedCheckStamp(now: Date()), forKey: me.checkedKey(serial))
+                        me.updateFirmwareStatus()
+                    }
+                }
             }
             self?.firmwareCheckTask = nil
         }
@@ -128,7 +158,7 @@ extension SyncController {
     private func preflightInput(snapshot s: FirmwareSnapshot) -> FirmwarePreflightInput {
         let phone = firmwarePhoneState()
         return FirmwarePreflightInput(deviceBattery: s.battery, deviceRecording: s.recording, deviceWifiOn: s.wifiOn,
-                                      deviceFreeKB: s.freeKB, phoneCallActive: phone.callActive,
+                                      deviceUsbOn: s.usbOn, deviceFreeKB: s.freeKB, phoneCallActive: phone.callActive,
                                       phoneBattery: phone.battery, phoneCharging: phone.charging)
     }
 
@@ -141,8 +171,20 @@ extension SyncController {
     func firmwareScreenClosed() {
         firmwareScreenOpen = false
         switch firmwareModel.state {
-        case .done, .failed: firmwareModel.state = .ready
-        case .ready, .running: break
+        case .failed:
+            var phase: FirmwarePhase?
+            if let data = defaults.data(forKey: pendingKey),
+               let stored = try? JSONDecoder().decode(PendingInstall.self, from: data) {
+                phase = stored.phase
+            }
+            if !PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: phase) {
+                defaults.removeObject(forKey: pendingKey)
+            }
+            firmwareModel.state = .ready
+        case .done:
+            firmwareModel.state = .ready
+        case .ready, .running:
+            break
         }
         if !firmwareBusy { refreshFeatures() }
     }
@@ -210,7 +252,15 @@ extension SyncController {
     }
 
     private func savePendingInstall(release: FirmwareRelease, serial: String, phase: FirmwarePhase) {
-        let p = PendingInstall(releaseId: release.id, toVersion: release.version, serial: serial, phase: phase, startedAt: Date())
+        var p = PendingInstall(releaseId: release.id, toVersion: release.version, serial: serial, phase: phase, startedAt: Date())
+        if phase == .restarting,
+           let data = defaults.data(forKey: pendingKey),
+           let old = try? JSONDecoder().decode(PendingInstall.self, from: data), old.releaseId == release.id, old.serial == serial {
+            p.startedAt = old.startedAt
+            p.restartedAt = Date()
+        } else if phase == .restarting {
+            p.restartedAt = Date()
+        }
         if let data = try? JSONEncoder().encode(p) { defaults.set(data, forKey: pendingKey) }
     }
 
@@ -228,7 +278,8 @@ extension SyncController {
         log("Firmware update started: \(release.id) → \(release.version), \(release.parts.count) part(s), \(release.totalBytes) B")
         UIApplication.shared.isIdleTimerDisabled = true
         var backgroundID = UIBackgroundTaskIdentifier.invalid
-        backgroundID = UIApplication.shared.beginBackgroundTask(withName: "opencardmic.firmware") {
+        backgroundID = UIApplication.shared.beginBackgroundTask(withName: "opencardmic.firmware") { [weak self] in
+            self?.firmwareTask?.cancel()
             if backgroundID != .invalid {
                 UIApplication.shared.endBackgroundTask(backgroundID)
                 backgroundID = .invalid
@@ -278,7 +329,7 @@ extension SyncController {
             }
             let snapshot = FirmwareSnapshot(serial: card.serial, battery: info.battery,
                                             recording: !RecordState(code: info.recState).isIdle,
-                                            wifiOn: info.wifiOn, freeKB: storage?.freeKB, at: Date())
+                                            wifiOn: info.wifiOn, usbOn: info.usbOn, freeKB: storage?.freeKB, at: Date())
             let blockers = FirmwarePolicy.preflight(preflightInput(snapshot: snapshot), release: release)
             if !blockers.isEmpty {
                 log("Firmware: preflight blocked by \(blockers)")
@@ -313,7 +364,15 @@ extension SyncController {
             }
         }
 
-        defaults.removeObject(forKey: pendingKey)
+        var succeeded = false
+        if case .done = result { succeeded = true }
+        var storedPhase: FirmwarePhase?
+        if let data = defaults.data(forKey: pendingKey), let stored = try? JSONDecoder().decode(PendingInstall.self, from: data) {
+            storedPhase = stored.phase
+        }
+        if !PendingInstallResolver.keepsRecordAfterRun(succeeded: succeeded, phase: storedPhase) {
+            defaults.removeObject(forKey: pendingKey)
+        }
         if !keepLink { await session.disconnect() }
         UIApplication.shared.isIdleTimerDisabled = false
         if backgroundID != .invalid {

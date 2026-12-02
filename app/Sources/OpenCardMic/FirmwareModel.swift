@@ -7,6 +7,7 @@ struct FirmwareSnapshot: Equatable {
     var battery: Int?
     var recording: Bool
     var wifiOn: Bool
+    var usbOn: Bool
     var freeKB: Int?
     var at: Date
 }

@@ -445,6 +445,7 @@ final class SyncController: ObservableObject {
         resetServerList(keepCache: sameServer)
         serverConfig = cfg
         serverID = nil
+        updateFirmwareStatus()
         defaults.set(cfg.url, forKey: "server.url")
         defaults.set(cfg.name, forKey: "server.name")
         setupError = nil
@@ -461,6 +462,7 @@ final class SyncController: ObservableObject {
         resetServerList(keepCache: false)
         serverConfig = nil
         serverID = nil
+        updateFirmwareStatus()
         serverStatus = .notConfigured
         defaults.removeObject(forKey: "server.url")
         defaults.removeObject(forKey: "server.name")

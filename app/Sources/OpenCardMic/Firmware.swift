@@ -134,6 +134,7 @@ enum FirmwareBlocker: Equatable {
     case lowBattery
     case recording
     case wifiOn
+    case usbDisk
     case onCall
     case phoneBattery
     case noSpace
@@ -143,6 +144,7 @@ enum FirmwareBlocker: Equatable {
         case .lowBattery: return "Charge the device to \(FirmwarePolicy.minDeviceBattery)%"
         case .recording: return "Stop recording first"
         case .wifiOn: return "Turn off the device's Wi-Fi"
+        case .usbDisk: return "Turn off USB disk mode on the device first"
         case .onCall: return "Finish the call first"
         case .phoneBattery: return "Charge your phone"
         case .noSpace: return "Free up space on the device"
@@ -155,6 +157,7 @@ struct FirmwarePreflightInput: Equatable {
     var deviceBattery: Int?
     var deviceRecording: Bool
     var deviceWifiOn: Bool
+    var deviceUsbOn = false
     var deviceFreeKB: Int?
     var phoneCallActive: Bool
     var phoneBattery: Int?
@@ -179,12 +182,37 @@ enum FirmwarePolicy {
         return .upToDate
     }
 
+    static let failedCheckRetryInterval: TimeInterval = 15 * 60
+
+    /// A release only counts for the server that offered it. A required update pauses sync only when that server
+    /// is the configured one and the last check against it succeeded; otherwise it degrades to a non-blocking
+    /// "available". A release stored without a server key (older versions) is never authoritative.
+    static func status(device: FirmwareVersion?,
+                       release: FirmwareRelease?,
+                       releaseServer: String?,
+                       currentServer: String?,
+                       lastCheckOK: Bool) -> FirmwareStatus {
+        guard let device = device else { return .unknown }
+        guard let release = release, let current = currentServer else { return .upToDate }
+        if let owner = releaseServer, owner != current { return .upToDate }
+        let authoritative = lastCheckOK && releaseServer == current
+        if device < release.minSupported { return authoritative ? .required(release) : .available(release) }
+        if device < release.version { return .available(release) }
+        return .upToDate
+    }
+
+    /// Stamp stored after a failed check so the next attempt comes after `failedCheckRetryInterval`, not 6 hours.
+    static func failedCheckStamp(now: Date) -> Date {
+        return now.addingTimeInterval(failedCheckRetryInterval - checkInterval)
+    }
+
     /// Only the unmet requirements, in a fixed order.
     static func preflight(_ i: FirmwarePreflightInput, release: FirmwareRelease) -> [FirmwareBlocker] {
         var out: [FirmwareBlocker] = []
         if let b = i.deviceBattery, b < minDeviceBattery { out.append(.lowBattery) }
         if i.deviceRecording { out.append(.recording) }
         if i.deviceWifiOn { out.append(.wifiOn) }
+        if i.deviceUsbOn { out.append(.usbDisk) }
         if i.phoneCallActive { out.append(.onCall) }
         if let b = i.phoneBattery, b < minPhoneBattery, !i.phoneCharging { out.append(.phoneBattery) }
         if let free = i.deviceFreeKB, free < requiredFreeKB(release) { out.append(.noSpace) }
@@ -261,6 +289,30 @@ struct PendingInstall: Codable, Equatable {
     var serial: String
     var phase: FirmwarePhase
     var startedAt: Date
+    var restartedAt: Date?
+    var reported: Bool
+
+    init(releaseId: String, toVersion: FirmwareVersion, serial: String, phase: FirmwarePhase,
+         startedAt: Date, restartedAt: Date? = nil, reported: Bool = false) {
+        self.releaseId = releaseId
+        self.toVersion = toVersion
+        self.serial = serial
+        self.phase = phase
+        self.startedAt = startedAt
+        self.restartedAt = restartedAt
+        self.reported = reported
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        releaseId = try c.decode(String.self, forKey: .releaseId)
+        toVersion = try c.decode(FirmwareVersion.self, forKey: .toVersion)
+        serial = try c.decode(String.self, forKey: .serial)
+        phase = try c.decode(FirmwarePhase.self, forKey: .phase)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        restartedAt = try c.decodeIfPresent(Date.self, forKey: .restartedAt)
+        reported = try c.decodeIfPresent(Bool.self, forKey: .reported) ?? false
+    }
 }
 
 enum PendingInstallOutcome: Equatable {
@@ -271,15 +323,83 @@ enum PendingInstallOutcome: Equatable {
 
 enum PendingInstallResolver {
     static let staleAfter: TimeInterval = 24 * 3600
+    static let restartGrace: TimeInterval = 10 * 60
 
+    /// nil means "no verdict yet". After E6 the old version is only reported as not finished once, after the grace
+    /// period; before E6 was sent the record never outlives its first verdict.
     static func resolve(_ p: PendingInstall, serial: String, deviceVersion: FirmwareVersion?, now: Date) -> PendingInstallOutcome? {
         guard p.serial == serial, let v = deviceVersion else { return nil }
         if v == p.toVersion { return .updated(v) }
         if now.timeIntervalSince(p.startedAt) > staleAfter { return .discard }
         switch p.phase {
-        case .downloading: return .discard
-        case .installing, .restarting: return .notFinished
+        case .downloading:
+            return .discard
+        case .installing:
+            return .notFinished
+        case .restarting:
+            let since = now.timeIntervalSince(p.restartedAt ?? p.startedAt)
+            if since < restartGrace || p.reported { return nil }
+            return .notFinished
         }
+    }
+
+    /// The record to store after a verdict; nil deletes it.
+    static func afterOutcome(_ p: PendingInstall, _ outcome: PendingInstallOutcome) -> PendingInstall? {
+        guard outcome == .notFinished, p.phase == .restarting else { return nil }
+        var kept = p
+        kept.reported = true
+        return kept
+    }
+
+    /// Whether the record survives the end of an install run. Once E6 was sent only success clears it.
+    static func keepsRecordAfterRun(succeeded: Bool, phase: FirmwarePhase?) -> Bool {
+        return !succeeded && phase == .restarting
+    }
+}
+
+enum FirmwareApplyDecision: Equatable {
+    case done
+    case wait
+    case fail
+}
+
+enum FirmwareApplyPolicy {
+    static let window: TimeInterval = 90
+
+    /// After E6 on the last part: the target version ends the wait, an older or unreadable one keeps it going until
+    /// the window from the trigger has passed.
+    static func decide(reported: FirmwareVersion?, target: FirmwareVersion, elapsed: TimeInterval,
+                       window: TimeInterval = FirmwareApplyPolicy.window) -> FirmwareApplyDecision {
+        if reported == target { return .done }
+        return elapsed >= window ? .fail : .wait
+    }
+}
+
+/// Splits the package stream into write-sized pieces: every chunk is exactly `chunkSize` bytes except the last one,
+/// regardless of how the reads were sized.
+struct OTAChunker {
+    let chunkSize: Int
+    private var buffer = Data()
+
+    init(chunkSize: Int) {
+        self.chunkSize = max(1, chunkSize)
+    }
+
+    mutating func push(_ data: Data) -> [Data] {
+        buffer.append(data)
+        var out: [Data] = []
+        var start = buffer.startIndex
+        while buffer.endIndex - start >= chunkSize {
+            out.append(Data(buffer[start..<start + chunkSize]))
+            start += chunkSize
+        }
+        buffer = Data(buffer[start..<buffer.endIndex])
+        return out
+    }
+
+    mutating func finish() -> Data? {
+        defer { buffer = Data() }
+        return buffer.isEmpty ? nil : buffer
     }
 }
 

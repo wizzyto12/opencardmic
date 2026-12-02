@@ -13,6 +13,7 @@ actor FirmwareInstaller {
     }
 
     static let reconnectWindow: TimeInterval = 120
+    static let applyWindow = FirmwareApplyPolicy.window
     static let reconnectPause: UInt64 = 3_000_000_000
 
     private var running = false
@@ -82,7 +83,19 @@ actor FirmwareInstaller {
             try await hooks.session.otaTrigger(target: part.target)
             await say("\(part.target.rawValue): link dropped, waiting for the device")
 
-            let info = try await reconnect(hooks: hooks, say: say)
+            let triggerAt = Date()
+            let deadline = triggerAt.addingTimeInterval(isLast ? FirmwareInstaller.applyWindow : FirmwareInstaller.reconnectWindow)
+            var info = try await reconnect(hooks: hooks, deadline: deadline, say: say)
+            if isLast {
+                while FirmwareApplyPolicy.decide(reported: FirmwareVersion(info.version ?? ""),
+                                                 target: release.version,
+                                                 elapsed: Date().timeIntervalSince(triggerAt)) == .wait {
+                    await say("\(part.target.rawValue): still on \(info.version ?? "an unknown version"), waiting for the update to apply")
+                    await hooks.session.disconnect()
+                    try await Task.sleep(nanoseconds: FirmwareInstaller.reconnectPause)
+                    info = try await reconnect(hooks: hooks, deadline: deadline, say: say)
+                }
+            }
             completed += part.size
             let reported = FirmwareVersion(info.version ?? "")
             await say("\(part.target.rawValue): back, firmware \(info.version ?? "unknown")")
@@ -97,8 +110,7 @@ actor FirmwareInstaller {
         return confirmed
     }
 
-    private func reconnect(hooks: Hooks, say: (String) async -> Void) async throws -> DeviceInfo {
-        let deadline = Date().addingTimeInterval(FirmwareInstaller.reconnectWindow)
+    private func reconnect(hooks: Hooks, deadline: Date, say: (String) async -> Void) async throws -> DeviceInfo {
         var attempt = 0
         while true {
             attempt += 1

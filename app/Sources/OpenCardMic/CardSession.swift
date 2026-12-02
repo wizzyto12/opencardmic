@@ -724,35 +724,43 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         defer { try? handle.close() }
         let started = Date()
         var sent = 0
+        var read = 0
         var lastReport = Date.distantPast
+        var chunker = OTAChunker(chunkSize: chunk)
         log("Firmware transfer: \(size) B in chunks of \(chunk) B")
-        while sent < size {
+
+        func write(_ piece: Data) async throws {
             try Task.checkCancellation()
-            guard let block = try handle.read(upToCount: 64 * 1024), !block.isEmpty else {
+            if disconnected || p.state != .connected { throw SyncFailure("Connection to device lost") }
+            if let e = terminalError { throw e }
+            do {
+                try await step("write:\(CardProtocol.otaDataCharacteristic)", "firmware write", timeout: 10) {
+                    p.writeValue(piece, for: ch, type: .withResponse)
+                }
+            } catch {
+                if isCancellationError(error) { throw error }
+                if disconnected { throw SyncFailure("Connection to device lost") }
+                throw error
+            }
+            sent += piece.count
+            if Date().timeIntervalSince(lastReport) >= 0.2 {
+                lastReport = Date()
+                progress(sent)
+            }
+        }
+
+        while read < size {
+            try Task.checkCancellation()
+            guard let block = try handle.read(upToCount: min(64 * 1024, size - read)), !block.isEmpty else {
                 throw SyncFailure("The firmware file ended early")
             }
-            var offset = 0
-            while offset < block.count {
-                try Task.checkCancellation()
-                if disconnected || p.state != .connected { throw SyncFailure("Connection to device lost") }
-                if let e = terminalError { throw e }
-                let piece = block.subdata(in: offset..<min(block.count, offset + chunk))
-                do {
-                    try await step("write:\(CardProtocol.otaDataCharacteristic)", "firmware write", timeout: 10) {
-                        p.writeValue(piece, for: ch, type: .withResponse)
-                    }
-                } catch {
-                    if isCancellationError(error) { throw error }
-                    if disconnected { throw SyncFailure("Connection to device lost") }
-                    throw error
-                }
-                offset += piece.count
-                sent += piece.count
-                if Date().timeIntervalSince(lastReport) >= 0.2 {
-                    lastReport = Date()
-                    progress(sent)
-                }
+            read += block.count
+            for piece in chunker.push(block) {
+                try await write(piece)
             }
+        }
+        if let tail = chunker.finish() {
+            try await write(tail)
         }
         progress(sent)
         let elapsed = max(0.001, Date().timeIntervalSince(started))

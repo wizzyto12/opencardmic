@@ -84,6 +84,26 @@ final class FirmwareTests: XCTestCase {
         XCTAssertFalse(FirmwarePolicy.syncPaused(.unknown))
     }
 
+    func testOnlySuccessfulCheckFromCurrentServerCanPauseSync() {
+        let r = release()
+        let server = "url:https://firmware.example.invalid"
+        let otherServer = "url:https://previous.example.invalid"
+        let cases: [(String, String?, String?, Bool, FirmwareStatus, Bool)] = [
+            ("current server, successful check", server, server, true, .required(r), true),
+            ("current server, failed check", server, server, false, .available(r), false),
+            ("different server", otherServer, server, true, .upToDate, false),
+            ("no configured server", server, nil, true, .upToDate, false),
+            ("legacy release with no owner", nil, server, true, .available(r), false),
+            ("no owner and no configured server", nil, nil, true, .upToDate, false)
+        ]
+        for (scenario, owner, current, checkOK, expectedStatus, paused) in cases {
+            let status = FirmwarePolicy.status(device: v("2.4.0"), release: r, releaseServer: owner,
+                                               currentServer: current, lastCheckOK: checkOK)
+            XCTAssertEqual(status, expectedStatus, scenario)
+            XCTAssertEqual(FirmwarePolicy.syncPaused(status), paused, scenario)
+        }
+    }
+
     func testPreflightAllClear() {
         XCTAssertEqual(FirmwarePolicy.preflight(input(), release: release()), [])
     }
@@ -94,6 +114,8 @@ final class FirmwareTests: XCTestCase {
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 70 }, release: r), [])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceRecording = true }, release: r), [.recording])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceWifiOn = true }, release: r), [.wifiOn])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceUsbOn = true }, release: r), [.usbDisk])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceUsbOn = false }, release: r), [])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneCallActive = true }, release: r), [.onCall])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneBattery = 19 }, release: r), [.phoneBattery])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneBattery = 20 }, release: r), [])
@@ -113,13 +135,14 @@ final class FirmwareTests: XCTestCase {
         XCTAssertEqual(FirmwarePolicy.preflight(unknown, release: r), [])
         let all = input {
             $0.deviceBattery = 10; $0.deviceRecording = true; $0.deviceWifiOn = true
-            $0.phoneCallActive = true; $0.phoneBattery = 5; $0.deviceFreeKB = 1
+            $0.deviceUsbOn = true; $0.phoneCallActive = true; $0.phoneBattery = 5; $0.deviceFreeKB = 1
         }
-        XCTAssertEqual(FirmwarePolicy.preflight(all, release: r),
-                       [.lowBattery, .recording, .wifiOn, .onCall, .phoneBattery, .noSpace])
-        XCTAssertEqual([FirmwareBlocker.lowBattery, .recording, .wifiOn, .onCall, .phoneBattery, .noSpace].map { $0.text },
+        let blockers = FirmwarePolicy.preflight(all, release: r)
+        XCTAssertEqual(blockers, [.lowBattery, .recording, .wifiOn, .usbDisk, .onCall, .phoneBattery, .noSpace])
+        XCTAssertEqual(blockers.map(\.text),
                        ["Charge the device to 70%", "Stop recording first", "Turn off the device's Wi-Fi",
-                        "Finish the call first", "Charge your phone", "Free up space on the device"])
+                         "Turn off USB disk mode on the device first",
+                         "Finish the call first", "Charge your phone", "Free up space on the device"])
     }
 
     func testCheckInterval() {
@@ -129,6 +152,18 @@ final class FirmwareTests: XCTestCase {
         XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-6 * 3600), now: now, force: false))
         XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-60), now: now, force: true))
         XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(60), now: now, force: false))
+    }
+
+    func testFailedCheckRetriesAfterFifteenMinutes() {
+        let failedAt = Date(timeIntervalSince1970: 1_000_000)
+        let stamp = FirmwarePolicy.failedCheckStamp(now: failedAt)
+        let retryAt = failedAt.addingTimeInterval(15 * 60)
+
+        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: failedAt, force: false))
+        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: retryAt.addingTimeInterval(-1), force: false))
+        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: retryAt, force: false))
+        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: failedAt, now: retryAt, force: false),
+                       "A successful check still uses the normal six-hour interval")
     }
 
     func testPhaseLabelsAndProgress() {
@@ -149,8 +184,8 @@ final class FirmwareTests: XCTestCase {
         }
         XCTAssertEqual(PendingInstallResolver.resolve(pending(.restarting), serial: "SN1", deviceVersion: v("2.5.0"), now: now),
                        .updated(v("2.5.0")))
-        XCTAssertEqual(PendingInstallResolver.resolve(pending(.restarting), serial: "SN1", deviceVersion: v("1.0.0"), now: now),
-                       .notFinished)
+        XCTAssertNil(PendingInstallResolver.resolve(pending(.restarting), serial: "SN1", deviceVersion: v("1.0.0"), now: now),
+                     "Do not report an unfinished restart while the ten-minute grace period is active")
         XCTAssertEqual(PendingInstallResolver.resolve(pending(.installing), serial: "SN1", deviceVersion: v("1.0.0"), now: now),
                        .notFinished)
         XCTAssertEqual(PendingInstallResolver.resolve(pending(.downloading), serial: "SN1", deviceVersion: v("1.0.0"), now: now),
@@ -166,6 +201,128 @@ final class FirmwareTests: XCTestCase {
                                startedAt: Date(timeIntervalSince1970: 5))
         let back = try JSONDecoder().decode(PendingInstall.self, from: JSONEncoder().encode(p))
         XCTAssertEqual(back, p)
+    }
+
+    func testRestartGraceStartsAtTriggerAndReportsUnfinishedOnlyOnceAcrossRelaunch() throws {
+        let restartedAt = Date(timeIntervalSince1970: 2_000_000)
+        let target = v("2.5.0")
+        let oldVersion = v("2.4.0")
+        let pending = PendingInstall(releaseId: "rel-1", toVersion: target, serial: "SN1", phase: .restarting,
+                                     startedAt: restartedAt.addingTimeInterval(-3600), restartedAt: restartedAt)
+        let graceEnd = restartedAt.addingTimeInterval(10 * 60)
+        let beforeGraceEnd = graceEnd.addingTimeInterval(-1)
+
+        XCTAssertEqual(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: target, now: restartedAt),
+                       .updated(target), "The target version confirms success even within the grace period")
+        XCTAssertNil(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: oldVersion, now: beforeGraceEnd),
+                     "Use restartedAt, not the age of the download or install")
+        let outcome = try XCTUnwrap(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: oldVersion,
+                                                                  now: graceEnd))
+        XCTAssertEqual(outcome, .notFinished)
+
+        let retained = try XCTUnwrap(PendingInstallResolver.afterOutcome(pending, outcome))
+        var expected = pending
+        expected.reported = true
+        XCTAssertEqual(retained, expected)
+        let saved = try JSONEncoder().encode(retained)
+        let reopened = try JSONDecoder().decode(PendingInstall.self, from: saved)
+        XCTAssertEqual(reopened, expected)
+        let later = graceEnd.addingTimeInterval(60)
+        XCTAssertNil(PendingInstallResolver.resolve(reopened, serial: "SN1", deviceVersion: oldVersion, now: later),
+                     "Do not repeat the message after reopening the app")
+        let updated = try XCTUnwrap(PendingInstallResolver.resolve(reopened, serial: "SN1", deviceVersion: target,
+                                                                  now: later))
+        XCTAssertEqual(updated, .updated(target))
+        XCTAssertNil(PendingInstallResolver.afterOutcome(reopened, updated), "Clear the record after success")
+    }
+
+    func testReportedPendingInstallIsDiscardedAfterTwentyFourHours() {
+        let startedAt = Date(timeIntervalSince1970: 2_000_000)
+        let pending = PendingInstall(releaseId: "rel-1", toVersion: v("2.5.0"), serial: "SN1", phase: .restarting,
+                                     startedAt: startedAt, restartedAt: startedAt.addingTimeInterval(60), reported: true)
+        let oldVersion = v("2.4.0")
+        let twentyFourHours = startedAt.addingTimeInterval(24 * 3600)
+
+        XCTAssertNil(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: oldVersion,
+                                                   now: twentyFourHours), "Exactly 24 hours is not stale yet")
+        XCTAssertEqual(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: oldVersion,
+                                                      now: twentyFourHours.addingTimeInterval(1)),
+                       .discard, "Discard a stale install even if the unfinished verdict was already reported")
+        XCTAssertNil(PendingInstallResolver.afterOutcome(pending, .discard))
+    }
+
+    func testLegacyPendingInstallJSONStillDecodesAndUsesStartedAtForGrace() throws {
+        let json = #"{"releaseId":"rel-1","toVersion":"2.5.0","serial":"SN1","phase":"restarting","startedAt":42}"#
+        let pending = try JSONDecoder().decode(PendingInstall.self, from: Data(json.utf8))
+        let startedAt = Date(timeIntervalSinceReferenceDate: 42)
+        XCTAssertEqual(pending, PendingInstall(releaseId: "rel-1", toVersion: v("2.5.0"), serial: "SN1",
+                                               phase: .restarting, startedAt: startedAt, restartedAt: nil, reported: false))
+        XCTAssertEqual(PendingInstallResolver.resolve(pending, serial: "SN1", deviceVersion: v("2.4.0"),
+                                                      now: startedAt.addingTimeInterval(600)), .notFinished)
+    }
+
+    func testOnlyPostTriggerFailureKeepsPendingRecordAfterRun() {
+        XCTAssertTrue(PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: .restarting))
+        XCTAssertFalse(PendingInstallResolver.keepsRecordAfterRun(succeeded: true, phase: .restarting))
+        for phase: FirmwarePhase? in [nil, .downloading, .installing] {
+            XCTAssertFalse(PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: phase))
+        }
+    }
+
+    func testFirmwareApplyWaitsForTargetUntilNinetySecondDeadline() {
+        let target = v("2.5.0")
+        let oldVersion = v("2.4.0")
+
+        XCTAssertEqual(FirmwareApplyPolicy.decide(reported: target, target: target, elapsed: 0), .done)
+        XCTAssertEqual(FirmwareApplyPolicy.decide(reported: target, target: target, elapsed: 91), .done)
+        for reported: FirmwareVersion? in [oldVersion, nil] {
+            XCTAssertEqual(FirmwareApplyPolicy.decide(reported: reported, target: target, elapsed: 89.999), .wait)
+            XCTAssertEqual(FirmwareApplyPolicy.decide(reported: reported, target: target, elapsed: 90), .fail)
+            XCTAssertEqual(FirmwareApplyPolicy.decide(reported: reported, target: target, elapsed: 91), .fail)
+        }
+    }
+
+    func testOTAChunkerKeepsWritesAndBytesIntactAcrossFileReadBoundaries() throws {
+        let bytes = Data((0..<518_656).map { offset in
+            UInt8(truncatingIfNeeded: offset ^ (offset >> 8) ^ (offset >> 16))
+        })
+        let fixedReads: () -> Int = { 65_536 }
+        var seed: UInt64 = 42
+        let unevenReads: () -> Int = {
+            seed = 2_862_933_555_777_941_757 &* seed &+ 3_037_000_493
+            return 1 + Int((seed >> 32) % 70_000)
+        }
+
+        for (scenario, readSize) in [("64 KiB reads", fixedReads), ("seeded uneven reads", unevenReads)] {
+            var chunker = OTAChunker(chunkSize: 500)
+            var chunks: [Data] = []
+            var offset = 0
+            while offset < bytes.count {
+                let end = min(offset + readSize(), bytes.count)
+                chunks.append(contentsOf: chunker.push(bytes.subdata(in: offset..<end)))
+                offset = end
+            }
+
+            XCTAssertEqual(chunks.count, 1_037, scenario)
+            XCTAssertNil(chunks.firstIndex { $0.count != 500 }, "Every write before the tail must be 500 B: \(scenario)")
+            let tail = try XCTUnwrap(chunker.finish(), scenario)
+            XCTAssertEqual(tail.count, 156, scenario)
+            XCTAssertNil(chunker.finish(), "Return the remainder only once: \(scenario)")
+            chunks.append(tail)
+            XCTAssertEqual(Data(chunks.joined()), bytes, "No missing, reordered or duplicated bytes: \(scenario)")
+        }
+    }
+
+    func testOTAChunkerEmitsNoEmptyWritesForEmptyInputOrExactMultiple() {
+        let first = Data(repeating: 0x37, count: 500)
+        let second = Data(repeating: 0x92, count: 500)
+        var chunker = OTAChunker(chunkSize: 500)
+
+        XCTAssertEqual(chunker.push(Data()), [])
+        XCTAssertEqual(chunker.push(first + second.prefix(1)), [first])
+        XCTAssertEqual(chunker.push(Data()), [], "An empty push cannot flush the one buffered byte")
+        XCTAssertEqual(chunker.push(Data(second.dropFirst())), [second])
+        XCTAssertNil(chunker.finish(), "An exact multiple of 500 B has no trailing write")
     }
 
     func testRepliesParse() {
