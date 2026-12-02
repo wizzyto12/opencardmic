@@ -388,15 +388,34 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
 
         log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
+        // Firmware v19 answers 0B 01; v14 never does and ignores everything until E5 sets its clock.
+        // So bind is best-effort, E5 always follows, and the 24 reply is the liveness check.
+        freshHandshakeInfo = nil
+        let t0 = Date()
+        func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
         drain(CardProtocol.opBind)
         try await send(CardProtocol.encodeBind())
-        if try await wait(CardProtocol.opBind, timeout: 3) == nil {
-            throw SyncFailure("No response to bind (0B 01)")
+        if try await wait(CardProtocol.opBind, timeout: 1) != nil {
+            log("Bind acknowledged after \(ms()) ms")
+            try await pause(0.5)
+        } else {
+            log("Bind not acknowledged (older firmware), continuing after \(ms()) ms")
         }
-        log("Bind response received")
-        try await pause(0.5)
         try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current)))
+        log("E5 sent at \(ms()) ms")
+        do {
+            let info = try await deviceInfo()
+            log("24 reply after \(ms()) ms, firmware \(info.version ?? "unknown")")
+            freshHandshakeInfo = (info, Date())
+        } catch let e as SyncFailure where e.message.hasPrefix("No response to 24") {
+            log("No 24 reply after \(ms()) ms")
+            throw SyncFailure("Connected, but the device isn't responding to commands.")
+        }
     }
+
+    /// The 24 reply read at the end of the handshake, reusable once within a few seconds so callers
+    /// don't ask twice.
+    private var freshHandshakeInfo: (DeviceInfo, Date)?
 
     /// Cleanup path used after success, error, Stop and release: no commands are sent, the link is just cut.
     /// The wait for confirmation is bounded and happens even when the caller is cancelled. An unconfirmed
@@ -480,6 +499,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     // MARK: high-level operations
 
     func deviceInfo() async throws -> DeviceInfo {
+        if let (info, at) = freshHandshakeInfo {
+            freshHandshakeInfo = nil
+            if Date().timeIntervalSince(at) < 3 { return info }
+        }
         drain(CardProtocol.opDeviceInfo)
         try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
         guard let payload = try await wait(CardProtocol.opDeviceInfo, timeout: 3) else {

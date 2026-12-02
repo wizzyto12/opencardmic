@@ -2,6 +2,19 @@ import XCTest
 @testable import OpenCardMic
 
 final class ProtocolTests: XCTestCase {
+    func testDeviceInfoParsesV14AndV19Firmware() {
+        let head: [UInt8] = [0, 0, 0, 0x21, 0, 2, 4]
+        for (tail, ver, used, total) in [("v14.29.26416/60802528", "v14.29.26", 416, 60802528),
+                                         ("v19.29.26224/60802528", "v19.29.26", 224, 60802528)] {
+            let info = CardProtocol.parseDeviceInfo(head + Array(tail.utf8))
+            XCTAssertEqual(info?.version, ver)
+            XCTAssertEqual(info?.battery, 0x21)
+            let s = CardProtocol.parseStorage(deviceInfoTail: info?.tailText ?? "")
+            XCTAssertEqual(s?.usedKB, used)
+            XCTAssertEqual(s?.totalKB, total)
+        }
+    }
+
     private func assertAllowed(_ frame: [UInt8], file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertNoThrow(try CardProtocol.validate(frame), file: file, line: line)
     }
