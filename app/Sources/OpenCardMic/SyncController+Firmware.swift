@@ -31,7 +31,7 @@ extension SyncController {
     private var currentServerKey: String? {
         return serverConfig.map { ServerKey.normalizedURL($0.url) }
     }
-    private var pendingKey: String { return "firmware.pending" }
+    var pendingKey: String { return "firmware.pending" }
 
     private func storedRelease(_ serial: String) -> FirmwareRelease? {
         guard let data = defaults.data(forKey: releaseKey(serial)) else { return nil }
@@ -353,9 +353,11 @@ extension SyncController {
             log("Firmware update finished after \(ms()) ms: device is on \(version)")
         } catch is FirmwareBlockedError {
             result = .ready
-        } catch is CardLockFailure {
-            // A locked device drops F6/E6 silently. The pairing prompt is already on the home screen.
-            log("Firmware update stopped: the device is locked and needs pairing")
+        } catch where FirmwareNeedsPairing.isNeedsPairing(error) {
+            // Before E6: a locked device drops F6/E6 silently. After E6: the device restarted and lost its RAM key,
+            // so it is installed but locked. Either way the pairing prompt is already on the home screen, and the
+            // pending-install record (kept below once E6 was sent) is resolved by the version check after pairing.
+            log("Firmware update paused: the device is locked and needs pairing")
             result = .ready
         } catch {
             if isCancellationError(error) {

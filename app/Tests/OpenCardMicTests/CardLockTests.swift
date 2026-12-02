@@ -20,7 +20,7 @@ private final class MemoryKeyStore: CardKeyStore {
     func saveKey(_ key: [UInt8]) -> Bool { saves += 1; self.key = key; return true }
 }
 
-/// Plays firmware s6a: boots locked with no key; while locked only A3, A5-A8 answer, every other write
+/// Plays firmware s6a: boots locked with no key; while locked only A3, A5-A8 and E1 answer, every other write
 /// "succeeds" and produces no notification. A5 only inside the pairing window, one A7 try per A6.
 private final class FakeCard: CardLockTransport {
     var locked = true
@@ -34,6 +34,7 @@ private final class FakeCard: CardLockTransport {
     var presses = 0
     /// Presses added per A8 poll; the window opens when 5 is reached.
     var pressesPerPoll = 0
+    var statusPayload: [UInt8] = [0, 0, 0, 0x21, 0, 2, 4] + Array("v19.29.26224/60802528".utf8)
 
     func restart() { locked = true; ramKey = nil; windowOpen = false; presses = 0 }
 
@@ -65,7 +66,10 @@ private final class FakeCard: CardLockTransport {
             if ok { locked = false }
             return [ok ? 0x01 : 0x00]
         case 0xE1:
-            return locked ? nil : [90]
+            return [90]
+        case 0x0B, 0xE5, 0x24:
+            guard !locked else { return nil }
+            return op == 0x24 ? statusPayload : [0x00]
         default:
             return locked ? nil : [0x00]
         }
@@ -144,7 +148,7 @@ final class CardLockTests: XCTestCase {
         let store = MemoryKeyStore()
         let r = try await unlocker(card, store).unlock()
         XCTAssertEqual(r, .needsPairing)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1])
         XCTAssertEqual(store.saves, 0)
     }
 
@@ -161,7 +165,6 @@ final class CardLockTests: XCTestCase {
         XCTAssertFalse(card.locked)
         XCTAssertEqual(card.sent.filter { $0[0] == 0xA5 }.count, 1)
         XCTAssertEqual(card.sent.last?.first, 0xA5)
-        XCTAssertFalse(card.sent.contains { $0[0] == 0xE1 })
     }
 
     func testPairingTimesOutWhenWindowNeverOpens() async throws {
@@ -223,7 +226,7 @@ final class CardLockTests: XCTestCase {
         card.sent = []
         let r = try await u.unlock()
         XCTAssertEqual(r, .needsPairing)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA6, 0xA7])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1, 0xA6, 0xA7])
         XCTAssertEqual(store.key, key)
         XCTAssertEqual(store.saves, 1)
         XCTAssertTrue(card.locked)
@@ -235,8 +238,8 @@ final class CardLockTests: XCTestCase {
         card.ramKey = key
         let r = try await unlocker(card, MemoryKeyStore(key)).unlock()
         XCTAssertEqual(r, .unlocked(.authenticated))
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA6, 0xA7])
-        XCTAssertEqual(Array(card.sent[2].dropFirst()), CardLock.authMAC(key: key, nonce: CardLock.encodeLE32(card.nonce)))
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1, 0xA6, 0xA7])
+        XCTAssertEqual(Array(card.sent[3].dropFirst()), CardLock.authMAC(key: key, nonce: CardLock.encodeLE32(card.nonce)))
     }
 
     func testUnlockedCardWithoutKeyIsLeftAlone() async throws {
@@ -270,5 +273,71 @@ final class CardLockTests: XCTestCase {
     func testLockFailureTextIsNotATimeout() {
         XCTAssertEqual(CardLockFailure(status: .needsPairing).errorDescription, "Device locked")
         XCTAssertEqual(CardLockFailure(status: .pairTimedOut).errorDescription, CardLockStatus.pairTimedOutMessage)
+    }
+
+    // MARK: connect order
+
+    private func handshake(_ card: FakeCard, _ store: CardKeyStore, pairing: Bool = false) -> ConnectHandshake {
+        var u = unlocker(card, store)
+        u.pollInterval = 0
+        return ConnectHandshake(
+            unlock: { try await u.unlock(pairing: pairing) },
+            bind: { try await card.exchange([0x0B, 0x01], reply: 0x0B, timeout: 1) != nil },
+            setClock: { _ = try await card.exchange([0xE5, 0, 0, 0, 0], reply: 0xE5, timeout: 1) },
+            readInfo: {
+                guard let p = try await card.exchange([0x24], reply: 0x24, timeout: 3) else { return nil }
+                return CardProtocol.parseDeviceInfo(p)
+            })
+    }
+
+    func testLockedCardWithStoredKeyGetsThroughConnectAndHandshake() async throws {
+        let card = FakeCard()
+        let key = (0..<32).map { UInt8($0 + 1) }
+        card.ramKey = key
+        let result = try await handshake(card, MemoryKeyStore(key)).run()
+        guard case .ready(let info) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(info.version, "v19.29.26")
+        // A3 and the unlock come before the first 0B/E5/24.
+        let ops = card.sent.map { $0[0] }
+        XCTAssertEqual(ops, [0xA3, 0xE1, 0xA6, 0xA7, 0x0B, 0xE5, 0x24])
+    }
+
+    func testLockedCardWithoutKeyEndsInNeedsPairingNotHandshakeTimeout() async throws {
+        let card = FakeCard()
+        let result = try await handshake(card, MemoryKeyStore()).run()
+        guard case .locked(let outcome) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(outcome, .needsPairing)
+        XCTAssertFalse(card.sent.contains { [0x0B, 0xE5, 0x24].contains($0[0]) })
+    }
+
+    func testRestartedCardAfterFirmwareInstallNeedsPairingThenHandshakeWorks() async throws {
+        let card = FakeCard()
+        card.pressesPerPoll = 5
+        let store = MemoryKeyStore((0..<32).map { UInt8($0) })
+        let first = try await handshake(card, store).run()
+        guard case .locked(.needsPairing) = first else { return XCTFail("\(first)") }
+        let paired = try await handshake(card, store, pairing: true).run()
+        guard case .ready = paired else { return XCTFail("\(paired)") }
+    }
+
+    func testLegacyCardGoesStraightToTheOldHandshake() async throws {
+        let card = FakeCard()
+        card.noA3 = true
+        card.locked = false
+        let result = try await handshake(card, MemoryKeyStore()).run()
+        guard case .ready = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24])
+    }
+
+    func testNeedsPairingAfterFirmwareRestartIsNotAFailure() {
+        XCTAssertTrue(FirmwareNeedsPairing.isNeedsPairing(CardLockFailure(status: .needsPairing)))
+        XCTAssertTrue(FirmwareNeedsPairing.isNeedsPairing(FirmwareNeedsPairing()))
+        XCTAssertFalse(FirmwareNeedsPairing.isNeedsPairing(CardLockFailure(status: .pairTimedOut)))
+        XCTAssertFalse(FirmwareNeedsPairing.isNeedsPairing(SyncFailure("The device didn't come back")))
+        // The pending record survives the run, and a later version check resolves it.
+        XCTAssertTrue(PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: .restarting))
+        let v = FirmwareVersion("v19.29.27")!
+        let p = PendingInstall(releaseId: "r", toVersion: v, serial: "S", phase: .restarting, startedAt: Date())
+        XCTAssertEqual(PendingInstallResolver.resolve(p, serial: "S", deviceVersion: v, now: Date()), .updated(v))
     }
 }

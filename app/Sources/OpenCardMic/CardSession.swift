@@ -400,35 +400,57 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
 
         log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
-        try await unlockCard()
+        // A3 + unlock FIRST: a locked card silently drops 0B, E5 and 24, so the handshake below can only follow it.
         // Firmware v19 answers 0B 01; v14 never does and ignores everything until E5 sets its clock.
         // So bind is best-effort, E5 always follows, and the 24 reply is the liveness check.
         freshHandshakeInfo = nil
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
-        drain(CardProtocol.opBind)
-        try await send(CardProtocol.encodeBind())
-        if try await wait(CardProtocol.opBind, timeout: 1) != nil {
-            log("Bind acknowledged after \(ms()) ms")
-            try await pause(0.5)
-        } else {
-            log("Bind not acknowledged (older firmware), continuing after \(ms()) ms")
-        }
-        try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current)))
-        log("E5 sent at \(ms()) ms")
-        do {
-            let info = try await deviceInfo()
-            log("24 reply after \(ms()) ms, firmware \(info.version ?? "unknown")")
+        let handshake = ConnectHandshake(
+            unlock: { [self] in try await runUnlock() },
+            bind: { [self] in
+                drain(CardProtocol.opBind)
+                try await send(CardProtocol.encodeBind())
+                if try await wait(CardProtocol.opBind, timeout: 1) != nil {
+                    log("Bind acknowledged after \(ms()) ms")
+                    try await pause(0.5)
+                    return true
+                }
+                log("Bind not acknowledged (older firmware), continuing after \(ms()) ms")
+                return false
+            },
+            setClock: { [self] in
+                try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current)))
+                log("E5 sent at \(ms()) ms")
+            },
+            readInfo: { [self] in
+                do {
+                    let info = try await deviceInfo()
+                    log("24 reply after \(ms()) ms, firmware \(info.version ?? "unknown")")
+                    return info
+                } catch let e as SyncFailure where e.message.hasPrefix("No response to 24") {
+                    log("No 24 reply after \(ms()) ms")
+                    return nil
+                }
+            })
+        switch try await handshake.run() {
+        case .ready(let info):
             freshHandshakeInfo = (info, Date())
-        } catch let e as SyncFailure where e.message.hasPrefix("No response to 24") {
-            log("No 24 reply after \(ms()) ms")
+        case .locked(let outcome):
+            switch outcome {
+            case .needsPairing: throw CardLockFailure(status: .needsPairing)
+            case .pairRejected: throw CardLockFailure(status: .pairRejected)
+            case .pairTimedOut: throw CardLockFailure(status: .pairTimedOut)
+            default: throw SyncFailure("Connected, but the device isn't responding to commands.")
+            }
+        case .noStatusReply:
             throw SyncFailure("Connected, but the device isn't responding to commands.")
         }
     }
 
     /// Runs before bind, the clock, every read and the firmware updater: a locked card silently drops all of
-    /// those. A failure is a `CardLockFailure`, never a timeout.
-    private func unlockCard() async throws {
+    /// those. Reports the result to the UI and returns it; the caller turns a failure into a `CardLockFailure`.
+    private func runUnlock() async throws -> UnlockOutcome {
         let pairing = allowPairing
         allowPairing = false
         var unlocker = CardUnlocker(transport: self, store: keyStore)
@@ -444,18 +466,16 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .needsPairing:
             log("Device is locked and needs pairing")
             onLockStatus?(.needsPairing)
-            throw CardLockFailure(status: .needsPairing)
         case .pairRejected:
             log("Device didn't accept the pairing")
             onLockStatus?(.pairRejected)
-            throw CardLockFailure(status: .pairRejected)
         case .pairTimedOut:
             log("Pairing window didn't open in time")
             onLockStatus?(.pairTimedOut)
-            throw CardLockFailure(status: .pairTimedOut)
         case .noResponse:
-            throw SyncFailure("Connected, but the device isn't responding to commands.")
+            break
         }
+        return outcome
     }
 
     /// A8 pairing progress; nil when the firmware has no A8.

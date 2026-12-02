@@ -6,13 +6,14 @@ import CryptoKit
 // MARK: - Card access lock
 //
 // IMPORTANT (read this before touching the lock code), firmware s6a and later:
+// - While locked the card answers only A3, A5-A8, E1 (battery) and F3/E4 (switch-off, query). Everything else is dropped.
 // - Every Bluetooth connection starts LOCKED. Each connect unlocks with A3 -> A6 -> nonce -> A7 <HMAC>. The card
 //   consumes every nonce, so there is exactly one A7 try per A6.
 // - The key lives in the card's RAM only. After a restart (empty battery, long press) A7 returns [A7, 00]. The
 //   app can NOT re-provision silently: A5 <key> is accepted only while a 60-second pairing window is open, which
 //   the user opens by pressing the device button 5 times quickly. Outside the window the card answers [A5, 00].
 // - A8 -> [A8, presses, window_open] reports the progress of the 5 presses; it is allowed while locked.
-// - While locked the card silently drops everything else (the write succeeds, no reply), including E1 and the
+// - While locked the card silently drops everything else (the write succeeds, no reply), including 0B, E5, 24 and the
 //   firmware-update commands F6/E6. So nothing but A3/A5/A6/A7/A8 may run before the unlock succeeded.
 // - A card that never answers A3 is a stock card without the lock: the legacy path, nothing extra is sent.
 //
@@ -213,13 +214,11 @@ struct CardUnlocker {
             log("A3 got no usable reply: treating the card as a plain card without a lock")
             return .unlocked(.notLocked)
         }
-        if !d.locked {
-            // A locked card drops E1, so the battery liveness check only makes sense on an unlocked one.
-            guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
-                return .noResponse
-            }
-            return .unlocked(.notLocked)
+        // E1 is on the allowed list while locked (s6a), so it works as the liveness check either way.
+        guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
+            return .noResponse
         }
+        if !d.locked { return .unlocked(.notLocked) }
         if !pairing {
             guard let key = store.loadKey(), key.count == CardLock.keyLength else { return .needsPairing }
             guard let nonceReply = try await transport.exchange(CardLock.encodeChallenge(), reply: CardLock.opChallenge, timeout: replyTimeout),
@@ -262,5 +261,35 @@ struct CardUnlocker {
             return .pairRejected
         }
         return .unlocked(.paired)
+    }
+}
+
+// MARK: - connect order (pure, testable)
+
+/// The order of a connection after the subscriptions: A3 + unlock first, only then 0B, E5 and 24. A locked card
+/// silently drops all three, so running them first would fail the connection with a handshake timeout before the
+/// lock was ever looked at. A silent A3 (stock firmware) unlocks as the legacy path, so the old handshake follows.
+struct ConnectHandshake {
+    var unlock: () async throws -> UnlockOutcome
+    /// True when the card acknowledged 0B. Not required.
+    var bind: () async throws -> Bool
+    var setClock: () async throws -> Void
+    /// nil when 24 got no reply.
+    var readInfo: () async throws -> DeviceInfo?
+
+    enum Result {
+        case ready(DeviceInfo)
+        /// Still locked (needs pairing, pairing failed) or the link died: the handshake was not attempted.
+        case locked(UnlockOutcome)
+        case noStatusReply
+    }
+
+    func run() async throws -> Result {
+        let outcome = try await unlock()
+        guard case .unlocked = outcome else { return .locked(outcome) }
+        _ = try await bind()
+        try await setClock()
+        guard let info = try await readInfo() else { return .noStatusReply }
+        return .ready(info)
     }
 }

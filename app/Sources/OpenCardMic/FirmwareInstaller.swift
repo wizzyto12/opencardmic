@@ -119,6 +119,10 @@ actor FirmwareInstaller {
                 await say("reconnected on attempt \(attempt)")
                 return info
             } catch {
+                if FirmwareNeedsPairing.isNeedsPairing(error) {
+                    await say("device is back but locked (its key is gone after the restart); pairing needed")
+                    throw FirmwareNeedsPairing()
+                }
                 await say("reconnect attempt \(attempt) failed: \(error.localizedDescription)")
                 if Date() > deadline { throw SyncFailure("The device didn't come back") }
                 try await Task.sleep(nanoseconds: FirmwareInstaller.reconnectPause)

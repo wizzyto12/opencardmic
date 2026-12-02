@@ -500,6 +500,12 @@ extension SyncController {
                 s.onPairProgress = { [weak self] n in self?.pairPresses = n }
                 try await self.openLink(card, connectTimeout: 20, scan: false)
                 self.log("Device paired")
+                if self.defaults.data(forKey: self.pendingKey) != nil {
+                    // A firmware install is waiting for its version check (24 was dropped while locked).
+                    if let info = try? await s.deviceInfo() {
+                        self.firmwareObserved(serial: card.serial, info: info, storage: nil)
+                    }
+                }
                 if !self.persistentWanted { await s.disconnect() }
             } catch {
                 self.log("Pairing failed: \(error.localizedDescription)")

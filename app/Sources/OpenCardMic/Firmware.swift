@@ -357,6 +357,16 @@ enum PendingInstallResolver {
     }
 }
 
+/// After E6 the device restarts and its RAM key is gone, so s6a boots locked and drops 24. A reconnect that ends in
+/// "needs pairing" therefore means "installed, pair to finish", never a failed install and never a reason to retry.
+struct FirmwareNeedsPairing: Error, LocalizedError {
+    var errorDescription: String? { "Pair this device to finish the update" }
+
+    static func isNeedsPairing(_ error: Error) -> Bool {
+        (error as? FirmwareNeedsPairing) != nil || (error as? CardLockFailure)?.status == .needsPairing
+    }
+}
+
 enum FirmwareApplyDecision: Equatable {
     case done
     case wait
