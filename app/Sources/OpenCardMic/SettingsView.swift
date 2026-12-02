@@ -3,7 +3,7 @@ import SwiftUI
 enum SettingsRoute: Hashable {
     case device(String)
     case logs
-    case firmware
+    case server
 }
 
 struct SettingsView: View {
@@ -13,17 +13,17 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var path: [SettingsRoute] = []
     @State private var showSetup = false
-    @State private var showRemoveServer = false
+    @State private var showFirmware = false
     @State private var forgetTarget: PairedCard?
 
     var body: some View {
         NavigationStack(path: $path) {
             Form {
                 serverSection
+                devicesSection
                 syncSection
                 callsSection
                 cleanupSection
-                devicesSection
                 diagnosticsSection
                 versionSection
             }
@@ -38,9 +38,9 @@ struct SettingsView: View {
                 switch route {
                 case .device(let serial):
                     DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() },
-                                   openFirmware: { path.append(.firmware) })
-                case .firmware:
-                    FirmwareUpdateView(controller: controller)
+                                   openFirmware: { showFirmware = true })
+                case .server:
+                    ServerDetailView(controller: controller, showSetup: $showSetup, onRemoved: { path.removeAll() })
                 case .logs:
                     LogsView(store: controller.logStore, onCopy: { controller.copyLog() })
                 }
@@ -48,15 +48,8 @@ struct SettingsView: View {
             .sheet(isPresented: $showSetup) {
                 ServerSetupView(controller: controller, close: { showSetup = false })
             }
-            .confirmationDialog("Remove Server?",
-                                isPresented: $showRemoveServer,
-                                titleVisibility: .visible) {
-                Button("Remove", role: .destructive) { controller.clearServer() }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                if let cfg = controller.serverConfig {
-                    Text("\(cfg.name)\n\(cfg.url)")
-                }
+            .sheet(isPresented: $showFirmware) {
+                FirmwareUpdateSheet(controller: controller, close: { showFirmware = false })
             }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
             .setupConfirmation(controller: controller, active: !showSetup)
@@ -71,31 +64,22 @@ struct SettingsView: View {
     private var serverSection: some View {
         Section("Server") {
             if let cfg = controller.serverConfig {
-                VStack(alignment: .leading, spacing: 6) {
-                    ViewThatFits {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(cfg.name).font(.body.weight(.semibold))
-                            Spacer(minLength: 8)
-                            ServerStatusLabel(status: controller.serverStatus)
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(cfg.name).font(.body.weight(.semibold))
+                NavigationLink(value: SettingsRoute.server) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "server.rack")
+                            .font(.title3)
+                            .foregroundColor(.secondary)
+                            .frame(width: 34)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(cfg.name)
+                                .font(.headline)
                             ServerStatusLabel(status: controller.serverStatus)
                         }
                     }
-                    Text(cfg.url)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .textSelection(.enabled)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .accessibilityElement(children: .combine)
                 }
-                if controller.serverStatus == .unreachable {
-                    Button("Retry") { controller.recheckServer() }
-                        .disabled(controller.running)
-                }
-                Button("Change Server") { showSetup = true }
-                    .disabled(controller.running)
-                Button("Remove", role: .destructive) { showRemoveServer = true }
-                    .disabled(controller.running)
             } else {
                 Text("No server connected")
                     .foregroundColor(.secondary)
@@ -134,18 +118,15 @@ struct SettingsView: View {
                 }
                 Toggle("Notify on start and end", isOn: Binding(get: { controller.callSettings.notify },
                                                                 set: { controller.setCallNotify($0) }))
-                Toggle("Keep running in background (experimental)",
+                Toggle("Keep running in background",
                        isOn: Binding(get: { controller.callSettings.keepAlive },
                                      set: { controller.setCallKeepAlive($0) }))
-                Text("Without this, the app may miss the end of a call and the safety limit becomes the fallback.")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
             }
         } header: {
             Text("Calls")
         } footer: {
             Text(controller.callSettings.enabled
-                 ? "The app keeps the device connected and starts recording when a call connects. The app stops it at the safety limit; the device itself stops at 5 hours. Without \"Keep running in background\" the app may miss the end of a call, and the safety limit becomes the fallback. The experimental option plays silent audio and uses more battery."
+                 ? "Automatically starts and stops call recording for calls from any app. Uses noticeably more battery."
                  : "When on, the device records phone calls and the app downloads them afterwards.")
         }
     }
@@ -187,35 +168,24 @@ struct SettingsView: View {
         }
     }
 
-    private func metaLine(_ meta: CardMeta?) -> String? {
-        guard let meta = meta else { return nil }
-        var parts: [String] = []
-        if let b = meta.battery { parts.append("Last battery: \(b)%") }
-        if let f = meta.firmware, !f.isEmpty { parts.append(f) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
     private func deviceRow(_ card: PairedCard) -> some View {
         let selected = card.serial == controller.selectedSerial
-        let meta = metaLine(controller.cardMeta[card.serial])
+        let subtitle = DeviceRowText.subtitle(released: controller.isReleased(card.serial),
+                                              battery: controller.cardMeta[card.serial]?.battery)
         return HStack(spacing: 8) {
             Button {
                 controller.selectCard(card.serial)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    DeviceGlyph(width: 34, height: 26)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(card.name)
                             .font(.headline)
                             .foregroundColor(.primary)
-                        Text(controller.isReleased(card.serial) ? "SN \(card.serial) · Released" : "SN \(card.serial)")
+                        Text(subtitle)
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.leading)
-                        if let meta = meta {
-                            Text(meta)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
                     }
                     Spacer(minLength: 4)
                     if selected {
@@ -229,8 +199,8 @@ struct SettingsView: View {
             }
             .buttonStyle(.plain)
             .disabled(controller.running || controller.addPhase != nil)
-            .accessibilityLabel("\(card.name), serial number \(card.serial)")
-            .accessibilityValue(selected ? "Selected" : (meta ?? ""))
+            .accessibilityLabel(card.name)
+            .accessibilityValue(subtitle)
             .accessibilityAddTraits(selected ? .isSelected : [])
 
             Button {
@@ -264,45 +234,7 @@ struct SettingsView: View {
                 .disabled(diagnosticsDisabled)
             Button("Read record state") { controller.runDiagnostic(.readState) }
                 .disabled(diagnosticsDisabled)
-            Button("Read lock counters") { controller.runDiagnostic(.readLock) }
-                .disabled(diagnosticsDisabled)
-            if let d = controller.lockDiagnostics {
-                lockRow("Locked", d.locked ? "yes" : "no")
-                lockRow("Provisioned", d.provisioned ? "yes" : "no")
-                lockRow("Allowed", "\(d.allowed)")
-                lockRow("Would block", "\(d.wouldBlock)")
-                lockRow("Dropped", "\(d.dropped)")
-                lockRow("Total", "\(d.total)")
-                lockRow("Blocked run", "\(d.blockedRun)")
-                if let ps = controller.pairingState {
-                    lockRow("Button presses", "\(ps.presses)")
-                    lockRow("Pairing window", ps.windowOpen ? "open" : "closed")
-                }
-            } else if let note = controller.lockDiagnosticsNote {
-                Text(note).font(.caption).foregroundColor(.secondary)
-            }
-            if controller.pairBusy {
-                Text(CardLockStatus.pairInstruction).font(.caption)
-                if let n = controller.pairPresses { lockRow("Button presses", CardLockStatus.pairProgress(n)) }
-            }
-            if controller.cardLock != .unlocked {
-                Button("Pair this device") { controller.pairDevice() }
-                    .disabled(controller.pairBusy || diagnosticsDisabled)
-            }
-            Text(CardLockStatus.ramNote)
-                .font(.caption)
-                .foregroundColor(.secondary)
         }
-    }
-
-    private func lockRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value).foregroundColor(.secondary).monospacedDigit()
-        }
-        .font(.subheadline)
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: version
@@ -363,6 +295,69 @@ struct ServerStatusLabel: View {
             Label("Wrong server key", systemImage: "key")
                 .font(.subheadline)
                 .foregroundColor(.red)
+        }
+    }
+}
+
+struct ServerDetailView: View {
+    @ObservedObject var controller: SyncController
+    @Binding var showSetup: Bool
+    var onRemoved: () -> Void
+
+    @State private var showRemove = false
+
+    var body: some View {
+        if let cfg = controller.serverConfig {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "server.rack")
+                            .font(.title3)
+                            .foregroundColor(.secondary)
+                            .frame(width: 34)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(cfg.name).font(.headline)
+                            ServerStatusLabel(status: controller.serverStatus)
+                        }
+                    }
+                    .frame(minHeight: 44, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    LabeledContent("Server address") {
+                        Text(cfg.url)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                Section {
+                    if controller.serverStatus == .unreachable {
+                        Button("Retry") { controller.recheckServer() }
+                            .frame(minHeight: 44)
+                            .disabled(controller.running)
+                    }
+                    Button("Change Server") { showSetup = true }
+                        .frame(minHeight: 44)
+                        .disabled(controller.running)
+                }
+                Section {
+                    Button("Remove Server", role: .destructive) { showRemove = true }
+                        .frame(minHeight: 44)
+                        .disabled(controller.running)
+                } footer: {
+                    Text("Removes this server from the app. Your recordings stay on the server.")
+                }
+            }
+            .navigationTitle("Server")
+            .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("Remove Server?", isPresented: $showRemove, titleVisibility: .visible) {
+                Button("Remove", role: .destructive) { controller.clearServer() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("\(cfg.name)\n\(cfg.url)")
+            }
+        } else {
+            Color.clear
+                .onAppear { onRemoved() }
         }
     }
 }
@@ -464,9 +459,26 @@ struct DeviceInfoView: View {
                 .buttonStyle(.borderless)
                 .accessibilityHint("Opens Device Update")
             case .upToDate:
-                Text("Up to date")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                VStack(alignment: .trailing, spacing: 2) {
+                    if controller.firmwareChecking {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking for updates…")
+                        }
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .frame(minHeight: 44)
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        Text("Up to date")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        Button("Check for Updates") { controller.checkFirmware(force: true) }
+                            .font(.subheadline)
+                            .buttonStyle(.borderless)
+                            .frame(minHeight: 44)
+                    }
+                }
             case .unknown:
                 EmptyView()
             }
@@ -512,6 +524,7 @@ struct DeviceInfoView: View {
         }
         .navigationTitle("Device Info")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if card.serial == controller.selectedSerial { controller.checkFirmware(force: true) } }
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: onGone)
     }
 }
