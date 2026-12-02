@@ -3,16 +3,45 @@ import SwiftUI
 struct HomeView: View {
     @ObservedObject var controller: SyncController
     var openSetup: () -> Void
+    var openFirmware: () -> Void = {}
     @State private var player = InlinePlayer()
 
     var body: some View {
         List {
+            firmwareSection
             bannerSection
             primarySection
             recordingsSection
         }
         .listStyle(.insetGrouped)
         .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
+    }
+
+    @ViewBuilder
+    private var firmwareSection: some View {
+        if controller.selectedCard != nil, !controller.selectedReleased, let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
+            Section {
+                Button { openFirmware() } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: notice.required ? "exclamationmark.triangle" : "arrow.down.circle")
+                            .foregroundColor(notice.required ? .orange : .blue)
+                            .accessibilityHidden(true)
+                        Text(notice.text)
+                            .font(.subheadline)
+                            .foregroundColor(.primary)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Color(uiColor: .tertiaryLabel))
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Device Update")
+            }
+        }
     }
 
     @ViewBuilder
@@ -259,7 +288,8 @@ struct HeroView: View {
                                       pending: controller.pendingUploadCount,
                                       lastSyncOK: controller.lastSyncOK,
                                       serverOK: controller.serverStatus.isOK,
-                                      hasLastSync: controller.lastSync != nil)
+                                      hasLastSync: controller.lastSync != nil,
+                                      syncPaused: FirmwarePolicy.syncPaused(controller.firmwareStatus))
     }
 
     private var idleView: some View {
@@ -287,7 +317,8 @@ struct HeroView: View {
             .buttonBorderShape(.roundedRectangle(radius: 12))
             .controlSize(.large)
             .tint(.blue)
-            .disabled(controller.running || controller.selectedCard == nil || controller.addPhase != nil)
+            .disabled(controller.running || controller.selectedCard == nil || controller.addPhase != nil
+                      || controller.firmwareBusy || FirmwarePolicy.syncPaused(controller.firmwareStatus))
         }
     }
 

@@ -6,12 +6,13 @@ struct ContentView: View {
 
     @State private var showSettings = false
     @State private var showSetup = false
+    @State private var showFirmware = false
     @State private var addSheetShown = false
     @State private var addAfterSettings = false
 
     var body: some View {
         NavigationStack {
-            HomeView(controller: controller, openSetup: { showSetup = true })
+            HomeView(controller: controller, openSetup: { showSetup = true }, openFirmware: { showFirmware = true })
                 .navigationTitle("OpenCardMic")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
@@ -24,6 +25,9 @@ struct ContentView: View {
                 }
                 .sheet(isPresented: $showSetup) {
                     ServerSetupView(controller: controller, close: { showSetup = false })
+                }
+                .navigationDestination(isPresented: $showFirmware) {
+                    FirmwareUpdateView(controller: controller)
                 }
         }
         .tint(.blue)
@@ -50,6 +54,9 @@ struct ContentView: View {
         }
         .onChange(of: controller.addPhase) { phase in
             updateAddSheet(phase)
+        }
+        .onChange(of: controller.firmwareAttention) { attention in
+            if attention && !showSettings { showFirmware = true }
         }
         .onChange(of: controller.setupError) { error in
             if error != nil && !showSettings && !showSetup {

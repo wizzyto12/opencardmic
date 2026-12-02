@@ -3,6 +3,7 @@ import SwiftUI
 enum SettingsRoute: Hashable {
     case device(String)
     case logs
+    case firmware
 }
 
 struct SettingsView: View {
@@ -36,7 +37,10 @@ struct SettingsView: View {
             .navigationDestination(for: SettingsRoute.self) { route in
                 switch route {
                 case .device(let serial):
-                    DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() })
+                    DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() },
+                                   openFirmware: { path.append(.firmware) })
+                case .firmware:
+                    FirmwareUpdateView(controller: controller)
                 case .logs:
                     LogsView(store: controller.logStore, onCopy: { controller.copyLog() })
                 }
@@ -334,6 +338,7 @@ struct DeviceInfoView: View {
     @ObservedObject var controller: SyncController
     var serial: String
     var onGone: () -> Void
+    var openFirmware: () -> Void = {}
 
     @State private var forgetTarget: PairedCard?
 
@@ -409,6 +414,32 @@ struct DeviceInfoView: View {
         }
     }
 
+    @ViewBuilder
+    private func firmwareStatusLine(_ card: PairedCard) -> some View {
+        if card.serial == controller.selectedSerial {
+            switch controller.firmwareStatus {
+            case .available, .required:
+                Button { openFirmware() } label: {
+                    HStack(spacing: 4) {
+                        Text("Update")
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityHint("Opens Device Update")
+            case .upToDate:
+                Text("Up to date")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            case .unknown:
+                EmptyView()
+            }
+        }
+    }
+
     private func form(_ card: PairedCard) -> some View {
         let meta = controller.cardMeta[serial]
         return Form {
@@ -420,7 +451,12 @@ struct DeviceInfoView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 if let firmware = meta?.firmware, !firmware.isEmpty {
-                    LabeledContent("Firmware", value: firmware)
+                    LabeledContent("Firmware") {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(FirmwareVersion(firmware)?.description ?? firmware)
+                            firmwareStatusLine(card)
+                        }
+                    }
                 }
                 if let battery = meta?.battery {
                     LabeledContent("Battery") {
