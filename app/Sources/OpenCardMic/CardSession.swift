@@ -692,7 +692,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
-    // MARK: firmware update (the only code that sends F6/E6 or writes to 6e400005; used by FirmwareInstaller)
+    // MARK: firmware update (the only code that sends F6/E6 or writes the OTA data characteristic; used by FirmwareInstaller)
 
     enum OtaPrepareResult: Equatable {
         case ready
@@ -713,7 +713,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
-    /// Streams the package to 6e400005, strictly one write with response after the other, in chunks of
+    /// Streams the package to the OTA data characteristic, strictly one write with response after the other, in chunks of
     /// min(500, max write length). Any failure aborts; the device has no resume.
     func otaSendFile(url: URL, size: Int, progress: @escaping @MainActor (Int) -> Void) async throws {
         guard let p = peripheral, let ch = chars[CardProtocol.otaDataCharacteristic], ch.properties.contains(.write) else {

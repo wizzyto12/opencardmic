@@ -497,17 +497,17 @@ final class DangerousOpcodeTests: XCTestCase {
         var allowed = Set<String>()
         for op in 0...255 {
             for payload in [[], [0x00], [0x01], [0x00, 0x00], [0x01, 0x00]] as [[UInt8]] {
-                for scope in [CommandScope.read, .recording, .cleanup] {
+                for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
                     if (try? CardProtocol.validate([UInt8(op)] + payload, scope: scope)) != nil {
                         allowed.insert(String(format: "%02X", op))
                     }
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "E1", "E8"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "E1", "E6", "E8"]), "\(allowed.sorted())")
     }
 
-    func testNothingWritesToCharacteristicFive() throws {
+    func testOnlyTheFirmwareInstallerApiWritesToTheOtaCharacteristic() throws {
         let fm = FileManager.default
         let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic/CardSession.swift"),
@@ -517,7 +517,8 @@ final class DangerousOpcodeTests: XCTestCase {
         XCTAssertFalse(src.contains("char(5)"))
         XCTAssertFalse(src.lowercased().contains("6e400005"))
         XCTAssertFalse(src.contains("char(1)"))
-        XCTAssertEqual(src.components(separatedBy: "writeValue(").count - 1, 2)
+        XCTAssertEqual(src.components(separatedBy: "writeValue(").count - 1, 3)
+        XCTAssertEqual(src.components(separatedBy: "chars[CardProtocol.otaDataCharacteristic]").count - 1, 1)
         XCTAssertEqual(src.components(separatedBy: "chars[CardProtocol.char(3)]").count - 1, 1)
     }
 }

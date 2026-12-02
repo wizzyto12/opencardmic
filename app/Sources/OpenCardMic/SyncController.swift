@@ -36,7 +36,9 @@ final class SyncController: ObservableObject {
     @Published private(set) var autoPausedByStop = false
 
     @Published private(set) var pairedCards: [PairedCard]
-    @Published private(set) var selectedSerial: String?
+    @Published private(set) var selectedSerial: String? {
+        didSet { updateFirmwareStatus() }
+    }
     @Published var cardMeta: [String: CardMeta]
     @Published private(set) var releasedSerials: Set<String>
     @Published private(set) var addPhase: AddPhase?
@@ -52,6 +54,16 @@ final class SyncController: ObservableObject {
     @Published private(set) var lastSync: Date?
     @Published private(set) var lastSyncOK: Bool
     @Published private(set) var lastSyncText = "—"
+
+    @Published var firmwareStatus: FirmwareStatus = .unknown
+    @Published var firmwareBusy = false
+    @Published var firmwareAttention = false
+    let firmwareModel = FirmwareUpdateModel()
+    let firmwareInstaller = FirmwareInstaller()
+    var firmwareTask: Task<Void, Never>?
+    var firmwareCheckTask: Task<Void, Never>?
+    var firmwareRefreshing = false
+    var firmwareScreenOpen = false
 
     let logStore = LogStore()
     let transferModel = TransferModel()
@@ -201,6 +213,7 @@ final class SyncController: ObservableObject {
         migrateLegacyReceipts(config: config)
 
         loadFeatureSettings()
+        updateFirmwareStatus()
         callMonitor.onChange = { [weak self] in
             self?.trackCalls()
             self?.evaluateCallSoon()
@@ -332,7 +345,8 @@ final class SyncController: ObservableObject {
 
     func autoSyncNow() {
         guard autoSync, appPhase != .background, callMachine.app == nil else { return }
-        if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil) {
+        if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
+            && !FirmwarePolicy.syncPaused(firmwareStatus) {
             syncNow()
         } else if pendingUploadCount > 0 {
             retryUploads()
@@ -713,6 +727,7 @@ final class SyncController: ObservableObject {
     }
 
     func canForget(_ serial: String) -> Bool {
+        if firmwareBusy { return false }
         if runMode == .sync && serial == selectedSerial { return false }
         return addPhase == nil
     }
@@ -744,7 +759,7 @@ final class SyncController: ObservableObject {
     /// Frees the device for other apps: any sync of it is stopped through the normal Stop path (no device
     /// command, no deletion), the link is cut, and nothing connects to it again until `reconnectCard`.
     func releaseCard(_ serial: String) {
-        guard pairedCards.contains(where: { $0.serial == serial }), !releasedSerials.contains(serial) else { return }
+        guard !firmwareBusy, pairedCards.contains(where: { $0.serial == serial }), !releasedSerials.contains(serial) else { return }
         releasedSerials.insert(serial)
         saveReleased()
         cardMissing = false
@@ -812,6 +827,7 @@ final class SyncController: ObservableObject {
         }
         cardMeta[serial] = meta
         saveMeta()
+        firmwareObserved(serial: serial, info: info, storage: storage)
     }
 
     private func touchLastSeen(_ serial: String) {
@@ -957,17 +973,19 @@ final class SyncController: ObservableObject {
     // MARK: sync entry points
 
     func syncNow() {
-        guard control.canStart, addTask == nil, addPhase == nil,
+        guard control.canStart, !firmwareBusy, !FirmwarePolicy.syncPaused(firmwareStatus), addTask == nil, addPhase == nil,
               let card = selectedCard, !releasedSerials.contains(card.serial) else { return }
         startRun(.sync)
     }
 
     func retryUploads() {
-        guard control.canStart, addTask == nil, addPhase == nil, serverConfig != nil else { return }
+        guard control.canStart, !firmwareBusy, addTask == nil, addPhase == nil, serverConfig != nil else { return }
         startRun(.uploadsOnly)
     }
 
     func startRun(_ mode: RunMode) {
+        if firmwareBusy { return }
+        if mode == .sync && FirmwarePolicy.syncPaused(firmwareStatus) { return }
         let gen = control.begin()
         runMode = mode
         stopState = control.stopState

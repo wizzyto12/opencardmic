@@ -251,4 +251,21 @@ final class FirmwareTests: XCTestCase {
         let none = try JSONDecoder().decode(FirmwareLatestResponse.self, from: Data("{\"release\": null, \"status\": \"upToDate\"}".utf8))
         XCTAssertNil(none.release)
     }
+
+    func testFailureTextIsOneLine() {
+        XCTAssertEqual(FirmwareFailureText.make("The device disconnected"), "Connection to device lost")
+        XCTAssertEqual(FirmwareFailureText.make("Connection lost after 5 bytes"), "Connection to device lost")
+        XCTAssertEqual(FirmwareFailureText.make("Device not ready"), "Device not ready")
+        XCTAssertEqual(FirmwareFailureText.make("  "), "Update failed")
+    }
+
+    func testIdleHeadlineWhenSyncIsPaused() {
+        XCTAssertEqual(HomeLogic.idleHeadline(states: [], pending: 0, lastSyncOK: true, serverOK: true,
+                                              hasLastSync: true, syncPaused: true), .syncPaused)
+        XCTAssertEqual(IdleHeadline.syncPaused.text, "Sync paused")
+        XCTAssertEqual(HomeLogic.idleHeadline(states: [], pending: 0, lastSyncOK: true, serverOK: true,
+                                              hasLastSync: true, stopped: true, syncPaused: true), .stopped)
+        XCTAssertEqual(HomeLogic.idleHeadline(states: [], pending: 0, lastSyncOK: false, serverOK: true,
+                                              hasLastSync: false), .ready)
+    }
 }

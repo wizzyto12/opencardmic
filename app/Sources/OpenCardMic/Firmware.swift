@@ -348,3 +348,15 @@ enum FirmwareFileCheck {
         return shaHex == part.sha256.lowercased() && md5Hex == part.md5.lowercased()
     }
 }
+
+enum FirmwareFailureText {
+    static let fallback = "Update failed"
+
+    /// One line for the Failed state; a dropped link reads the same wherever it was noticed.
+    static func make(_ message: String) -> String {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return fallback }
+        if text == "The device disconnected" || text.hasPrefix("Connection lost") { return "Connection to device lost" }
+        return text
+    }
+}

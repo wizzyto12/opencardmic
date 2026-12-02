@@ -106,6 +106,7 @@ enum IdleHeadline: Equatable {
     case didntFinish
     case ready
     case stopped
+    case syncPaused
 
     var text: String {
         switch self {
@@ -115,6 +116,7 @@ enum IdleHeadline: Equatable {
         case .didntFinish: return "Sync didn't finish"
         case .ready: return "Ready to sync"
         case .stopped: return "Stopped"
+        case .syncPaused: return "Sync paused"
         }
     }
 }
@@ -133,8 +135,10 @@ enum HomeLogic {
                              lastSyncOK: Bool,
                              serverOK: Bool,
                              hasLastSync: Bool,
-                             stopped: Bool = false) -> IdleHeadline {
+                             stopped: Bool = false,
+                             syncPaused: Bool = false) -> IdleHeadline {
         if stopped { return .stopped }
+        if syncPaused { return .syncPaused }
         for s in states {
             if case .failed = s { return .someFailed }
         }

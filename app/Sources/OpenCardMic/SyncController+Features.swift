@@ -169,7 +169,7 @@ extension SyncController {
     }
 
     func startPersistentLoop() {
-        guard persistentTask == nil, persistentWanted, !control.running, addTask == nil,
+        guard persistentTask == nil, persistentWanted, !control.running, addTask == nil, !firmwareBusy,
               bluetooth == .ready else { return }
         persistentSeq += 1
         let seq = persistentSeq
@@ -294,6 +294,7 @@ extension SyncController {
     }
 
     private func evaluateCallOnce() async {
+        if firmwareBusy { return }
         let settings = callSettings
         let serial = callMachine.app?.serial ?? selectedSerial
         guard let card = pairedCards.first(where: { $0.serial == serial }) else {
@@ -416,7 +417,7 @@ extension SyncController {
     // MARK: diagnostics
 
     func runDiagnostic(_ action: DiagnosticAction) {
-        guard !diagnosticBusy, !control.running, addTask == nil, let card = selectedCard, !selectedReleased else {
+        guard !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil, let card = selectedCard, !selectedReleased else {
             log("Diagnostics unavailable: needs an idle app and a device that isn't released")
             return
         }
