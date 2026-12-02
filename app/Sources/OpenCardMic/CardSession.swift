@@ -784,6 +784,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case noReply
     }
 
+    /// Firmware-scope request/reply for the pre-install switch-offs (E4 / F3).
+    func firmwareExchange(_ frame: [UInt8], reply: UInt8, timeout: Double = 3) async throws -> [UInt8]? {
+        drain(reply)
+        try await send(frame, scope: .firmware)
+        return try await wait(reply, timeout: timeout)
+    }
+
     /// `F6 <sel> <md5>`. The device deletes any staged file and answers `F6 01` when it can take the package.
     func otaPrepare(target: OtaTarget, md5: [UInt8]) async throws -> OtaPrepareResult {
         let frame = try CardProtocol.encodeOtaPrepare(target: target, md5: md5)

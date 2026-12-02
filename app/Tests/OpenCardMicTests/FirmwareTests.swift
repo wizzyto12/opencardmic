@@ -16,7 +16,7 @@ final class FirmwareTests: XCTestCase {
     }
 
     private func input(_ edit: (inout FirmwarePreflightInput) -> Void = { _ in }) -> FirmwarePreflightInput {
-        var i = FirmwarePreflightInput(deviceBattery: 90, deviceRecording: false, deviceWifiOn: false,
+        var i = FirmwarePreflightInput(deviceBattery: 90, deviceRecording: false,
                                        deviceFreeKB: 100_000, phoneCallActive: false, phoneBattery: 80, phoneCharging: false)
         edit(&i)
         return i
@@ -75,7 +75,7 @@ final class FirmwareTests: XCTestCase {
 
     func testNoticeAndSyncPause() {
         let r = release()
-        XCTAssertEqual(FirmwarePolicy.notice(.required(r)), FirmwareNotice(text: "Update required to sync", required: true))
+        XCTAssertEqual(FirmwarePolicy.notice(.required(r)), FirmwareNotice(text: "Update required", required: true))
         XCTAssertEqual(FirmwarePolicy.notice(.available(r)), FirmwareNotice(text: "Update available", required: false))
         XCTAssertNil(FirmwarePolicy.notice(.upToDate))
         XCTAssertNil(FirmwarePolicy.notice(.unknown))
@@ -110,12 +110,9 @@ final class FirmwareTests: XCTestCase {
 
     func testPreflightEachBlockerAlone() {
         let r = release(parts: [part(size: 2_048_000)])
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 69 }, release: r), [.lowBattery])
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 70 }, release: r), [])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 29 }, release: r), [.lowBattery])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 30 }, release: r), [])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceRecording = true }, release: r), [.recording])
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceWifiOn = true }, release: r), [.wifiOn])
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceUsbOn = true }, release: r), [.usbDisk])
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceUsbOn = false }, release: r), [])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneCallActive = true }, release: r), [.onCall])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneBattery = 19 }, release: r), [.phoneBattery])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneBattery = 20 }, release: r), [])
@@ -125,7 +122,7 @@ final class FirmwareTests: XCTestCase {
 
     func testChargingDoesNotExemptDeviceBatteryButExemptsPhone() {
         let r = release()
-        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 30 }, release: r), [.lowBattery])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceBattery = 29 }, release: r), [.lowBattery])
         XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneBattery = 5; $0.phoneCharging = true }, release: r), [])
     }
 
@@ -134,15 +131,14 @@ final class FirmwareTests: XCTestCase {
         let unknown = input { $0.deviceBattery = nil; $0.deviceFreeKB = nil; $0.phoneBattery = nil }
         XCTAssertEqual(FirmwarePolicy.preflight(unknown, release: r), [])
         let all = input {
-            $0.deviceBattery = 10; $0.deviceRecording = true; $0.deviceWifiOn = true
-            $0.deviceUsbOn = true; $0.phoneCallActive = true; $0.phoneBattery = 5; $0.deviceFreeKB = 1
+            $0.deviceBattery = 10; $0.deviceRecording = true
+            $0.phoneCallActive = true; $0.phoneBattery = 5; $0.deviceFreeKB = 1
         }
         let blockers = FirmwarePolicy.preflight(all, release: r)
-        XCTAssertEqual(blockers, [.lowBattery, .recording, .wifiOn, .usbDisk, .onCall, .phoneBattery, .noSpace])
+        XCTAssertEqual(blockers, [.lowBattery, .recording, .onCall, .phoneBattery, .noSpace])
         XCTAssertEqual(blockers.map(\.text),
-                       ["Charge the device to 70%", "Stop recording first", "Turn off the device's Wi-Fi",
-                         "Turn off USB disk mode on the device first",
-                         "Finish the call first", "Charge your phone", "Free up space on the device"])
+                       ["Charge the device to 30%.", "Stop recording to install.", "Finish your call to install.",
+                         "Plug in your iPhone to install.", "Free up space on the device."])
     }
 
     func testCheckInterval() {
@@ -424,5 +420,139 @@ final class FirmwareTests: XCTestCase {
                                               hasLastSync: true, stopped: true, syncPaused: true), .stopped)
         XCTAssertEqual(HomeLogic.idleHeadline(states: [], pending: 0, lastSyncOK: false, serverOK: true,
                                               hasLastSync: false), .ready)
+    }
+
+    // MARK: automatic preparation (USB disk mode, Wi-Fi)
+
+    private final class FakeDevice {
+        var usbOn: Bool
+        var wifiOn: Bool
+        var usbIgnoresOff = false
+        var sent: [[UInt8]] = []
+        init(usbOn: Bool = false, wifiOn: Bool = false) { self.usbOn = usbOn; self.wifiOn = wifiOn }
+
+        func handle(_ frame: [UInt8], _ reply: UInt8) -> [UInt8]? {
+            sent.append(frame)
+            switch frame {
+            case [0xE4, 0x00]: if !usbIgnoresOff { usbOn = false }; return [0x00]
+            case [0xF3, 0x00]: wifiOn = false; return [0x00]
+            case [0xE4]: return [usbOn ? 0x01 : 0x00]
+            case [0xF3]: return [wifiOn ? 0x01 : 0x00]
+            default: return nil
+            }
+        }
+    }
+
+    func testUsbOnIsSwitchedOffAndInstallProceeds() async throws {
+        let device = FakeDevice(usbOn: true, wifiOn: true)
+        let prepare = FirmwarePrepare(send: { frame, reply in device.handle(frame, reply) })
+        // Neither USB nor Wi-Fi is a blocker, so the preflight passes and the preparation runs.
+        XCTAssertEqual(FirmwarePolicy.preflight(input(), release: release()), [])
+        try await prepare.run(usbOn: device.usbOn, wifiOn: device.wifiOn)
+        XCTAssertFalse(device.usbOn)
+        XCTAssertFalse(device.wifiOn)
+        XCTAssertEqual(device.sent, [[0xE4, 0x00], [0xE4], [0xF3, 0x00], [0xF3]])
+        for frame in device.sent { XCTAssertNoThrow(try CardProtocol.validate(frame, scope: .firmware)) }
+    }
+
+    func testNothingIsSentWhenUsbAndWifiAreAlreadyOff() async throws {
+        let device = FakeDevice()
+        try await FirmwarePrepare(send: { frame, reply in device.handle(frame, reply) }).run(usbOn: false, wifiOn: false)
+        XCTAssertTrue(device.sent.isEmpty)
+    }
+
+    func testRecordingAndCallStillBlock() {
+        let r = release()
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.deviceRecording = true }, release: r), [.recording])
+        XCTAssertEqual(FirmwarePolicy.preflight(input { $0.phoneCallActive = true }, release: r), [.onCall])
+    }
+
+    func testUnconfirmedUsbOffFailsWithAShortMessage() async {
+        let device = FakeDevice(usbOn: true)
+        device.usbIgnoresOff = true
+        let prepare = FirmwarePrepare(send: { frame, reply in device.handle(frame, reply) })
+        do {
+            try await prepare.run(usbOn: true, wifiOn: true)
+            XCTFail("expected a failure")
+        } catch let e as FirmwarePrepareFailure {
+            XCTAssertEqual(e, .usb)
+            XCTAssertEqual(e.errorDescription, "Couldn't turn off USB disk mode.")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertFalse(device.sent.contains([0xF3, 0x00]), "Wi-Fi is not touched after USB failed")
+    }
+
+    func testNoReplyToTheRequeryIsNotConfirmation() async {
+        let prepare = FirmwarePrepare(send: { _, _ in nil })
+        do {
+            try await prepare.run(usbOn: false, wifiOn: true)
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual(error as? FirmwarePrepareFailure, .wifi)
+        }
+    }
+
+    // MARK: checks
+
+    func testForegroundRecheckAfterFifteenMinutes() {
+        let now = Date(timeIntervalSince1970: 3_000_000)
+        func should(_ attempt: Date?, _ checked: Date? = nil, _ t: FirmwarePolicy.CheckTrigger) -> Bool {
+            return FirmwarePolicy.shouldCheck(lastChecked: checked, lastAttempt: attempt, now: now, trigger: t)
+        }
+        XCTAssertTrue(should(nil, nil, .foreground))
+        XCTAssertFalse(should(now.addingTimeInterval(-14 * 60), nil, .foreground))
+        XCTAssertTrue(should(now.addingTimeInterval(-15 * 60), nil, .foreground))
+        XCTAssertTrue(should(now.addingTimeInterval(120), nil, .foreground), "clock moved back")
+        // A recent failed attempt does not retry on every foreground, even though its stamp looks old.
+        let failed = now.addingTimeInterval(-60)
+        let stamp = FirmwarePolicy.failedCheckStamp(now: failed)
+        XCTAssertFalse(should(failed, stamp, .foreground))
+        // Without an attempt record the stamp is the reference (older installs).
+        XCTAssertTrue(should(nil, now.addingTimeInterval(-3600), .foreground))
+    }
+
+    func testBackgroundKeepsTheSixHourCadenceAndForcedAlwaysChecks() {
+        let now = Date(timeIntervalSince1970: 3_000_000)
+        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-3600), lastAttempt: now.addingTimeInterval(-3600), now: now, trigger: .background))
+        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-6 * 3600), lastAttempt: nil, now: now, trigger: .background))
+        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now, lastAttempt: now, now: now, trigger: .forced))
+        XCTAssertEqual(FirmwarePolicy.foregroundCheckInterval, 900)
+        XCTAssertEqual(FirmwarePolicy.checkInterval, 6 * 3600)
+    }
+
+    // MARK: sheet logic
+
+    func testSlotShowsOnlyTheFirstUnmetConditionInOrder() {
+        XCTAssertEqual(FirmwareSlot.resolve(hasSnapshot: false, readFailed: false, blockers: []), .checking)
+        XCTAssertEqual(FirmwareSlot.checking.text, "Checking device…")
+        XCTAssertFalse(FirmwareSlot.checking.installEnabled)
+        XCTAssertEqual(FirmwareSlot.resolve(hasSnapshot: true, readFailed: true, blockers: []), .readFailed)
+        XCTAssertEqual(FirmwareSlot.readFailed.text, "Keep the device nearby.")
+        let slot = FirmwareSlot.resolve(hasSnapshot: true, readFailed: false, blockers: [.lowBattery, .recording])
+        XCTAssertEqual(slot, .blocker(.lowBattery))
+        XCTAssertEqual(slot.text, "Charge the device to 30%.")
+        XCTAssertFalse(slot.installEnabled)
+        let clear = FirmwareSlot.resolve(hasSnapshot: true, readFailed: false, blockers: [])
+        XCTAssertNil(clear.text)
+        XCTAssertTrue(clear.installEnabled)
+    }
+
+    func testContinuationAndFailureSafety() {
+        let now = Date(timeIntervalSince1970: 4_000_000)
+        func pending(_ phase: FirmwarePhase, restarted: TimeInterval? = nil, serial: String = "S1") -> PendingInstall {
+            return PendingInstall(releaseId: "r", toVersion: v("2.5.0"), serial: serial, phase: phase,
+                                  startedAt: now.addingTimeInterval(-3000),
+                                  restartedAt: restarted.map { now.addingTimeInterval(-$0) })
+        }
+        XCTAssertTrue(FirmwareContinuation.isAwaitingPairing(pending: pending(.restarting, restarted: 30), serial: "S1", now: now))
+        XCTAssertFalse(FirmwareContinuation.isAwaitingPairing(pending: pending(.restarting, restarted: 30), serial: "S2", now: now))
+        XCTAssertFalse(FirmwareContinuation.isAwaitingPairing(pending: pending(.installing), serial: "S1", now: now),
+                       "a lock before the apply trigger is ordinary pairing")
+        XCTAssertFalse(FirmwareContinuation.isAwaitingPairing(pending: pending(.restarting, restarted: 3600), serial: "S1", now: now))
+        XCTAssertFalse(FirmwareContinuation.isAwaitingPairing(pending: nil, serial: "S1", now: now))
+        XCTAssertTrue(FirmwareContinuation.failureIsSafe(pendingPhase: nil))
+        XCTAssertTrue(FirmwareContinuation.failureIsSafe(pendingPhase: .installing))
+        XCTAssertFalse(FirmwareContinuation.failureIsSafe(pendingPhase: .restarting))
     }
 }

@@ -133,31 +133,26 @@ enum FirmwareStatus: Equatable {
 enum FirmwareBlocker: Equatable {
     case lowBattery
     case recording
-    case wifiOn
-    case usbDisk
     case onCall
     case phoneBattery
     case noSpace
 
     var text: String {
         switch self {
-        case .lowBattery: return "Charge the device to \(FirmwarePolicy.minDeviceBattery)%"
-        case .recording: return "Stop recording first"
-        case .wifiOn: return "Turn off the device's Wi-Fi"
-        case .usbDisk: return "Turn off USB disk mode on the device first"
-        case .onCall: return "Finish the call first"
-        case .phoneBattery: return "Charge your phone"
-        case .noSpace: return "Free up space on the device"
+        case .lowBattery: return "Charge the device to \(FirmwarePolicy.minDeviceBattery)%."
+        case .recording: return "Stop recording to install."
+        case .onCall: return "Finish your call to install."
+        case .phoneBattery: return "Plug in your iPhone to install."
+        case .noSpace: return "Free up space on the device."
         }
     }
 }
 
-/// What the preflight needs; `nil` means unknown and never blocks.
+/// What the preflight needs; `nil` means unknown and never blocks. Only what could be lost (a recording, a call) or
+/// leave the device or phone without power blocks; Wi-Fi and USB-disk mode are switched off by `FirmwarePrepare`.
 struct FirmwarePreflightInput: Equatable {
     var deviceBattery: Int?
     var deviceRecording: Bool
-    var deviceWifiOn: Bool
-    var deviceUsbOn = false
     var deviceFreeKB: Int?
     var phoneCallActive: Bool
     var phoneBattery: Int?
@@ -170,9 +165,12 @@ struct FirmwareNotice: Equatable {
 }
 
 enum FirmwarePolicy {
-    static let minDeviceBattery = 70
+    static let minDeviceBattery = 30
     static let minPhoneBattery = 20
+    /// Background cadence: how often a device read may trigger a server check.
     static let checkInterval: TimeInterval = 6 * 3600
+    /// Launch / foreground cadence: a release published since the last attempt shows up within this time.
+    static let foregroundCheckInterval: TimeInterval = 15 * 60
 
     static func status(device: FirmwareVersion?, release: FirmwareRelease?) -> FirmwareStatus {
         guard let device = device else { return .unknown }
@@ -211,8 +209,6 @@ enum FirmwarePolicy {
         var out: [FirmwareBlocker] = []
         if let b = i.deviceBattery, b < minDeviceBattery { out.append(.lowBattery) }
         if i.deviceRecording { out.append(.recording) }
-        if i.deviceWifiOn { out.append(.wifiOn) }
-        if i.deviceUsbOn { out.append(.usbDisk) }
         if i.phoneCallActive { out.append(.onCall) }
         if let b = i.phoneBattery, b < minPhoneBattery, !i.phoneCharging { out.append(.phoneBattery) }
         if let free = i.deviceFreeKB, free < requiredFreeKB(release) { out.append(.noSpace) }
@@ -225,7 +221,7 @@ enum FirmwarePolicy {
 
     static func notice(_ status: FirmwareStatus) -> FirmwareNotice? {
         switch status {
-        case .required: return FirmwareNotice(text: "Update required to sync", required: true)
+        case .required: return FirmwareNotice(text: "Update required", required: true)
         case .available: return FirmwareNotice(text: "Update available", required: false)
         case .unknown, .upToDate: return nil
         }
@@ -239,6 +235,29 @@ enum FirmwarePolicy {
         if force { return true }
         guard let last = lastChecked else { return true }
         return now.timeIntervalSince(last) >= checkInterval || now < last
+    }
+
+    /// Why a server check is being considered.
+    enum CheckTrigger: Equatable {
+        /// After a device read: the 6 h cadence (a failed check retries after 15 min, see `failedCheckStamp`).
+        case background
+        /// App launch or return to the foreground: re-check when the last attempt is older than 15 min.
+        case foreground
+        /// Pull to refresh, opening Device Info or the update sheet, "Check for Updates".
+        case forced
+    }
+
+    /// `lastAttempt` is when a check last ran, successful or not; `lastChecked` is the stamp the background cadence uses.
+    static func shouldCheck(lastChecked: Date?, lastAttempt: Date?, now: Date, trigger: CheckTrigger) -> Bool {
+        switch trigger {
+        case .forced:
+            return true
+        case .background:
+            return shouldCheck(lastChecked: lastChecked, now: now, force: false)
+        case .foreground:
+            guard let last = lastAttempt ?? lastChecked else { return true }
+            return now.timeIntervalSince(last) >= foregroundCheckInterval || now < last
+        }
     }
 }
 
@@ -279,7 +298,12 @@ enum FirmwareUiState: Equatable {
     case ready
     case running(FirmwareProgress)
     case done(String)
+    /// Failed before the device was told to apply anything, or confirmed unchanged by a fresh read.
     case failed(String)
+    /// The device restarted locked after the install: the sheet continues into the five-press pairing step.
+    case pairing
+    /// The package was applied but the new version is not confirmed yet (unknown outcome). Never offers a reinstall.
+    case verifying
 }
 
 /// Written when the device is told to apply a package, so a relaunch can tell whether the update went through.
@@ -489,4 +513,92 @@ enum FirmwareFailureText {
         if text == "The device disconnected" || text.hasPrefix("Connection lost") { return "Connection to device lost" }
         return text
     }
+}
+
+
+/// What the install sheet puts in its one-line slot, in `FirmwarePolicy.preflight` order, and whether Install is enabled.
+enum FirmwareSlot: Equatable {
+    /// No device snapshot yet.
+    case checking
+    /// The last device read failed.
+    case readFailed
+    case blocker(FirmwareBlocker)
+    case clear
+
+    var text: String? {
+        switch self {
+        case .checking: return "Checking device…"
+        case .readFailed: return "Keep the device nearby."
+        case .blocker(let b): return b.text
+        case .clear: return nil
+        }
+    }
+
+    var installEnabled: Bool { return self == .clear }
+
+    static func resolve(hasSnapshot: Bool, readFailed: Bool, blockers: [FirmwareBlocker]) -> FirmwareSlot {
+        if readFailed { return .readFailed }
+        if !hasSnapshot { return .checking }
+        if let first = blockers.first { return .blocker(first) }
+        return .clear
+    }
+}
+
+enum FirmwareContinuation {
+    /// The device restarted after the apply trigger and is locked: installed, pair to finish.
+    /// Only within the restart grace period, so an unrelated lock much later never reads as "Update installed".
+    static func isAwaitingPairing(pending: PendingInstall?, serial: String, now: Date) -> Bool {
+        guard let p = pending, p.serial == serial, p.phase == .restarting else { return false }
+        let since = now.timeIntervalSince(p.restartedAt ?? p.startedAt)
+        return since >= 0 && since < PendingInstallResolver.restartGrace
+    }
+
+    /// Whether a failure may say "Your device is still on v…" and offer Try again. After the apply trigger the
+    /// outcome is unknown until a fresh read, so neither is allowed.
+    static func failureIsSafe(pendingPhase: FirmwarePhase?) -> Bool {
+        return pendingPhase != .restarting
+    }
+}
+
+
+struct FirmwarePrepareFailure: Error, LocalizedError, Equatable {
+    let message: String
+    var errorDescription: String? { return message }
+
+    static let usb = FirmwarePrepareFailure(message: "Couldn't turn off USB disk mode.")
+    static let wifi = FirmwarePrepareFailure(message: "Couldn't turn off the device's Wi-Fi.")
+}
+
+/// Switches USB-disk mode (`E4 00`) and Wi-Fi (`F3 00`) off before an install, then re-queries (`E4` / `F3`) and
+/// requires the answer to be `00`. No screen of its own: it is part of the "Installing" start.
+struct FirmwarePrepare {
+    /// Reply payload (opcode removed), nil when the device did not answer.
+    var send: (_ frame: [UInt8], _ reply: UInt8) async throws -> [UInt8]?
+    var log: (String) -> Void = { _ in }
+
+    func run(usbOn: Bool, wifiOn: Bool) async throws {
+        if usbOn { try await switchOff(op: CardProtocol.opUsbMode, name: "USB disk mode", failure: .usb) }
+        if wifiOn { try await switchOff(op: CardProtocol.opWifiMode, name: "Wi-Fi", failure: .wifi) }
+    }
+
+    private func switchOff(op: UInt8, name: String, failure: FirmwarePrepareFailure) async throws {
+        log("Firmware: \(name) is on, switching it off")
+        _ = try await send(CardProtocol.encodeSwitchOff(op), op)
+        let state = try await send(CardProtocol.encodeSwitchQuery(op), op)
+        guard state == [0x00] else {
+            log("Firmware: \(name) still on or no answer (\(state.map { CardProtocol.hex($0) } ?? "no reply"))")
+            throw failure
+        }
+        log("Firmware: \(name) is off")
+    }
+}
+
+extension CardProtocol {
+    static let opUsbMode: UInt8 = 0xE4
+    static let opWifiMode: UInt8 = 0xF3
+
+    /// `E4 00` / `F3 00`: switch the mode off.
+    static func encodeSwitchOff(_ op: UInt8) -> [UInt8] { return [op, 0x00] }
+    /// `E4` / `F3` alone: read the mode back (`00` = off).
+    static func encodeSwitchQuery(_ op: UInt8) -> [UInt8] { return [op] }
 }

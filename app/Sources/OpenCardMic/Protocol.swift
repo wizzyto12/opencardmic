@@ -117,7 +117,7 @@ enum CardProtocol {
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
     // allowed only with scope `.firmware`, used by the installer API in CardSession alone: F6 <00|01|04> <16 MD5 bytes>,
-    // F6 02 and E6 <01|02|03>. The lock opcodes A5 <32-byte key>, A6 and A7 <32-byte HMAC> are allowed only with scope `.lock`, used by the unlock step in
+    // F6 02 and E6 <01|02|03>, plus the pre-install switch-offs E4 / E4 00 (USB disk mode) and F3 / F3 00 (Wi-Fi), query and off only. The lock opcodes A5 <32-byte key>, A6 and A7 <32-byte HMAC> are allowed only with scope `.lock`, used by the unlock step in
     // CardSession alone; A3 (read-only counters) is allowed with an empty payload. Everything else stays forbidden.
     @discardableResult
     static func validate(_ frame: [UInt8], scope: CommandScope = .read) throws -> [UInt8] {
@@ -152,6 +152,8 @@ enum CardProtocol {
                 && ((payload.count == 17 && [0x00, 0x01, 0x04].contains(payload[0])) || payload == [0x02])
         case opOtaTrigger:
             ok = scope == .firmware && payload.count == 1 && [0x01, 0x02, 0x03].contains(payload[0])
+        case opUsbMode, opWifiMode:
+            ok = scope == .firmware && (payload.isEmpty || payload == [0x00])
         case CardLock.opDiagnostics:
             ok = payload.isEmpty
         case CardLock.opPairStatus:
