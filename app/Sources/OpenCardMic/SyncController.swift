@@ -83,6 +83,9 @@ final class SyncController: ObservableObject {
     /// Result of the last unlock step. `.unlocked` until a connection proves otherwise.
     @Published var cardLock: CardLockStatus = .unlocked
     @Published var pairBusy = false
+    /// Button presses seen by the device while pairing (nil before the first answer).
+    @Published var pairPresses: Int?
+    @Published var pairingState: CardPairingState?
     @Published var lockDiagnostics: CardLockDiagnostics?
     @Published var lockDiagnosticsNote: String?
     var callMachine = CallRecordingMachine()

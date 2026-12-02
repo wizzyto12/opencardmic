@@ -353,6 +353,10 @@ extension SyncController {
             log("Firmware update finished after \(ms()) ms: device is on \(version)")
         } catch is FirmwareBlockedError {
             result = .ready
+        } catch is CardLockFailure {
+            // A locked device drops F6/E6 silently. The pairing prompt is already on the home screen.
+            log("Firmware update stopped: the device is locked and needs pairing")
+            result = .ready
         } catch {
             if isCancellationError(error) {
                 log("Firmware update cancelled after \(ms()) ms")

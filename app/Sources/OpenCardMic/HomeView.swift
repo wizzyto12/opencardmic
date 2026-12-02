@@ -21,6 +21,14 @@ struct HomeView: View {
         .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
     }
 
+    private var lockMessage: String {
+        switch controller.cardLock {
+        case .pairRejected: return CardLockStatus.pairRejectedMessage
+        case .pairTimedOut: return CardLockStatus.pairTimedOutMessage
+        default: return CardLockStatus.lockedMessage
+        }
+    }
+
     @ViewBuilder
     private var lockSection: some View {
         if controller.selectedCard != nil, !controller.selectedReleased, controller.cardLock != .unlocked {
@@ -28,9 +36,18 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(CardLockStatus.lockedTitle, systemImage: "lock.fill")
                         .font(.headline)
-                    Text(controller.cardLock == .provisionFailed ? CardLockStatus.provisionFailedMessage : CardLockStatus.lockedMessage)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+                    if controller.pairBusy {
+                        Text(CardLockStatus.pairInstruction)
+                            .font(.subheadline)
+                        if let n = controller.pairPresses {
+                            Text(CardLockStatus.pairProgress(n))
+                                .font(.title3.monospacedDigit())
+                        }
+                    } else {
+                        Text(lockMessage)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
                     Button(controller.pairBusy ? "Pairing…" : "Pair this device") { controller.pairDevice() }
                         .buttonStyle(.borderedProminent)
                         .disabled(controller.pairBusy || controller.running || controller.addPhase != nil)

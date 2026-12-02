@@ -279,8 +279,16 @@ struct SettingsView: View {
                 lockRow("Dropped", "\(d.dropped)")
                 lockRow("Total", "\(d.total)")
                 lockRow("Blocked run", "\(d.blockedRun)")
+                if let ps = controller.pairingState {
+                    lockRow("Button presses", "\(ps.presses)")
+                    lockRow("Pairing window", ps.windowOpen ? "open" : "closed")
+                }
             } else if let note = controller.lockDiagnosticsNote {
                 Text(note).font(.caption).foregroundColor(.secondary)
+            }
+            if controller.pairBusy {
+                Text(CardLockStatus.pairInstruction).font(.caption)
+                if let n = controller.pairPresses { lockRow("Button presses", CardLockStatus.pairProgress(n)) }
             }
             if controller.cardLock != .unlocked {
                 Button("Pair this device") { controller.pairDevice() }

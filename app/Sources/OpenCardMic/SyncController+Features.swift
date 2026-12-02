@@ -463,8 +463,10 @@ extension SyncController {
                 if let d = try await s.lockDiagnostics() {
                     lockDiagnostics = d
                     lockDiagnosticsNote = nil
+                    pairingState = try await s.pairingState()
                 } else {
                     lockDiagnostics = nil
+                    pairingState = nil
                     lockDiagnosticsNote = "This firmware didn't answer A3 (lock counters are test firmware only)."
                 }
             }
@@ -479,7 +481,7 @@ extension SyncController {
     // MARK: pairing
 
     /// "Pair this device": the only place a key is ever generated. Opens one connection with pairing allowed;
-    /// the unlock step creates the 32-byte key, stores it in the Keychain and provisions it with A5.
+    /// the unlock step waits for the user's 5 button presses (A8), then stores a new key and sends it with A5.
     func pairDevice() {
         guard !pairBusy, !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil,
               let card = selectedCard, !selectedReleased else {
@@ -487,6 +489,7 @@ extension SyncController {
             return
         }
         pairBusy = true
+        pairPresses = nil
         Task { [weak self] in
             guard let self = self else { return }
             await self.pausePersistentLoop()
@@ -494,6 +497,7 @@ extension SyncController {
             do {
                 if s.isOpen { await s.disconnect() }
                 s.allowPairing = true
+                s.onPairProgress = { [weak self] n in self?.pairPresses = n }
                 try await self.openLink(card, connectTimeout: 20, scan: false)
                 self.log("Device paired")
                 if !self.persistentWanted { await s.disconnect() }
@@ -502,7 +506,9 @@ extension SyncController {
                 await s.disconnect()
             }
             s.allowPairing = false
+            s.onPairProgress = nil
             self.pairBusy = false
+            self.pairPresses = nil
             self.startPersistentLoop()
             if self.cardLock == .unlocked { self.autoSyncNow() }
         }

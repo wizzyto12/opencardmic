@@ -29,9 +29,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// The last unsolicited record-state update (opcode 00) seen on this link.
     private(set) var lastRecordState: RecordStateReport?
     var onLinkLost: (@MainActor () -> Void)?
-    /// Set by the controller for the one connection that follows the user's "Pair this device" tap. The key is
+    /// Set by the controller for the one connection that follows the user's "Pair this device" tap. A key is
     /// generated only then; every other connection only uses a key that already exists.
     var allowPairing = false
+    /// Button presses (0...5) reported by A8 while pairing.
+    var onPairProgress: (@MainActor (Int) -> Void)?
     /// Called after every unlock step with the result (see CardLock.swift for the RAM-key note).
     var onLockStatus: (@MainActor (CardLockStatus) -> Void)?
     var keyStore: CardKeyStore = KeychainCardKeyStore()
@@ -57,7 +59,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
                                                 CardProtocol.opBattery, CardLock.opDiagnostics,
-                                                CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth]
+                                                CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
+                                                CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
 
@@ -423,30 +426,44 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
-    /// Runs before bind, the clock and every read: a locked card silently drops all of those. The stored key
-    /// lives in the Keychain; the card's copy lives in RAM only, so a rejected key after a restart is
-    /// re-provisioned here without the user noticing. A failure is a `CardLockFailure`, never a timeout.
+    /// Runs before bind, the clock, every read and the firmware updater: a locked card silently drops all of
+    /// those. A failure is a `CardLockFailure`, never a timeout.
     private func unlockCard() async throws {
         let pairing = allowPairing
         allowPairing = false
         var unlocker = CardUnlocker(transport: self, store: keyStore)
         unlocker.log = { [weak self] in self?.log($0) }
-        let outcome = try await unlocker.unlock(allowPairing: pairing)
+        let report = onPairProgress
+        let outcome = try await unlocker.unlock(pairing: pairing, progress: { n in
+            Task { @MainActor in report?(n) }
+        })
         switch outcome {
         case .unlocked(let path):
-            log("Card unlocked (\(path))")
+            log("Device unlocked (\(path))")
             onLockStatus?(.unlocked)
         case .needsPairing:
-            log("Card is locked and there is no key yet")
+            log("Device is locked and needs pairing")
             onLockStatus?(.needsPairing)
             throw CardLockFailure(status: .needsPairing)
-        case .provisionFailed:
-            log("Card is locked and didn't accept the key")
-            onLockStatus?(.provisionFailed)
-            throw CardLockFailure(status: .provisionFailed)
+        case .pairRejected:
+            log("Device didn't accept the pairing")
+            onLockStatus?(.pairRejected)
+            throw CardLockFailure(status: .pairRejected)
+        case .pairTimedOut:
+            log("Pairing window didn't open in time")
+            onLockStatus?(.pairTimedOut)
+            throw CardLockFailure(status: .pairTimedOut)
         case .noResponse:
             throw SyncFailure("Connected, but the device isn't responding to commands.")
         }
+    }
+
+    /// A8 pairing progress; nil when the firmware has no A8.
+    func pairingState() async throws -> CardPairingState? {
+        guard let payload = try await exchange(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, timeout: 3) else {
+            return nil
+        }
+        return CardPairingState.parse(payload)
     }
 
     /// A3 counters; nil when the firmware has no A3.
@@ -986,7 +1003,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 extension CardSession: CardLockTransport {
     func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
         drain(reply)
-        let lockOps: Set<UInt8> = [CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth]
+        let lockOps: Set<UInt8> = [CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth]  // A8 and A3 need no scope
         try await send(frame, scope: lockOps.contains(frame[0]) ? .lock : .read)
         return try await wait(reply, timeout: timeout)
     }

@@ -154,6 +154,8 @@ enum CardProtocol {
             ok = scope == .firmware && payload.count == 1 && [0x01, 0x02, 0x03].contains(payload[0])
         case CardLock.opDiagnostics:
             ok = payload.isEmpty
+        case CardLock.opPairStatus:
+            ok = payload.isEmpty
         case CardLock.opProvision:
             ok = scope == .lock && payload.count == CardLock.keyLength
         case CardLock.opChallenge:

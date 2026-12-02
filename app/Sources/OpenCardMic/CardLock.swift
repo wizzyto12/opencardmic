@@ -5,31 +5,37 @@ import CryptoKit
 
 // MARK: - Card access lock
 //
-// IMPORTANT (read this before touching the lock code): the card keeps the pairing key in RAM only.
-// After ANY power loss or restart it boots LOCKED with no key. That is expected behaviour, not an error.
-// The app keeps the same 32-byte key in the Keychain and silently re-provisions it (0xA5) the next time it
-// connects, so the user never sees anything. A "Device locked - tap to pair" state appears only when the
-// app has no key at all (first use), never because the card restarted.
+// IMPORTANT (read this before touching the lock code), firmware s6a and later:
+// - Every Bluetooth connection starts LOCKED. Each connect unlocks with A3 -> A6 -> nonce -> A7 <HMAC>. The card
+//   consumes every nonce, so there is exactly one A7 try per A6.
+// - The key lives in the card's RAM only. After a restart (empty battery, long press) A7 returns [A7, 00]. The
+//   app can NOT re-provision silently: A5 <key> is accepted only while a 60-second pairing window is open, which
+//   the user opens by pressing the device button 5 times quickly. Outside the window the card answers [A5, 00].
+// - A8 -> [A8, presses, window_open] reports the progress of the 5 presses; it is allowed while locked.
+// - While locked the card silently drops everything else (the write succeeds, no reply), including E1 and the
+//   firmware-update commands F6/E6. So nothing but A3/A5/A6/A7/A8 may run before the unlock succeeded.
+// - A card that never answers A3 is a stock card without the lock: the legacy path, nothing extra is sent.
 //
-// While locked the card answers only: E1 (battery), A1/A3 (diagnostics), A4/A5/A6/A7 (lock, pair, auth) and
-// F6/E6 (update control). Everything else is SILENTLY DROPPED: the BLE write succeeds and no notification
-// comes back, so a normal read just times out. This is why the unlock step runs before bind/RTC/24 and
-// before every sync path.
-//
-// The key is a secret: it is never logged, never shown, and written only to the Keychain.
+// A new random key is generated for every pairing. The key is a secret: never logged, never shown, only stored
+// in the Keychain.
 
 /// What is wrong with the lock, for the UI. `unlocked` is also used when the card has no lock firmware.
 enum CardLockStatus: Equatable {
     case unlocked
-    /// No key stored (first use): the user has to tap "Pair this device".
+    /// The device is locked and this phone has no working key: the user has to pair.
     case needsPairing
-    /// A key is stored but the card refused it and also refused to take it again.
-    case provisionFailed
+    /// The device took no key (A5 refused).
+    case pairRejected
+    /// The pairing window never opened.
+    case pairTimedOut
 
-    static let lockedTitle = "Device locked - tap to pair"
-    static let lockedMessage = "This device is locked and this phone has no key for it yet. Tap Pair this device to give it one."
-    static let provisionFailedMessage = "The device is locked and didn't accept the saved key. Tap Pair this device to set the key again."
-    static let ramNote = "The key lives in the device's RAM, so after any power loss or restart the device is locked again. The app then re-provisions it silently from the Keychain. That is expected, not an error."
+    static let lockedTitle = "Device locked"
+    static let lockedMessage = "Pair this device to unlock it."
+    static let pairRejectedMessage = "The device didn't accept the pairing. Try again."
+    static let pairTimedOutMessage = "Pairing timed out. Try again."
+    static let pairInstruction = "Press the button on your device 5 times"
+    static func pairProgress(_ presses: Int) -> String { "\(min(max(presses, 0), 5)) of 5" }
+    static let ramNote = "After the device restarts, it must be paired again. Press its button 5 times."
 }
 
 /// Thrown by the connection sequence when the card could not be unlocked. Distinct from a timeout.
@@ -37,9 +43,21 @@ struct CardLockFailure: Error, LocalizedError, Equatable {
     let status: CardLockStatus
     var errorDescription: String? {
         switch status {
-        case .provisionFailed: return CardLockStatus.provisionFailedMessage
+        case .pairRejected: return CardLockStatus.pairRejectedMessage
+        case .pairTimedOut: return CardLockStatus.pairTimedOutMessage
         default: return CardLockStatus.lockedTitle
         }
+    }
+}
+
+/// A8 reply: [A8, presses, window_open].
+struct CardPairingState: Equatable {
+    let presses: Int
+    let windowOpen: Bool
+    /// `payload` is the notification without the opcode byte (2 bytes).
+    static func parse(_ payload: [UInt8]) -> CardPairingState? {
+        guard payload.count == 2 else { return nil }
+        return CardPairingState(presses: Int(payload[0]), windowOpen: payload[1] != 0)
     }
 }
 
@@ -77,6 +95,7 @@ enum CardLock {
     static let opProvision: UInt8 = 0xA5
     static let opChallenge: UInt8 = 0xA6
     static let opAuth: UInt8 = 0xA7
+    static let opPairStatus: UInt8 = 0xA8
     static let keyLength = 32
     static let macLength = 32
 
@@ -84,6 +103,7 @@ enum CardLock {
     static func encodeChallenge() -> [UInt8] { [opChallenge] }
     static func encodeAuth(mac: [UInt8]) -> [UInt8] { [opAuth] + mac }
     static func encodeDiagnostics() -> [UInt8] { [opDiagnostics] }
+    static func encodePairStatus() -> [UInt8] { [opPairStatus] }
 
     /// The nonce is signed as 4 bytes, little-endian (the same bytes the card sent in A6).
     static func encodeLE32(_ v: UInt32) -> [UInt8] {
@@ -154,19 +174,19 @@ enum UnlockPath: Equatable {
     case notLocked
     /// A6 + A7 accepted.
     case authenticated
-    /// A7 was rejected (the card restarted and lost its RAM key); the same stored key was sent again with A5.
-    case reprovisioned
-    /// First use: a new key was generated, stored and provisioned.
+    /// The user pressed the button 5 times; a new key was generated, stored and accepted with A5.
     case paired
 }
 
 enum UnlockOutcome: Equatable {
     case unlocked(UnlockPath)
-    /// No key stored and the user has not asked to pair.
+    /// Locked, and there is no key or the card rejected it ([A7, 00]).
     case needsPairing
-    /// The card refused the key and the re-provisioning (or the first provisioning) got no [A5, 01].
-    case provisionFailed
-    /// Not even the battery query was answered: a link problem, not a lock problem.
+    /// A5 got [A5, 00] (or no reply).
+    case pairRejected
+    /// The pairing window did not open in time.
+    case pairTimedOut
+    /// The card stopped answering: a link problem, not a lock problem.
     case noResponse
 }
 
@@ -176,28 +196,32 @@ struct CardUnlocker {
     var replyTimeout: Double = 2
     var makeKey: () -> [UInt8] = CardLock.generateKey
     var log: (String) -> Void = { _ in }
+    var pollInterval: Double = 0.5
+    var pairWindow: Double = 60
+    var sleep: (Double) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
+    var now: () -> Date = Date.init
 
-    /// subscribe -> A3 (allowed while locked, always exactly 20 bytes, so no timeout guessing) -> battery.
-    /// A3 silent: older firmware without the lock, a plain card; carry on exactly as before.
-    /// A3 locked=0: nothing to do. A3 locked=1: with a stored key A6/A7 (A5 + same key on [A7, 00]); with no key
-    /// "needs pairing", and only when `allowPairing` is set a new key is generated, stored and provisioned.
-    /// Never loops: every branch ends after at most one provisioning attempt.
-    func unlock(allowPairing: Bool) async throws -> UnlockOutcome {
-        var lockedFlag = false
-        if let a3 = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: replyTimeout),
-           let d = CardLockDiagnostics.parse(a3) {
-            lockedFlag = d.locked
-        } else {
+    /// Connect opener. A3 first (allowed while locked, always 20 bytes): silent means a stock card, legacy path.
+    /// Locked with a stored key: one A6, one A7. [A7, 01] unlocks; [A7, 00] means the card lost its RAM key and
+    /// the user has to pair again. With `pairing` set (the user tapped "Pair this device") the auth round is
+    /// skipped and the pairing procedure runs. Nothing is retried and no key is ever sent outside a pairing.
+    func unlock(pairing: Bool = false, progress: ((Int) -> Void)? = nil) async throws -> UnlockOutcome {
+        guard let a3 = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: replyTimeout),
+              let d = CardLockDiagnostics.parse(a3) else {
             // Stock firmware ignores 0xA3. Hand the card straight back to the old handshake (bind, clock, 0x24)
             // without sending anything else: a stock card with an unset clock answers nothing until it gets E5.
             log("A3 got no usable reply: treating the card as a plain card without a lock")
             return .unlocked(.notLocked)
         }
-        guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
-            return .noResponse
+        if !d.locked {
+            // A locked card drops E1, so the battery liveness check only makes sense on an unlocked one.
+            guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
+                return .noResponse
+            }
+            return .unlocked(.notLocked)
         }
-        guard lockedFlag else { return .unlocked(.notLocked) }
-        if let key = store.loadKey(), key.count == CardLock.keyLength {
+        if !pairing {
+            guard let key = store.loadKey(), key.count == CardLock.keyLength else { return .needsPairing }
             guard let nonceReply = try await transport.exchange(CardLock.encodeChallenge(), reply: CardLock.opChallenge, timeout: replyTimeout),
                   let nonce = CardLock.parseNonce(nonceReply) else {
                 return .noResponse
@@ -208,24 +232,35 @@ struct CardUnlocker {
                 return .noResponse
             }
             if auth[0] == 0x01 { return .unlocked(.authenticated) }
-            log("Card rejected the stored key (it restarted and lost its RAM key); re-provisioning silently")
-            return try await provision(key) ? .unlocked(.reprovisioned) : .provisionFailed
+            log("Device rejected the stored key (it restarted); pairing is needed")
+            return .needsPairing
         }
-        guard allowPairing else { return .needsPairing }
-        let key = makeKey()
-        guard store.saveKey(key) else {
-            log("Couldn't save the new key to the Keychain; not provisioning the card")
-            return .provisionFailed
-        }
-        // The key is stored first on purpose: if the card applies A5 but the reply is lost, the next connect
-        // still has the key and re-provisions it silently.
-        return try await provision(key) ? .unlocked(.paired) : .provisionFailed
+        return try await pair(progress: progress)
     }
 
-    private func provision(_ key: [UInt8]) async throws -> Bool {
-        guard let r = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout) else {
-            return false
+    /// Polls A8 until the pairing window is open, then sends A5 with a NEW random key (stored first, so a lost
+    /// reply does not lose the key). Gives up after `pairWindow` seconds.
+    private func pair(progress: ((Int) -> Void)?) async throws -> UnlockOutcome {
+        let deadline = now().addingTimeInterval(pairWindow)
+        while true {
+            guard let reply = try await transport.exchange(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, timeout: replyTimeout),
+                  let st = CardPairingState.parse(reply) else {
+                return .noResponse
+            }
+            progress?(st.presses)
+            if st.windowOpen { break }
+            if now() >= deadline { return .pairTimedOut }
+            try await sleep(pollInterval)
         }
-        return r == [0x01]
+        let key = makeKey()
+        guard store.saveKey(key) else {
+            log("Couldn't save the new key to the Keychain; not sending it to the device")
+            return .pairRejected
+        }
+        guard let r = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout),
+              r == [0x01] else {
+            return .pairRejected
+        }
+        return .unlocked(.paired)
     }
 }
