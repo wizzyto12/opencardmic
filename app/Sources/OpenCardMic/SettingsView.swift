@@ -155,15 +155,10 @@ struct SettingsView: View {
         Section {
             Toggle("Delete from device after backup", isOn: Binding(get: { controller.cleanup.enabled },
                                                                     set: { controller.setCleanupEnabled($0) }))
-            if controller.cleanup.enabled {
-                Toggle("Wait until downloaded by a computer",
-                       isOn: Binding(get: { controller.cleanup.requireConsumer },
-                                     set: { controller.setCleanupRequireConsumer($0) }))
-            }
         } header: {
             Text("Device cleanup")
         } footer: {
-            Text("Recordings are deleted from the device only after the server has an exact copy.")
+            Text("Deletes recordings only after backup to the server.")
         }
     }
 

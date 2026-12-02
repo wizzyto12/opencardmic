@@ -165,7 +165,7 @@ final class CleanupPolicyTests: XCTestCase {
     }
 
     private func good() -> CleanupInput {
-        return CleanupInput(settings: CleanupSettings(enabled: true, requireConsumer: true),
+        return CleanupInput(settings: CleanupSettings(enabled: true),
                             released: false, stopping: false, connectedSerial: "A",
                             deviceState: .idle, recordingFilename: nil,
                             receipt: CleanupReceipt(serial: "A", name: recName, size: 100, sha256: sha),
@@ -205,12 +205,11 @@ final class CleanupPolicyTests: XCTestCase {
         XCTAssertEqual(eval { $0.status = self.status(size: 101) }, .blocked(.serverSizeMismatch))
         XCTAssertEqual(eval { $0.status = self.status(sha: String(repeating: "cd", count: 32)) }, .blocked(.serverShaMismatch))
         XCTAssertEqual(eval { $0.status = self.status(ogg: false) }, .blocked(.oggNotReady))
-        XCTAssertEqual(eval { $0.status = self.status(dl: 0, pr: 0) }, .blocked(.consumerMissing))
     }
 
-    func testConsumerConditionFollowsTheSubToggle() {
+    func testNoComputerDownloadIsRequired() {
+        XCTAssertEqual(eval { $0.status = self.status(dl: 0, pr: 0) }, .eligible)
         XCTAssertEqual(eval { $0.status = self.status(dl: 0, pr: 1) }, .eligible)
-        XCTAssertEqual(eval { $0.status = self.status(dl: 0, pr: 0); $0.settings.requireConsumer = false }, .eligible)
     }
 
     func testOldRecordingsWithoutReceiptShaAreNeverEligible() {
@@ -221,7 +220,6 @@ final class CleanupPolicyTests: XCTestCase {
         XCTAssertTrue(CleanupReason.serverShaMismatch.abortsBatch)
         XCTAssertTrue(CleanupReason.statusUnavailable.abortsBatch)
         XCTAssertTrue(CleanupReason.deviceNotIdle.abortsBatch)
-        XCTAssertFalse(CleanupReason.consumerMissing.abortsBatch)
         XCTAssertFalse(CleanupReason.oggNotReady.abortsBatch)
         XCTAssertFalse(CleanupReason.noReceiptSha.abortsBatch)
     }

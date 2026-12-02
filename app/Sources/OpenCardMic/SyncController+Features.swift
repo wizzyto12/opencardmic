@@ -27,7 +27,8 @@ extension SyncController {
         callSettings = call
         var c = CleanupSettings()
         c.enabled = d.bool(forKey: "cleanup.enabled")
-        if let r = d.object(forKey: "cleanup.requireConsumer") as? Bool { c.requireConsumer = r }
+        // "Wait until downloaded by a computer" no longer exists; drop the stored flag so it can never block cleanup.
+        d.removeObject(forKey: "cleanup.requireConsumer")
         cleanup = c
         if let data = d.data(forKey: "call.app"),
            let app = try? JSONDecoder().decode(AppRecording.self, from: data) {
@@ -68,11 +69,6 @@ extension SyncController {
     func setCleanupEnabled(_ value: Bool) {
         cleanup.enabled = value
         defaults.set(value, forKey: "cleanup.enabled")
-    }
-
-    func setCleanupRequireConsumer(_ value: Bool) {
-        cleanup.requireConsumer = value
-        defaults.set(value, forKey: "cleanup.requireConsumer")
     }
 
     private func saveCallApp() {

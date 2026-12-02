@@ -2,7 +2,6 @@ import Foundation
 
 struct CleanupSettings: Equatable {
     var enabled = false
-    var requireConsumer = true
 }
 
 struct RecordingStatus: Equatable {
@@ -76,7 +75,7 @@ enum CleanupReason: String, Equatable {
     case disabled, released, stopping, deviceNotIdle, currentlyRecording
     case invalidName, noReceiptSha, serialMismatch, notListed, deviceSizeMismatch
     case serverNotFound, statusUnavailable, statusMismatch
-    case serverSizeMismatch, serverShaMismatch, oggNotReady, consumerMissing
+    case serverSizeMismatch, serverShaMismatch, oggNotReady
 
     /// Ambiguity or failure: the whole batch stops. Otherwise only this file is left for a later sync.
     var abortsBatch: Bool {
@@ -84,7 +83,7 @@ enum CleanupReason: String, Equatable {
         case .disabled, .released, .stopping, .deviceNotIdle, .currentlyRecording, .serialMismatch,
              .deviceSizeMismatch, .statusUnavailable, .statusMismatch, .serverSizeMismatch, .serverShaMismatch:
             return true
-        case .invalidName, .noReceiptSha, .notListed, .serverNotFound, .oggNotReady, .consumerMissing:
+        case .invalidName, .noReceiptSha, .notListed, .serverNotFound, .oggNotReady:
             return false
         }
     }
@@ -129,7 +128,6 @@ enum CleanupPolicy {
             if s.asrSize != r.size { return .blocked(.serverSizeMismatch) }
             if s.asrSHA256 != sha.lowercased() { return .blocked(.serverShaMismatch) }
             if !s.oggReady { return .blocked(.oggNotReady) }
-            if i.settings.requireConsumer && s.downloaded < 1 && s.processed < 1 { return .blocked(.consumerMissing) }
             return .eligible
         case .notFound:
             return .blocked(.serverNotFound)
