@@ -65,12 +65,12 @@ final class FirmwareTests: XCTestCase {
 
     func testStatus() {
         let r = release(version: "2.6.0", minSupported: "2.5.5")
-        XCTAssertEqual(FirmwarePolicy.status(device: nil, release: r), .unknown)
-        XCTAssertEqual(FirmwarePolicy.status(device: v("1.0.0"), release: nil), .upToDate)
-        XCTAssertEqual(FirmwarePolicy.status(device: v("2.5.4"), release: r), .required(r))
-        XCTAssertEqual(FirmwarePolicy.status(device: v("2.5.5"), release: r), .available(r))
-        XCTAssertEqual(FirmwarePolicy.status(device: v("2.6.0"), release: r), .upToDate)
-        XCTAssertEqual(FirmwarePolicy.status(device: v("9.0.0"), release: r), .upToDate)
+        XCTAssertEqual(FirmwarePolicy.status(device: nil, release: r, releaseServer: "s", currentServer: "s", lastCheckOK: true), .unknown)
+        XCTAssertEqual(FirmwarePolicy.status(device: v("1.0.0"), release: nil, releaseServer: "s", currentServer: "s", lastCheckOK: true), .upToDate)
+        XCTAssertEqual(FirmwarePolicy.status(device: v("2.5.4"), release: r, releaseServer: "s", currentServer: "s", lastCheckOK: true), .required(r))
+        XCTAssertEqual(FirmwarePolicy.status(device: v("2.5.5"), release: r, releaseServer: "s", currentServer: "s", lastCheckOK: true), .available(r))
+        XCTAssertEqual(FirmwarePolicy.status(device: v("2.6.0"), release: r, releaseServer: "s", currentServer: "s", lastCheckOK: true), .upToDate)
+        XCTAssertEqual(FirmwarePolicy.status(device: v("9.0.0"), release: r, releaseServer: "s", currentServer: "s", lastCheckOK: true), .upToDate)
     }
 
     func testNoticeAndSyncPause() {

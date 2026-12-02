@@ -18,24 +18,16 @@ struct LimitedHomeView: View {
                                 .font(.title3)
                                 .foregroundColor(.secondary)
                                 .accessibilityHidden(true)
-                            Text("Pair to continue")
+                            Text(Copy.Limited.title)
                                 .font(.title3.weight(.semibold))
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isHeader)
-                        Text("Connect this iPhone to your device.")
+                        Text(Copy.Limited.body)
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
-                    Button { controller.presentPairing() } label: {
-                        Text("Pair")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, minHeight: 28)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.roundedRectangle(radius: 12))
-                    .controlSize(.large)
-                    .tint(.blue)
+                    PrimaryActionButton(title: Copy.Pairing.pair) { controller.presentPairing() }
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -44,17 +36,17 @@ struct LimitedHomeView: View {
                 .listRowBackground(Color.clear)
             }
             Section {
-                Button("Release Device") {
+                Button(Copy.Limited.release) {
                     if let serial = controller.selectedSerial { controller.releaseCard(serial) }
                 }
                 .frame(minHeight: 44)
-                Button("Forget This Device", role: .destructive) {
+                Button(Copy.Limited.forget, role: .destructive) {
                     forgetTarget = controller.selectedCard
                 }
                 .frame(minHeight: 44)
                 .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
             } footer: {
-                Text("Release disconnects the device. Recordings stay on it.")
+                Text(Copy.Limited.footer)
             }
         }
         .listStyle(.insetGrouped)

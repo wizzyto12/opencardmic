@@ -171,16 +171,6 @@ enum FirmwarePolicy {
     /// foreground or Device Info opens, unless it was asked less than this long ago. There is no long-lived result.
     static let checkDebounce: TimeInterval = 60
 
-    static func status(device: FirmwareVersion?, release: FirmwareRelease?) -> FirmwareStatus {
-        guard let device = device else { return .unknown }
-        guard let release = release else { return .upToDate }
-        if device < release.minSupported { return .required(release) }
-        if device < release.version { return .available(release) }
-        return .upToDate
-    }
-
-    static let failedCheckRetryInterval: TimeInterval = 15 * 60
-
     /// A release only counts for the server that offered it. A required update pauses sync only when that server
     /// is the configured one and the last check against it succeeded; otherwise it degrades to a non-blocking
     /// "available". A release stored without a server key (older versions) is never authoritative.

@@ -76,8 +76,4 @@ struct RunControl {
         }
         running = false
     }
-
-    mutating func clearStopped() {
-        if stopState == .stopped { stopState = .none }
-    }
 }

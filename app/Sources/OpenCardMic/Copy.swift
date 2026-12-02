@@ -1,0 +1,50 @@
+import Foundation
+
+/// User-facing strings of the pairing and update flows, in one place so they are consistent and testable.
+enum Copy {
+    enum Pairing {
+        static let introCaption = "Pair this device with your iPhone."
+        static let pressTitle = "Press the button on your device 5 times"
+        static let pressCaption = "Press quickly, one after another."
+        static let installedTitle = "Update installed"
+        static let installedCaption = "Press the button on your device 5 times to reconnect."
+        static let connecting = "Connecting…"
+        static let successTitle = "Device paired"
+        static func successCaption(_ name: String) -> String { return "\(name) is ready to sync." }
+        static let timedOutTitle = "Pairing timed out"
+        static let timedOutCaption = "Keep the device nearby and try again."
+        static let refusedTitle = "Pairing declined"
+        static let refusedCaption = "The device didn't accept pairing."
+        static let pair = "Pair"
+        static let tryAgain = "Try Again"
+        static let cancel = "Cancel"
+        static let done = "Done"
+        static let close = "Close pairing"
+    }
+
+    enum Update {
+        static let available = "Update available"
+        static let required = "Update required"
+        static let install = "Install"
+        static let later = "Later"
+        static let upToDate = "Up to date"
+        static let downloading = "Downloading"
+        static let installing = "Installing"
+        static let installEstimate = "About 1 minute"
+        static let keepNear = "Keep your phone near the device"
+        static let restarting = "Restarting the device"
+        static func updated(_ version: String) -> String { return "Updated to v\(version)" }
+        static let failedTitle = "Update didn't finish"
+        static func stillOn(_ version: String) -> String { return "Your device is still on v\(version)." }
+        static let checking = "Checking the update"
+        static let keepNearby = "Keep the device nearby."
+    }
+
+    enum Limited {
+        static let title = "Pair to continue"
+        static let body = "Connect this iPhone to your device."
+        static let release = "Release Device"
+        static let forget = "Forget This Device"
+        static let footer = "Release disconnects the device. Recordings stay on it."
+    }
+}

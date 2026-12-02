@@ -66,40 +66,18 @@ struct FirmwareUpdateSheet: View {
         case .running(let progress):
             running(progress)
         case .done(let version):
-            SheetFrame(closeLabel: nil, onClose: close) {
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: 44))
-                    .foregroundColor(.green)
-                    .accessibilityHidden(true)
-                SheetDeviceArt(small: true)
-                SheetTitle(text: "Updated to v\(version)")
-            }
+            ResultStep(kind: .success, deviceName: nil, title: Copy.Update.updated(version), caption: nil, closeLabel: nil)
         case .failed(let reason):
-            SheetFrame(closeLabel: "Close", onClose: close, content: {
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: 44))
-                    .foregroundColor(.secondary)
-                    .accessibilityHidden(true)
-                SheetDeviceArt(small: true)
-                SheetTitle(text: "Update didn't finish")
-                SheetCaption(text: "Your device is still on v\(controller.firmwareVersion?.description ?? "its previous version").")
-                if !reason.isEmpty { SheetCaption(text: reason) }
-            }, actions: {
-                Button("Try again") { controller.startFirmwareUpdate() }
-                    .buttonStyle(TileProminentStyle())
-                    .frame(minHeight: 50)
-                    .disabled(controller.firmwareStatus.release == nil)
-            })
+            ResultStep(kind: .failure, deviceName: nil, title: Copy.Update.failedTitle,
+                       caption: [Copy.Update.stillOn(controller.firmwareVersion?.description ?? "its previous version"), reason]
+                           .filter { !$0.isEmpty }.joined(separator: "\n"),
+                       closeLabel: "Close", onClose: close, primaryTitle: "Try again",
+                       primary: { controller.startFirmwareUpdate() })
         case .pairing:
             pairing
         case .verifying:
-            SheetFrame(closeLabel: "Close", onClose: close) {
-                Text(name).font(.footnote).foregroundColor(.secondary)
-                SheetDeviceArt(small: true)
-                SheetTitle(text: "Checking the update")
-                SheetCaption(text: "Keep the device nearby.")
-                ProgressView().padding(.top, 8)
-            }
+            ResultStep(kind: .neutral, deviceName: name, title: Copy.Update.checking, caption: Copy.Update.keepNearby,
+                       closeLabel: "Close", onClose: close)
         }
     }
 
@@ -210,18 +188,14 @@ struct FirmwareUpdateSheet: View {
     @ViewBuilder
     private var pairing: some View {
         switch controller.pairingPhase {
-        case .timedOut, .refused:
-            let refused = controller.pairingPhase == .refused
-            SheetFrame(closeLabel: "Close", onClose: close, content: {
-                Text(name).font(.footnote).foregroundColor(.secondary)
-                SheetDeviceArt(small: true)
-                SheetTitle(text: refused ? "Pairing declined" : "Pairing timed out")
-                SheetCaption(text: refused ? "The device didn't accept pairing." : "Keep the device nearby and try again.")
-            }, actions: {
-                Button("Try Again") { controller.pairDevice(context: .firmwareInstalled) }
-                    .buttonStyle(TileProminentStyle())
-                    .frame(minHeight: 50)
-            })
+        case .timedOut:
+            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.timedOutTitle, caption: Copy.Pairing.timedOutCaption,
+                       closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
+                       primary: { controller.pairDevice(context: .firmwareInstalled) })
+        case .refused:
+            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.refusedTitle, caption: Copy.Pairing.refusedCaption,
+                       closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
+                       primary: { controller.pairDevice(context: .firmwareInstalled) })
         default:
             PairingProgressStep(deviceName: name, phase: controller.pairingPhase, installed: true, closeLabel: "Close",
                                 onCancel: {

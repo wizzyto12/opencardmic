@@ -18,24 +18,6 @@ struct DeviceGlyph: View {
     }
 }
 
-struct ProgressRing: View {
-    var value: Double
-    var size: CGFloat = 22
-
-    var body: some View {
-        let clamped = min(1, max(0, value.isFinite ? value : 0))
-        ZStack {
-            Circle()
-                .stroke(Color.secondary.opacity(0.25), lineWidth: 2)
-            Circle()
-                .trim(from: 0, to: CGFloat(clamped))
-                .stroke(Color.blue, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-        }
-        .frame(width: size, height: size)
-    }
-}
-
 struct SurfaceBackground: ViewModifier {
     func body(content: Content) -> some View {
         content

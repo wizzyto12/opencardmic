@@ -74,8 +74,6 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private var queues: [UInt8: [[UInt8]]] = [:]
 
     private var fileSink: ((Data) -> Void)?
-    private var liveBytes = 0
-    private var logBytes = 0
 
     init(log: @escaping @MainActor (String) -> Void,
          onState: @escaping @MainActor (CBManagerState) -> Void) {
@@ -988,10 +986,6 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             fileSink?(value)
         } else if key == CardProtocol.char(2) {
             handleFeedback([UInt8](value))
-        } else if key == CardProtocol.char(4) {
-            liveBytes += value.count
-        } else if key == CardProtocol.char(7) {
-            logBytes += value.count
         }
     }
 

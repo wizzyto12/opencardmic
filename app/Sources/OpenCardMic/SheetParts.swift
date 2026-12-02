@@ -83,6 +83,68 @@ struct SheetDeviceArt: View {
     }
 }
 
+struct PrimaryActionButton: View {
+    var title: String
+    var action: () -> Void
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(TileProminentStyle())
+            .frame(minHeight: 50)
+    }
+}
+
+struct SecondaryActionButton: View {
+    var title: String
+    var action: () -> Void
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(TileSecondaryStyle())
+    }
+}
+
+/// One result screen for success and failure in both sheets: symbol, small device art, title, caption, one primary action.
+struct ResultStep: View {
+    enum Kind { case success, failure, neutral }
+    var kind: Kind
+    var deviceName: String?
+    var title: String
+    var caption: String?
+    var closeLabel: String?
+    var onClose: () -> Void = {}
+    var primaryTitle: String?
+    var primary: () -> Void = {}
+    var showDots = false
+
+    var body: some View {
+        SheetFrame(closeLabel: closeLabel, onClose: onClose, content: {
+            VStack(spacing: 12) {
+                if let name = deviceName, kind != .success {
+                    Text(name).font(.footnote).foregroundColor(.secondary)
+                }
+                if showDots {
+                    PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses)
+                }
+                switch kind {
+                case .success:
+                    CheckmarkPop()
+                case .failure:
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 44))
+                        .foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                case .neutral:
+                    EmptyView()
+                }
+                SheetDeviceArt(small: true)
+                SheetTitle(text: title)
+                if let caption = caption { SheetCaption(text: caption) }
+            }
+        }, actions: {
+            if let t = primaryTitle { PrimaryActionButton(title: t, action: primary) }
+        })
+    }
+}
+
 struct SheetTitle: View {
     var text: String
     var body: some View {
@@ -157,18 +219,18 @@ struct PairingProgressStep: View {
                     .foregroundColor(.secondary)
                 SheetDeviceArt(small: true)
                 if installed {
-                    SheetTitle(text: "Update installed")
-                    SheetCaption(text: "Press the button on your device 5 times to reconnect.")
+                    SheetTitle(text: Copy.Pairing.installedTitle)
+                    SheetCaption(text: Copy.Pairing.installedCaption)
                 } else {
-                    SheetTitle(text: "Press the button on your device 5 times")
-                    SheetCaption(text: "Press quickly, one after another.")
+                    SheetTitle(text: Copy.Pairing.pressTitle)
+                    SheetCaption(text: Copy.Pairing.pressCaption)
                 }
                 PressDots(filled: PairingFlow.filledDots(phase), presses: presses)
                     .padding(.top, 6)
                 if phase == .authenticating {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text("Connecting…").font(.subheadline).foregroundColor(.secondary)
+                        Text(Copy.Pairing.connecting).font(.subheadline).foregroundColor(.secondary)
                     }
                     .accessibilityElement(children: .combine)
                 } else {
@@ -178,8 +240,7 @@ struct PairingProgressStep: View {
                 }
             }
         }, actions: {
-            Button("Cancel", action: onCancel)
-                .buttonStyle(TileSecondaryStyle())
+            SecondaryActionButton(title: Copy.Pairing.cancel, action: onCancel)
         })
     }
 }

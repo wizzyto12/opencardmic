@@ -42,7 +42,7 @@ struct ContentView: View {
         }
         .background(
             Color.clear
-                .sheet(isPresented: Binding(get: { controller.pairingPresented && !showFirmware && !showSettings },
+                .sheet(isPresented: Binding(get: { FlowCoordinator.pairingPresented(flowInputs) },
                                             set: { if !$0 { controller.pairingSheetDismissed() } })) {
                     PairingSheet(controller: controller)
                 }
@@ -87,6 +87,20 @@ struct ContentView: View {
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
         }
+    }
+
+    private var flowInputs: FlowInputs {
+        var running = false
+        var pairing = false
+        switch controller.firmwareModel.state {
+        case .running: running = true
+        case .pairing: pairing = true
+        default: break
+        }
+        return FlowInputs(accessLimited: controller.accessLimited, pairingRequested: controller.pairingPresented,
+                          firmwareRequested: showFirmware, firmwareRunning: running && showFirmware,
+                          firmwarePairing: pairing && showFirmware, settingsOpen: showSettings, setupOpen: showSetup,
+                          addOpen: addSheetShown)
     }
 
     private func settingsDismissed() {

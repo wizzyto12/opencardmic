@@ -21,54 +21,32 @@ struct PairingSheet: View {
     private var content: some View {
         switch controller.pairingPhase {
         case .intro:
-            frame {
-                SheetDeviceArt()
-                SheetTitle(text: name)
-                SheetCaption(text: "Pair this device with your iPhone.")
-            } actions: {
-                Button("Pair") { controller.pairDevice() }
-                    .buttonStyle(TileProminentStyle())
-                    .frame(minHeight: 50)
-            }
+            SheetFrame(closeLabel: Copy.Pairing.close, onClose: { controller.pairingSheetDismissed() }, content: {
+                VStack(spacing: 12) {
+                    SheetDeviceArt()
+                    SheetTitle(text: name)
+                    SheetCaption(text: Copy.Pairing.introCaption)
+                }
+            }, actions: {
+                PrimaryActionButton(title: Copy.Pairing.pair) { controller.pairDevice() }
+            })
         case .waiting, .authenticating:
-            PairingProgressStep(deviceName: name, phase: controller.pairingPhase, installed: installed, closeLabel: "Close pairing",
-                                onCancel: { controller.pairingSheetDismissed() })
+            PairingProgressStep(deviceName: name, phase: controller.pairingPhase, installed: installed,
+                                closeLabel: Copy.Pairing.close, onCancel: { controller.pairingSheetDismissed() })
         case .success:
-            frame {
-                PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses)
-                CheckmarkPop()
-                SheetDeviceArt(small: true)
-                SheetTitle(text: "Device paired")
-                SheetCaption(text: "\(name) is ready to sync.")
-            } actions: {
-                Button("Done") { controller.pairingSheetDismissed() }
-                    .buttonStyle(TileProminentStyle())
-                    .frame(minHeight: 50)
-            }
+            ResultStep(kind: .success, deviceName: nil, title: Copy.Pairing.successTitle,
+                       caption: Copy.Pairing.successCaption(name), closeLabel: Copy.Pairing.close,
+                       onClose: { controller.pairingSheetDismissed() },
+                       primaryTitle: Copy.Pairing.done, primary: { controller.pairingSheetDismissed() }, showDots: true)
         case .timedOut:
-            failure(title: "Pairing timed out", message: "Keep the device nearby and try again.")
+            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.timedOutTitle, caption: Copy.Pairing.timedOutCaption,
+                       closeLabel: Copy.Pairing.close, onClose: { controller.pairingSheetDismissed() },
+                       primaryTitle: Copy.Pairing.tryAgain, primary: { controller.pairDevice() })
         case .refused:
-            failure(title: "Pairing declined", message: "The device didn't accept pairing.")
+            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.refusedTitle, caption: Copy.Pairing.refusedCaption,
+                       closeLabel: Copy.Pairing.close, onClose: { controller.pairingSheetDismissed() },
+                       primaryTitle: Copy.Pairing.tryAgain, primary: { controller.pairDevice() })
         }
-    }
-
-    private func failure(title: String, message: String) -> some View {
-        frame {
-            Text(name).font(.footnote).foregroundColor(.secondary)
-            SheetDeviceArt(small: true)
-            SheetTitle(text: title)
-            SheetCaption(text: message)
-        } actions: {
-            Button("Try Again") { controller.pairDevice() }
-                .buttonStyle(TileProminentStyle())
-                .frame(minHeight: 50)
-        }
-    }
-
-    private func frame<C: View, A: View>(@ViewBuilder _ content: @escaping () -> C,
-                                         @ViewBuilder actions: @escaping () -> A) -> some View {
-        SheetFrame(closeLabel: "Close pairing", onClose: { controller.pairingSheetDismissed() },
-                   content: { VStack(spacing: 12, content: content) }, actions: actions)
     }
 
     /// Announces real progress changes once; success also gets haptic feedback once.
