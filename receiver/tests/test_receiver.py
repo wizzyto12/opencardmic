@@ -666,6 +666,121 @@ class ConsumerCli(Base):
         self.assertIn(catalog_mod.hash_token(new).encode(), blob)
 
 
+class FirmwareStore(Base):
+    """Synthetic firmware files only."""
+
+    def blob(self, n, seed):
+        return bytes((seed + i * 7) % 256 for i in range(n))
+
+    def add(self, rid="rel-1", version="2.5.0", minimum="2.5.0", prefixes=("TST1",), parts=None):
+        d = os.path.join(self.dir, "src")
+        os.makedirs(d, exist_ok=True)
+        specs = []
+        for target, data in (parts or {"main": self.blob(3000, 1)}).items():
+            path = os.path.join(d, rid + target)
+            with open(path, "wb") as f:
+                f.write(data)
+            specs.append((target, path))
+        return server.firmware_mod.add_release(self.dir, rid, "TESTM", list(prefixes), version, minimum, specs)
+
+    def latest(self, serial, version, token=UPLOAD_TOKEN):
+        return self.req("GET", f"/v1/phone/firmware/latest?serial={serial}&version={version}", token)
+
+    def test_add_computes_hashes_and_lists(self):
+        data = self.blob(3000, 1)
+        m = self.add()
+        part = m["parts"][0]
+        self.assertEqual((part["target"], part["size"], part["sha256"], part["md5"]),
+                         ("main", 3000, sha(data), hashlib.md5(data).hexdigest()))
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(server.firmware_mod.firmware_cli(self.dir, ["list"], {}, out, err), 0)
+        self.assertIn("rel-1", out.getvalue())
+        self.assertEqual(server.firmware_mod.firmware_cli(self.dir, ["remove", "rel-1"], {}, out, err), 0)
+        self.assertEqual(server.firmware_mod.list_releases(self.dir), [])
+        self.assertEqual(server.firmware_mod.firmware_cli(self.dir, ["remove", "rel-1"], {}, out, err), 1)
+
+    def test_add_rejects_bad_input_and_duplicates(self):
+        self.add()
+        with self.assertRaises(server.firmware_mod.FirmwareError):
+            self.add()  # same id
+        for kw in ({"rid": "../x"}, {"version": "abc"}, {"minimum": "9.0.0"}, {"prefixes": ()}):
+            with self.assertRaises(server.firmware_mod.FirmwareError):
+                self.add(**{"rid": "rel-2", **kw})
+        with self.assertRaises(server.firmware_mod.FirmwareError):
+            self.add(rid="rel-3", parts={"bogus": b"x"})
+        self.assertEqual([m["id"] for m in server.firmware_mod.list_releases(self.dir)], ["rel-1"])
+        leftovers = [n for n in os.listdir(server.firmware_mod.root(self.dir)) if n.startswith(".")]
+        self.assertEqual(leftovers, [])
+
+    def test_latest_status(self):
+        self.add("a", version="2.5.0", minimum="2.0.0")
+        self.add("b", version="2.6.1", minimum="2.6.0")
+        st, _, r = self.latest("TST1234", "2.6.1")
+        self.assertEqual((st, r["status"], r["release"]["id"]), (200, "upToDate", "b"))
+        st, _, r = self.latest("tst1234", "9.0.0")
+        self.assertEqual(r["status"], "upToDate")
+        st, _, r = self.latest("TST1234", "v2.5.9")
+        self.assertEqual((r["status"], r["release"]["id"]), ("required", "b"))
+        self.add("c", version="2.7.0", minimum="2.0.0")
+        st, _, r = self.latest("TST1234", "2.6.1")
+        self.assertEqual((r["status"], r["release"]["id"]), ("available", "c"))
+        st, _, r = self.latest("OTHER99", "1.0.0")
+        self.assertEqual((st, r), (200, {"release": None, "status": "upToDate"}))
+
+    def test_latest_validation_and_auth(self):
+        self.assertEqual(self.latest("", "1.0.0")[0], 400)
+        self.assertEqual(self.latest("TST1", "x")[0], 400)
+        self.assertEqual(self.req("GET", "/v1/phone/firmware/latest?serial=TST1")[0], 401)
+        _, ctok = self.add_consumer()
+        self.assertEqual(self.latest("TST1", "1.0.0", ctok)[0], 403)
+
+    def test_part_download_range_etag_and_auth(self):
+        data = self.blob(5000, 3)
+        self.add("rel-9", parts={"main": data, "wifi": self.blob(100, 4)})
+        path = "/v1/phone/firmware/rel-9/main"
+        st, h, body = self.req("GET", path, UPLOAD_TOKEN)
+        self.assertEqual((st, body, h["content-length"], h["etag"]), (200, data, "5000", f'"sha256:{sha(data)}"'))
+        st, h, body = self.req("GET", path, UPLOAD_TOKEN, headers={"Range": "bytes=4000-"})
+        self.assertEqual((st, body, h["content-range"]), (206, data[4000:], "bytes 4000-4999/5000"))
+        st, h, _ = self.req("GET", path, UPLOAD_TOKEN, headers={"Range": "bytes=5000-"})
+        self.assertEqual((st, h["content-range"]), (416, "bytes */5000"))
+        st, _, _ = self.req("GET", path, UPLOAD_TOKEN, headers={"If-None-Match": f'"sha256:{sha(data)}"'})
+        self.assertEqual(st, 304)
+        st, _, body = self.req("HEAD", path, UPLOAD_TOKEN)
+        self.assertEqual((st, body), (200, b""))
+        self.assertEqual(self.req("GET", path)[0], 401)
+        _, ctok = self.add_consumer()
+        self.assertEqual(self.req("GET", path, ctok)[0], 403)
+
+    def test_part_download_unknown_is_404(self):
+        self.add("rel-9")
+        for p in ("/v1/phone/firmware/nope/main", "/v1/phone/firmware/rel-9/mcu"):
+            self.assertEqual(self.req("GET", p, UPLOAD_TOKEN)[0], 404, p)
+
+    def test_tampered_part_size_is_not_served(self):
+        self.add("rel-9")
+        with open(os.path.join(server.firmware_mod.root(self.dir), "rel-9", "main.bin"), "ab") as f:
+            f.write(b"x")
+        self.assertEqual(self.req("GET", "/v1/phone/firmware/rel-9/main", UPLOAD_TOKEN)[0], 404)
+
+    def test_cli_add_through_main(self):
+        import subprocess
+        src = os.path.join(self.dir, "m.bin")
+        with open(src, "wb") as f:
+            f.write(self.blob(64, 9))
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(server.__file__), "server.py"),
+                            "firmware", "add", "--dir", self.dir, "--id", "cli-1", "--model", "TESTM",
+                            "--serial-prefix", "AA", "--serial-prefix", "BB", "--version", "1.2.3",
+                            "--min-supported", "1.2.3", "--part", f"main={src}"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = server.firmware_mod.get_release(self.dir, "cli-1")
+        self.assertEqual(m["serialPrefixes"], ["AA", "BB"])
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(server.__file__), "server.py"),
+                            "firmware", "add", "--dir", self.dir], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+
+
 class Listing(Base):
     def test_pagination_with_concurrent_uploads(self):
         _, tok = self.add_consumer()

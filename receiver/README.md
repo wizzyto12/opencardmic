@@ -4,7 +4,7 @@ The OpenCardMic iPhone app uploads recordings from AI recording cards to this se
 
 Desktop apps fetch recordings through the consumer API. Long-polling lets them wait for new files without opening an inbound port.
 
-The server is two files, `server.py` and `catalog.py`, and uses only the Python 3.9+ standard library. Run it directly or use the included Docker image.
+The server is three files, `server.py`, `catalog.py` and `firmware.py`, and uses only the Python 3.9+ standard library. Run it directly or use the included Docker image.
 
 Authentication uses Bearer tokens, without user accounts. The phone gets an upload token through a pairing QR code. Each desktop app gets its own consumer token, which can read recordings and acknowledge progress but cannot upload.
 
@@ -140,6 +140,24 @@ At startup, the server indexes existing `.asr`/`.ogg` pairs in the background, i
 Every 5 minutes, a repair pass converts `.asr` files that lack a valid `.ogg` and publishes them. A late conversion gets a later ready sequence. Leave Ogg conversion enabled: with `--no-ogg`, no recordings become ready for consumers.
 
 Long-polls hold a request for up to 30 s. Set the proxy's read/idle timeout above that, for example to 60 s, to avoid 502/504 errors. Use nginx `proxy_read_timeout 60s` or Caddy `reverse_proxy { transport http { response_header_timeout 60s } }`.
+
+## Device firmware
+
+The server can publish device firmware releases; the app downloads, verifies and installs them over Bluetooth. Releases live in `<dir>/.opencardmic/firmware/<id>/` (`manifest.json` plus one `<target>.bin` per part). Manage them from the server host with the same `--dir` as the running server; changes take effect without a restart:
+
+```sh
+python3 server.py --dir ./recordings firmware add --id MODEL-1.2.3 --model MODEL --serial-prefix ABC \
+  --version 1.2.3 --min-supported 1.2.3 --part main=main.bin [--part mcu=mcu.bin] [--part wifi=wifi.bin]
+python3 server.py --dir ./recordings firmware list
+python3 server.py --dir ./recordings firmware remove MODEL-1.2.3
+```
+
+Parts are installed in the order given. A device is matched to a release by its serial prefix. Devices below `--min-supported` are told the update is required.
+
+| Request (upload token) | Result |
+|---|---|
+| `GET /v1/phone/firmware/latest?serial=<sn>&version=<x.y.z>` | `{"release": <manifest>\|null, "status": "upToDate"\|"available"\|"required"}` for the highest release matching the serial |
+| `GET /v1/phone/firmware/<id>/<main\|mcu\|wifi>` | the part file, `ETag: "sha256:<hex>"`, Range supported |
 
 ## HTTPS
 

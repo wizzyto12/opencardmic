@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
 import catalog as catalog_mod
+import firmware as firmware_mod
 
 VERSION = "1.0.0"
 API = 1
@@ -909,6 +910,8 @@ PHONE_LIST = "/v1/phone/recordings"
 PHONE_AUDIO = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})/audio$")
 PHONE_AUDIO_NAME = re.compile(r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}\.asr)/audio$")
 PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
+PHONE_FW_LATEST = "/v1/phone/firmware/latest"
+PHONE_FW_PART = re.compile(r"^/v1/phone/firmware/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(main|mcu|wifi)$")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 STATUS_PATH = re.compile(r"^/v1/recordings/([^/]+)/status$")
 MAX_ACK_BODY = 4096
@@ -1127,6 +1130,15 @@ class Handler(BaseHTTPRequestHandler):
             p = self._require(t0, "upload")
             if p is not None:
                 self._phone_audio(PHONE_AUDIO_NAME.match(path).group(1), parts, head=head, by_name=True)
+        elif path == PHONE_FW_LATEST:
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._phone_fw_latest(parts)
+        elif PHONE_FW_PART.match(path):
+            p = self._require(t0, "upload")
+            if p is not None:
+                m = PHONE_FW_PART.match(path)
+                self._phone_fw_part(m.group(1), m.group(2), head=head)
         elif path == "/v1/missing" or path.startswith("/v1/recordings/") or path.startswith("/v1/phone/"):
             p = self._require(t0, "upload")
             if p is not None:
@@ -1157,7 +1169,7 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         parts = urlsplit(self.path)
         try:
-            if PHONE_AUDIO.match(parts.path):
+            if PHONE_AUDIO.match(parts.path) or PHONE_FW_PART.match(parts.path):
                 self._get(t0, parts, parts.path, head=True)
             else:
                 self._send(405, {"error": "method not allowed"}, close=True)
@@ -1235,58 +1247,87 @@ class Handler(BaseHTTPRequestHandler):
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return self._send(404, {"error": "not_found"})
-            total = st.st_size
-            start, end, code = 0, total - 1, 200
-            rng = self.headers.get("Range")
-            if_range = self.headers.get("If-Range")
-            if rng and (if_range is None or if_range.strip() == etag):
-                m = RANGE_RE.match(rng.strip())
-                if m and (m.group(1) or m.group(2)):
-                    a, b = m.group(1), m.group(2)
-                    if a:
-                        start = int(a)
-                        end = min(int(b), total - 1) if b else total - 1
-                    else:
-                        n = int(b)
-                        start, end = max(0, total - n), total - 1
-                    if start >= total or start > end or (not a and int(b) == 0):
-                        self.send_response(416)
-                        self.send_header("Content-Range", f"bytes */{total}")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        self._status = 416
-                        return
-                    code = 206
-            elif self.headers.get("If-None-Match", "").strip() == etag:
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.end_headers()
-                self._status = 304
-                return
-            length = end - start + 1
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(length))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "private, no-cache")
-            self.send_header("Content-Disposition",
-                             f'inline; filename="{row["stem"]}.{ "caf" if fmt == "caf" else "ogg"}"')
-            if code == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-            self.end_headers()
-            self._status = code
-            if head:
-                return
-            f.seek(start)
-            left = length
-            while left > 0:
-                b = f.read(min(CHUNK, left))
-                if not b:
-                    self.close_connection = True
+            self._serve_ranged(f, st.st_size, ctype, etag, "private, no-cache",
+                               f'inline; filename="{row["stem"]}.{ "caf" if fmt == "caf" else "ogg"}"', head)
+
+    def _serve_ranged(self, f, total, ctype, etag, cache, disposition, head):
+        """200/206/304/416 for an open regular file, with ETag and single-range support."""
+        start, end, code = 0, total - 1, 200
+        rng = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if rng and (if_range is None or if_range.strip() == etag):
+            m = RANGE_RE.match(rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                a, b = m.group(1), m.group(2)
+                if a:
+                    start = int(a)
+                    end = min(int(b), total - 1) if b else total - 1
+                else:
+                    n = int(b)
+                    start, end = max(0, total - n), total - 1
+                if start >= total or start > end or (not a and int(b) == 0):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    self._status = 416
                     return
-                self.wfile.write(b)
-                left -= len(b)
+                code = 206
+        elif self.headers.get("If-None-Match", "").strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            self._status = 304
+            return
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Disposition", disposition)
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.end_headers()
+        self._status = code
+        if head:
+            return
+        f.seek(start)
+        left = length
+        while left > 0:
+            b = f.read(min(CHUNK, left))
+            if not b:
+                self.close_connection = True
+                return
+            self.wfile.write(b)
+            left -= len(b)
+
+    def _phone_fw_latest(self, parts):
+        q = parse_qs(parts.query)
+        try:
+            status, manifest = firmware_mod.latest_for(Config.dir, q.get("serial", [""])[0],
+                                                       q.get("version", [""])[0])
+        except firmware_mod.FirmwareError as e:
+            return self._send(400, {"error": "bad_request", "detail": str(e)})
+        self._send(200, {"release": manifest, "status": status})
+
+    def _phone_fw_part(self, release_id, target, head=False):
+        manifest = firmware_mod.get_release(Config.dir, release_id)
+        found = firmware_mod.part_path(Config.dir, manifest, target) if manifest else None
+        if found is None:
+            return self._send(404, {"error": "not_found"})
+        path, part = found
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return self._send(404, {"error": "not_found"})
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size != part["size"]:
+                return self._send(404, {"error": "not_found"})
+            self._serve_ranged(f, st.st_size, "application/octet-stream", f'"sha256:{part["sha256"]}"',
+                               "private, no-cache", f'attachment; filename="{target}.bin"', head)
 
     def _phone_delete(self, rid):
         cat = Config.catalog
@@ -1713,9 +1754,9 @@ def configure(directory, token, name="OpenCardMic", ogg=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer"], default="serve",
+    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer", "firmware"], default="serve",
                     help="serve (default), qr: print the pairing QR code and exit, or "
-                         "consumer add|rotate|revoke|list")
+                         "consumer add|rotate|revoke|list, or firmware add|list|remove")
     ap.add_argument("args", nargs="*", help="arguments of the consumer command")
     ap.add_argument("--host", default=os.environ.get("OCM_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("OCM_PORT", "8791")))
@@ -1735,6 +1776,12 @@ def main():
                     default=float(os.environ.get("OCM_READ_TIMEOUT", DEFAULT_READ_TIMEOUT)),
                     help="seconds a client may stay silent before its request is dropped "
                          "(env OCM_READ_TIMEOUT, default 60)")
+    ap.add_argument("--id", help="firmware add: release id")
+    ap.add_argument("--model", help="firmware add: device model")
+    ap.add_argument("--serial-prefix", action="append", default=[], help="firmware add: serial prefix (repeatable)")
+    ap.add_argument("--version", help="firmware add: version, e.g. 19.29.26")
+    ap.add_argument("--min-supported", help="firmware add: lowest version that may still sync")
+    ap.add_argument("--part", action="append", default=[], help="firmware add: main|mcu|wifi=PATH, in install order")
     ap.add_argument("--qr-invert", action="store_true",
                     help="terminal QR for light-background terminals")
     a = ap.parse_args()
@@ -1745,6 +1792,15 @@ def main():
         os.makedirs(a.dir, exist_ok=True)
         cat = catalog_mod.Catalog(os.path.abspath(a.dir))
         sys.exit(consumer_cli(cat, a.args))
+    if a.command == "firmware":
+        fw_parts = []
+        for spec in a.part:
+            target, _, path = spec.partition("=")
+            fw_parts.append((target, path))
+        sys.exit(firmware_mod.firmware_cli(
+            os.path.abspath(a.dir), a.args,
+            {"id": a.id, "model": a.model, "serial_prefix": a.serial_prefix, "version": a.version,
+             "min_supported": a.min_supported, "parts": fw_parts}, sys.stdout, sys.stderr))
     os.makedirs(a.dir, exist_ok=True)
     configure(a.dir, a.token or load_or_create_token(os.path.abspath(a.dir)), a.name, not a.no_ogg)
     Config.max_body = int(a.max_upload_mb * 1024 * 1024)
