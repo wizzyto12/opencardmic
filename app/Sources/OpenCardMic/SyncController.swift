@@ -100,6 +100,7 @@ final class SyncController: ObservableObject {
     @Published var probing = false
     @Published var hapticsEnabled = true
     var telemetry = CallTelemetry()
+    var heartbeatTracker = HeartbeatTracker()
     var lastBatterySample: Date?
     var lastWakeHandled = Date.distantPast
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
@@ -228,7 +229,12 @@ final class SyncController: ObservableObject {
         s.onLockStatus = { [weak self] serial, status in
             self?.lockReported(serial: serial, status: status)
         }
-        s.onHeartbeat = { [weak self] _ in self?.deviceWoke(heartbeat: true) }
+        s.onHeartbeat = { [weak self] frame in
+            guard let me = self else { return }
+            let missed = me.heartbeatTracker.observe(frame)
+            if missed > 0 { me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)") }
+            me.deviceWoke(heartbeat: true)
+        }
         s.onAnyUpdate = { [weak self] in self?.deviceWoke(heartbeat: false) }
         s.onCapabilities = { [weak self] serial, firmware, bits in
             self?.rememberCapabilities(serial, firmware: firmware, bits: bits)

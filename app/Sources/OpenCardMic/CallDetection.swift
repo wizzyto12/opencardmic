@@ -66,6 +66,20 @@ struct HeartbeatFrame: Equatable {
     }
 }
 
+/// seq starts at 0 on each B4 set, wraps at 256 and advances even when a send failed, so a gap is a missed beat.
+struct HeartbeatTracker {
+    private var last: UInt8?
+
+    mutating func reset() { last = nil }
+
+    /// Beats missed between the previous frame and this one (0 for the first frame after a reset).
+    mutating func observe(_ f: HeartbeatFrame) -> Int {
+        defer { last = f.seq }
+        guard let l = last else { return 0 }
+        return Int(f.seq &- l &- 1)
+    }
+}
+
 enum HeartbeatProtocol {
     static let opHeartbeat: UInt8 = 0xB5
     static let opInterval: UInt8 = 0xB4

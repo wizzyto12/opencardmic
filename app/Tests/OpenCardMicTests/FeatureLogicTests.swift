@@ -230,6 +230,25 @@ final class CallDetectionTests: XCTestCase {
         XCTAssertEqual(HeartbeatProtocol.encodeQuery(), [0xB4])
     }
 
+    func testFinalS8aFormats() {
+        // B3 = b3 01 0f 04 96: heartbeat is caps bit3
+        let caps = DeviceCaps.parse([0x01, 0x0F, 0x04, 0x96])
+        XCTAssertEqual(caps?.heartbeat, true)
+        XCTAssertEqual(caps?.maxLedDur, 0x96)
+        // invalid set -> [B4, oldsecs, 00]: not a confirmation of the new value
+        XCTAssertFalse(HeartbeatProtocol.confirmed(reply: [0x05, 0x00], seconds: 9))
+        XCTAssertTrue(HeartbeatProtocol.confirmed(reply: [0x09, 0x01], seconds: 9))
+        // seq gaps are missed beats, including across the wrap, and a new B4 set restarts at 0
+        var t = HeartbeatTracker()
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 0, recState: 0, battery: 90)), 0)
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 1, recState: 0, battery: 90)), 0)
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 4, recState: 0, battery: 90)), 2)
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 255, recState: 0, battery: 90)), 250)
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 1, recState: 0, battery: 90)), 1, "0 was missed across the wrap")
+        t.reset()
+        XCTAssertEqual(t.observe(HeartbeatFrame(seq: 0, recState: 0, battery: 90)), 0)
+    }
+
     func testHeartbeatFrameAndCapabilityParsing() {
         XCTAssertEqual(HeartbeatFrame.parse([7, 1, 88]), HeartbeatFrame(seq: 7, recState: 1, battery: 88))
         XCTAssertNil(HeartbeatFrame.parse([7, 1]))
