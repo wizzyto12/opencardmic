@@ -104,6 +104,8 @@ enum CardProtocol {
     /// Firmware s7a: haptics mask (bit0 vibrate on record start, bit1 on stop) and the capability query.
     static let opHaptics: UInt8 = 0xB0
     static let opCapability: UInt8 = 0xB3
+    /// Firmware s9a: reads the RTC back (reply `B6 e3 e2 e1 e0`).
+    static let opRtcRead: UInt8 = 0xB6
 
     static let pageSize = 10
 
@@ -115,7 +117,7 @@ enum CardProtocol {
     // below throws ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to characteristic
     // 6e400003. The only other write is the firmware installer's file data to 6e400005, through its own CardSession API.
     //
-    // Allowlist: B0 [mask 00..03] | B3 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
+    // Allowlist: B0 [mask 00..03] | B3 | B6 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
@@ -158,7 +160,7 @@ enum CardProtocol {
         case opHaptics:
             // B0 queries (no payload) or sets the 2-bit mask. Only bits 0 and 1 exist.
             ok = payload.isEmpty || (payload.count == 1 && payload[0] <= 0x03)
-        case opCapability:
+        case opCapability, opRtcRead:
             ok = payload.isEmpty
         case HeartbeatProtocol.opInterval:
             // B4 queries (no payload) or sets the beat interval in seconds: 0 = off, 3...60.
@@ -196,9 +198,17 @@ enum CardProtocol {
     /// the phone's local wall-clock time.
     static let deviceClockOffset = 8 * 3600
 
-    static func deviceRtcEpoch(now: Date, timeZone: TimeZone) -> UInt32 {
-        let shifted = Int(now.timeIntervalSince1970) + timeZone.secondsFromGMT(for: now) - deviceClockOffset
-        return UInt32(clamping: max(0, shifted))
+    /// `localClock` (firmware s9a and later, B3 caps bit4): the RTC holds exactly what E5 sends, so the epoch is the
+    /// local wall time with no shift. Stock and older firmware keep the -8 h pre-shift.
+    static func deviceRtcEpoch(now: Date, timeZone: TimeZone, localClock: Bool = false) -> UInt32 {
+        let local = Int(now.timeIntervalSince1970) + timeZone.secondsFromGMT(for: now)
+        return UInt32(clamping: max(0, localClock ? local : local - deviceClockOffset))
+    }
+
+    /// `B6` reply payload (opcode removed): the RTC as a big-endian epoch, like E5.
+    static func parseRtc(_ payload: [UInt8]?) -> UInt32? {
+        guard let p = payload, p.count >= 4 else { return nil }
+        return p[0...3].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
     }
 
     static func encodeRtc(_ epoch: UInt32) -> [UInt8] {

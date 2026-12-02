@@ -46,6 +46,8 @@ struct DeviceCaps: Equatable {
     var vibrate: Bool { return bits & 0x02 != 0 }
     var led: Bool { return bits & 0x04 != 0 }
     var heartbeat: Bool { return bits & 0x08 != 0 }
+    /// The RTC holds exactly what E5 sends (firmware s9a and later): do not pre-shift the clock.
+    var localClock: Bool { return bits & 0x10 != 0 }
 
     /// Payload without the opcode.
     static func parse(_ payload: [UInt8]?) -> DeviceCaps? {
@@ -223,4 +225,50 @@ enum WakePolicy {
         if isHeartbeat { return true }
         return now.timeIntervalSince(last) >= genericThrottle || now < last
     }
+}
+
+/// E5 and its capability read. On every connect after the unlock: B3 first (only for lock-capable devices, never for a
+/// stock card), then E5 with the epoch the firmware expects.
+struct ClockSetter {
+    var knowledge: LockKnowledge
+    /// Capability bits remembered from an earlier connection (nil: never read).
+    var cachedBits: UInt8?
+    var queryCaps: () async -> DeviceCaps?
+    /// Sends E5 for `localClock`.
+    var sendClock: (Bool) async throws -> Void
+
+    /// A stock card is never asked B3. An older lock firmware that stayed silent before (bits 0) is not asked again until
+    /// its version changes (the caller re-checks after the 24 read); one that answered is asked again, because the
+    /// firmware may have been updated since.
+    var shouldQueryCaps: Bool {
+        guard knowledge == .lockCapable else { return false }
+        return cachedBits != 0
+    }
+
+    /// Returns whether E5 carried local time.
+    @discardableResult
+    func run() async throws -> Bool {
+        var local = false
+        if shouldQueryCaps { local = (await queryCaps())?.localClock == true }
+        else if knowledge == .lockCapable, let bits = cachedBits { local = DeviceCaps(version: 0, bits: bits, maxVib: 0, maxLedDur: 0).localClock }
+        try await sendClock(local)
+        return local
+    }
+
+    /// After the 24 read shows a different firmware than the capabilities were read on: read B3 again and resend E5 when
+    /// the clock convention changed (an OTA to s9a that was set with the old formula).
+    static func needsResend(usedLocal: Bool, nowLocal: Bool) -> Bool { return usedLocal != nowLocal }
+}
+
+enum ClockCheck {
+    static let waitAfterClock: Double = 1.2
+    static let toleranceSeconds = 5
+
+    /// The device's RTC (B6) against what E5 should have set: "now + zone offset" on s9a. Positive: the device is ahead.
+    static func skew(deviceEpoch: UInt32, now: Date, timeZone: TimeZone) -> Int {
+        let expected = Int(now.timeIntervalSince1970) + timeZone.secondsFromGMT(for: now)
+        return Int(deviceEpoch) - expected
+    }
+
+    static func isOff(skew: Int) -> Bool { return abs(skew) > toleranceSeconds }
 }

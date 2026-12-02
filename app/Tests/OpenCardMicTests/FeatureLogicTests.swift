@@ -439,6 +439,101 @@ final class CallDetectionTests: XCTestCase {
         XCTAssertTrue(WakePolicy.shouldReconcile(isHeartbeat: false, last: now, now: now.addingTimeInterval(-5)), "clock moved back")
     }
 
+    // MARK: s9a clock
+
+    private let sofia = TimeZone(secondsFromGMT: 7200)!
+    private let shanghai = TimeZone(secondsFromGMT: 28800)!
+    private let noon = Date(timeIntervalSince1970: 1_796_000_000)
+
+    func testClockFormulaFollowsTheLocalClockCapability() {
+        let utc = Int(noon.timeIntervalSince1970)
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: noon, timeZone: sofia, localClock: true), UInt32(utc + 7200), "now + offset, no shift")
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: noon, timeZone: shanghai, localClock: true), UInt32(utc + 28800))
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: noon, timeZone: sofia, localClock: false), UInt32(utc + 7200 - 8 * 3600), "stock keeps -8 h")
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: noon, timeZone: sofia), CardProtocol.deviceRtcEpoch(now: noon, timeZone: sofia, localClock: false))
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: Date(timeIntervalSince1970: 100), timeZone: sofia, localClock: true), 7300, "an early epoch is not clamped wrongly")
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: Date(timeIntervalSince1970: 100), timeZone: sofia, localClock: false), 0, "clamped at 0 when the shift goes negative")
+        // DST: the offset of that instant is used
+        let sofiaTZ = TimeZone(identifier: "Europe/Sofia")!
+        let summer = Date(timeIntervalSince1970: 1_783_000_000)
+        XCTAssertEqual(CardProtocol.deviceRtcEpoch(now: summer, timeZone: sofiaTZ, localClock: true),
+                       UInt32(1_783_000_000 + sofiaTZ.secondsFromGMT(for: summer)))
+        XCTAssertTrue(DeviceCaps.parse([0x01, 0x1f, 0x04, 0x96])!.localClock)
+        XCTAssertFalse(DeviceCaps.parse([0x01, 0x0f, 0x04, 0x96])!.localClock, "s8x has no local clock")
+        XCTAssertTrue(DeviceCaps.parse([0x01, 0x1f, 0x04, 0x96])!.heartbeat)
+    }
+
+    private final class ClockLog { var events: [String] = [] }
+
+    private func setter(_ k: LockKnowledge, cached: UInt8?, bits: UInt8?, log: ClockLog) -> ClockSetter {
+        return ClockSetter(knowledge: k, cachedBits: cached,
+                           queryCaps: { log.events.append("B3"); return bits.map { DeviceCaps(version: 1, bits: $0, maxVib: 4, maxLedDur: 0x96) } },
+                           sendClock: { log.events.append("E5 local=\($0)") })
+    }
+
+    func testB3IsReadBeforeE5AndDecidesTheFormula() async throws {
+        let a = ClockLog()
+        let localUsed = try await setter(.lockCapable, cached: nil, bits: 0x1f, log: a).run()
+        XCTAssertTrue(localUsed)
+        XCTAssertEqual(a.events, ["B3", "E5 local=true"], "B3 first, then E5")
+        let b = ClockLog()
+        let oldUsed = try await setter(.lockCapable, cached: 0x0f, bits: 0x0f, log: b).run()
+        XCTAssertFalse(oldUsed)
+        XCTAssertEqual(b.events, ["B3", "E5 local=false"], "an s8x device is asked again: it may have been updated")
+        let c = ClockLog()
+        _ = try await setter(.lockCapable, cached: nil, bits: nil, log: c).run()
+        XCTAssertEqual(c.events, ["B3", "E5 local=false"], "silent B3 falls back to the legacy formula")
+    }
+
+    func testStockAndSilentOldFirmwareAreNeverAskedB3() async throws {
+        let stock = ClockLog()
+        _ = try await setter(.stock, cached: nil, bits: 0x1f, log: stock).run()
+        XCTAssertEqual(stock.events, ["E5 local=false"], "E5 still goes out on every connect, in the old order")
+        let unknown = ClockLog()
+        _ = try await setter(.unknown, cached: nil, bits: 0x1f, log: unknown).run()
+        XCTAssertEqual(unknown.events, ["E5 local=false"])
+        let silentBefore = ClockLog()
+        _ = try await setter(.lockCapable, cached: 0, bits: 0x1f, log: silentBefore).run()
+        XCTAssertEqual(silentBefore.events, ["E5 local=false"], "known to have no B3: not asked again until its version changes")
+        XCTAssertTrue(ClockSetter.needsResend(usedLocal: false, nowLocal: true), "an update to s9a re-sends E5")
+        XCTAssertFalse(ClockSetter.needsResend(usedLocal: true, nowLocal: true))
+    }
+
+    func testB6AllowlistShapeAndParsing() {
+        for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
+            XCTAssertNoThrow(try CardProtocol.validate([0xB6], scope: scope))
+            XCTAssertThrowsError(try CardProtocol.validate([0xB6, 0x00], scope: scope))
+            XCTAssertThrowsError(try CardProtocol.validate([0xB6, 0x01, 0x02, 0x03, 0x04], scope: scope))
+        }
+        XCTAssertEqual(CardProtocol.parseRtc([0x6B, 0x1B, 0xEE, 0x80]), 0x6B1BEE80, "big endian like E5")
+        XCTAssertNil(CardProtocol.parseRtc([0x6B, 0x1B]))
+        XCTAssertNil(CardProtocol.parseRtc(nil))
+        // the clock diagnostic
+        let t = Date(timeIntervalSince1970: 1_796_000_000)
+        let expected = UInt32(1_796_000_000 + 7200)
+        XCTAssertEqual(ClockCheck.skew(deviceEpoch: expected, now: t, timeZone: TimeZone(secondsFromGMT: 7200)!), 0)
+        XCTAssertFalse(ClockCheck.isOff(skew: 5))
+        XCTAssertTrue(ClockCheck.isOff(skew: -6))
+        XCTAssertTrue(ClockCheck.isOff(skew: 8 * 3600), "the +8 h jump seen after an update")
+    }
+
+    func testRepliesAreMatchedByTheRequestOpcodeAndNeverByAMarker() throws {
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]
+        guard let dir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CardSession.swift").path) }) else { throw XCTSkip("source not found") }
+        for name in ["CardSession.swift", "CardLock.swift", "Protocol.swift"] {
+            let src = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+            XCTAssertFalse(src.contains("0xA0, 0x1F"), name)
+            XCTAssertFalse(src.contains("0xA0 0x1F"), name)
+        }
+        let session = try String(contentsOf: dir.appendingPathComponent("CardSession.swift"), encoding: .utf8)
+        XCTAssertTrue(session.contains("let op = bytes[0]"), "the opcode is data[0]")
+        // F3: the app only ever sends the query and F3 00
+        for ok in [[0xF3], [0xF3, 0x00]] as [[UInt8]] { XCTAssertNoThrow(try CardProtocol.validate(ok, scope: .firmware)) }
+        XCTAssertThrowsError(try CardProtocol.validate([0xF3, 0x01], scope: .firmware))
+        XCTAssertThrowsError(try CardProtocol.validate([0xF3, 0x00], scope: .read))
+    }
+
     func testKeepAliveOnlyForTheAudioMethodAndCopy() {
         var s = CallRecordingSettings()
         s.enabled = true
@@ -802,7 +897,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "B4", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {

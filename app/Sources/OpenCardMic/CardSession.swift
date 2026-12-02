@@ -47,6 +47,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var heartbeatSeconds: UInt8?
     /// Capabilities remembered for this device with the firmware version they were read on.
     var cachedCaps: (firmware: String, bits: UInt8)?
+    /// The firmware version last known for this device (from its record), the key the capability cache belongs to.
+    var knownFirmware: String?
+    /// Serials whose clock was read back with B6 in this app run.
+    private var clockVerified = Set<String>()
+    private var clockLocalThisLink = false
+    private var clockSentAt: Date?
     var onCapabilities: (@MainActor (String?, String, UInt8) -> Void)?
     /// A heartbeat frame arrived, and any characteristic update at all (each one wakes a suspended app).
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
@@ -78,7 +84,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -441,13 +447,14 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 return false
             },
             setClock: { [self] in
-                try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current)))
-                log("E5 sent at \(ms()) ms")
+                try await setDeviceClock()
+                log("E5 sent at \(ms()) ms (local clock \(clockLocalThisLink))")
             },
             readInfo: { [self] in
                 do {
                     let info = try await deviceInfo()
                     log("24 reply after \(ms()) ms, firmware \(info.version ?? "unknown")")
+                    await reconcileClock(afterReading: info)
                     return info
                 } catch let e as SyncFailure where e.message.hasPrefix("No response to 24") {
                     log("No 24 reply after \(ms()) ms")
@@ -613,7 +620,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let version = info?.version
         let sequence = PostUnlockSequence(steps: [
             { [self] in await applyHaptics(version: version.flatMap { FirmwareVersion($0) }) },
-            { [self] in await applyHeartbeat(firmware: version) }
+            { [self] in await applyHeartbeat(firmware: version) },
+            { [self] in await verifyClock() }
         ])
         await sequence.run(isOpen: isOpen)
     }
@@ -652,22 +660,82 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
-    /// B3, once per firmware version per device (silent firmware costs one short wait, then it is remembered).
-    private func capabilities(firmware: String?) async -> DeviceCaps? {
-        if let c = cachedCaps, let f = firmware, c.firmware == f {
-            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+    /// E5 on every connect after the unlock: B3 first (lock-capable devices only), then E5 in the convention the firmware
+    /// reports (bit4 = it stores local time, no -8 h shift).
+    private func setDeviceClock() async throws {
+        let setter = ClockSetter(
+            knowledge: lockKnowledge,
+            cachedBits: cachedCaps?.bits,
+            queryCaps: { [self] in await queryCapabilities(firmware: knownFirmware) },
+            sendClock: { [self] local in
+                try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current, localClock: local)))
+                clockLocalThisLink = local
+                clockSentAt = Date()
+            })
+        try await setter.run()
+    }
+
+    /// The 24 read shows another firmware than the capabilities were read on (an update finished): read B3 again and
+    /// resend E5 if the clock convention changed.
+    private func reconcileClock(afterReading info: DeviceInfo) async {
+        guard lockKnowledge == .lockCapable, let version = info.version, version != cachedCaps?.firmware else { return }
+        guard let caps = await queryCapabilities(firmware: version) else { return }
+        guard ClockSetter.needsResend(usedLocal: clockLocalThisLink, nowLocal: caps.localClock) else { return }
+        log("Clock convention changed with firmware \(version): sending E5 again")
+        try? await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current, localClock: caps.localClock)))
+        clockLocalThisLink = caps.localClock
+        clockSentAt = Date()
+    }
+
+    /// Diagnostic, once per serial and app run: about 1.2 s after E5 on a local-clock firmware read B6 and compare. A
+    /// device more than 5 s off gets E5 once more. Logs only.
+    func verifyClock() async {
+        guard isOpen, clockLocalThisLink, let serial = targetSerial, !clockVerified.contains(serial) else { return }
+        clockVerified.insert(serial)
+        if let at = clockSentAt {
+            let wait = ClockCheck.waitAfterClock - Date().timeIntervalSince(at)
+            if wait > 0 { try? await pause(wait) }
         }
+        drain(CardProtocol.opRtcRead)
+        do {
+            try await send([CardProtocol.opRtcRead])
+            guard let epoch = CardProtocol.parseRtc(try await wait(CardProtocol.opRtcRead, timeout: 3)) else {
+                log("Clock check: no B6 reply")
+                return
+            }
+            let skew = ClockCheck.skew(deviceEpoch: epoch, now: Date(), timeZone: .current)
+            log("Clock check: device RTC is \(skew >= 0 ? "+" : "")\(skew) s from the phone's local time")
+            if ClockCheck.isOff(skew: skew) {
+                log("Clock check: more than \(ClockCheck.toleranceSeconds) s off, sending E5 once more")
+                try await send(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: Date(), timeZone: .current, localClock: true)))
+            }
+        } catch {
+            if !isCancellationError(error) { log("Clock check failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// B3 read (always asks the device) and remembered for the firmware version it belongs to.
+    private func queryCapabilities(firmware: String?) async -> DeviceCaps? {
         drain(CardProtocol.opCapability)
         do {
             try await send([CardProtocol.opCapability])
             let reply = try await wait(CardProtocol.opCapability, timeout: LinkTimeouts.noReplyWait * 6)
             let caps = DeviceCaps.parse(reply)
             if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
+            else { cachedCaps = ("", caps?.bits ?? 0) }
             return caps
         } catch {
             if !isCancellationError(error) { log("Capability query failed: \(error.localizedDescription)") }
             return nil
         }
+    }
+
+    /// B3, once per firmware version per device (silent firmware costs one short wait, then it is remembered).
+    private func capabilities(firmware: String?) async -> DeviceCaps? {
+        if let c = cachedCaps, let f = firmware, c.firmware == f {
+            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+        }
+        return await queryCapabilities(firmware: firmware)
     }
 
     /// Gives a lock-capable device that reports the heartbeat capability its B4 interval (0 switches it off). Never

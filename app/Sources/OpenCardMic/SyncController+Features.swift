@@ -94,6 +94,7 @@ extension SyncController {
     /// Hands the session what it needs to configure the device after every unlock.
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
         s.heartbeatSeconds = heartbeatWanted
+        s.knownFirmware = cardMeta[serial]?.firmware
         heartbeatTracker.reset()
         if let m = cardMeta[serial], let bits = m.capabilities, let f = m.capabilitiesFirmware {
             s.cachedCaps = (f, bits)
