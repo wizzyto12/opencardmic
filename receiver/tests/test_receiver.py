@@ -437,6 +437,29 @@ class PhoneApi(Base):
         desc, sizes, _ = parse_caf(server.build_caf_opus([a, b, a]))
         self.assertEqual((desc["fpp"], sizes, desc["frames"]), (0, [80, 80, 80], 960 + 480 + 960))
 
+    def test_audio_by_name_matches_audio_by_id(self):
+        self.upload(asr_name(1), make_asr(10, 1))
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        _, h_id, by_id = self.phone("GET", f"/v1/phone/recordings/{rid}/audio")
+        st, h, by_name = self.phone("GET", f"/v1/phone/recordings/by-name/{asr_name(1)}/audio")
+        self.assertEqual((st, by_name, h["etag"], h["content-type"]), (200, by_id, h_id["etag"], "audio/x-caf"))
+        st, h, part = self.phone("GET", f"/v1/phone/recordings/by-name/{asr_name(1)}/audio",
+                                 headers={"Range": "bytes=0-1"})
+        self.assertEqual((st, part), (206, by_id[:2]))
+
+    def test_audio_by_name_errors_and_auth(self):
+        self.upload(asr_name(1), make_asr(10, 1))
+        base = "/v1/phone/recordings/by-name/"
+        self.assertEqual(self.phone("GET", f"{base}{asr_name(2)}/audio")[0], 404)
+        self.assertEqual(self.phone("GET", f"{base}..%2Fx.asr/audio")[0], 405)
+        self.assertEqual(self.phone("GET", f"{base}notaname/audio")[0], 405)
+        self.assertEqual(self.req("GET", f"{base}{asr_name(1)}/audio", None)[0], 401)
+        _, tok = self.add_consumer()
+        self.assertEqual(self.req("GET", f"{base}{asr_name(1)}/audio", tok)[0], 403)
+        rid = self.cat.get_by_name(asr_name(1))["id"]
+        self.assertEqual(self.phone("DELETE", f"/v1/phone/recordings/{rid}")[0], 200)
+        self.assertEqual(self.phone("GET", f"{base}{asr_name(1)}/audio")[0], 410)
+
     def test_range_and_etag(self):
         self.upload(asr_name(1), make_asr(10, 1))
         rid = self.cat.get_by_name(asr_name(1))["id"]

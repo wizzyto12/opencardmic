@@ -907,6 +907,7 @@ ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
 FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
 PHONE_LIST = "/v1/phone/recordings"
 PHONE_AUDIO = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})/audio$")
+PHONE_AUDIO_NAME = re.compile(r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}\.asr)/audio$")
 PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 STATUS_PATH = re.compile(r"^/v1/recordings/([^/]+)/status$")
@@ -1122,6 +1123,10 @@ class Handler(BaseHTTPRequestHandler):
             p = self._require(t0, "upload")
             if p is not None:
                 self._phone_audio(PHONE_AUDIO.match(path).group(1), parts, head=head)
+        elif PHONE_AUDIO_NAME.match(path):
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._phone_audio(PHONE_AUDIO_NAME.match(path).group(1), parts, head=head, by_name=True)
         elif path == "/v1/missing" or path.startswith("/v1/recordings/") or path.startswith("/v1/phone/"):
             p = self._require(t0, "upload")
             if p is not None:
@@ -1198,8 +1203,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"items": items, "next_cursor": nxt, "has_more": more},
                    headers={"Cache-Control": "no-store"})
 
-    def _phone_audio(self, rid, parts, head=False):
-        row = Config.catalog.get_by_id(rid)
+    def _phone_audio(self, key, parts, head=False, by_name=False):
+        cat = Config.catalog
+        row = cat.get_by_name(key) if by_name else cat.get_by_id(key)
         if row is None or row["deleted_at"] is not None:
             return self._send(404 if row is None else 410,
                               {"error": "not_found" if row is None else "gone"})
