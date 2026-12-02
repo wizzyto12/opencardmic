@@ -4,7 +4,8 @@ struct CallRecordingSettings: Equatable {
     var enabled = false
     var hours = RecordingLimit.defaultHours
     var notify = true
-    var keepAlive = false
+    /// Automatic call recording and the background keep-alive are one setting: on means both, off means neither.
+    var keepAlive: Bool { return enabled }
 
     var limitSec: Int { return RecordingLimit.seconds(hours: hours) }
 
@@ -182,5 +183,24 @@ struct CallRecordingMachine {
     mutating func finished() {
         starting = false
         app = nil
+    }
+}
+
+
+/// When to tell the user that closing the app switched call recording off.
+enum AppClosedWarning {
+    static let identifier = "opencardmic.app-closed"
+
+    /// Only on termination (never normal suspension), only while automatic call recording was on and the keep-alive was
+    /// actually running, i.e. the app had been kept alive to catch calls.
+    static func shouldPost(callRecordingEnabled: Bool, keepAliveRunning: Bool, terminating: Bool) -> Bool {
+        return terminating && callRecordingEnabled && keepAliveRunning
+    }
+}
+
+/// The screen may only stay awake while a firmware update runs in the foreground.
+enum IdleTimerPolicy {
+    static func shouldDisable(firmwareBusy: Bool, appPhase: AppPhase) -> Bool {
+        return firmwareBusy && appPhase == .active
     }
 }

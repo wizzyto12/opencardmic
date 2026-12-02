@@ -40,6 +40,12 @@ enum Copy {
         static let keepNearby = "Keep the device nearby."
     }
 
+    enum Calls {
+        static let settingsFooterOn = "Automatically starts and stops call recording for calls from any app. Keeps the app running in the background and uses noticeably more battery."
+        static let closedTitle = "Call recording is off"
+        static let closedBody = "OpenCardMic was closed. Open it to keep recording calls."
+    }
+
     enum Limited {
         static let title = "Pair to continue"
         static let body = "Connect this iPhone to your device."

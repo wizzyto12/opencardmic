@@ -72,7 +72,9 @@ final class SyncController: ObservableObject {
     @Published private(set) var lastSyncText = "—"
 
     @Published var firmwareStatus: FirmwareStatus = .unknown
-    @Published var firmwareBusy = false
+    @Published var firmwareBusy = false {
+        didSet { applyIdleTimer() }
+    }
     @Published var firmwareAttention = false
     @Published var firmwareChecking = false
     let firmwareModel = FirmwareUpdateModel()
@@ -360,9 +362,19 @@ final class SyncController: ObservableObject {
 
     // MARK: lifecycle
 
+    /// The screen stays awake only while a firmware update runs in the foreground; every exit path (done, failed,
+    /// cancelled, background) ends with it restored, because it follows `firmwareBusy` and the app phase.
+    func applyIdleTimer() {
+        let disable = IdleTimerPolicy.shouldDisable(firmwareBusy: firmwareBusy, appPhase: appPhase)
+        if UIApplication.shared.isIdleTimerDisabled != disable {
+            UIApplication.shared.isIdleTimerDisabled = disable
+        }
+    }
+
     func setScenePhase(_ new: AppPhase) {
         let old = appPhase
         appPhase = new
+        applyIdleTimer()
         updateTimer()
         switch LifecyclePolicy.action(from: old, to: new) {
         case .stopRun:

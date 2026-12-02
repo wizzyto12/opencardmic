@@ -21,7 +21,9 @@ extension SyncController {
         call.enabled = d.bool(forKey: "call.enabled")
         if d.object(forKey: "call.hours") != nil { call.hours = d.integer(forKey: "call.hours") }
         if let n = d.object(forKey: "call.notify") as? Bool { call.notify = n }
-        call.keepAlive = d.bool(forKey: "call.keepAlive")
+        // Record-calls and keep-running were two settings and are now one: it is on only if recording was on, and the
+        // keep-alive follows it. The old key is dropped.
+        d.removeObject(forKey: "call.keepAlive")
         call.normalize()
         callSettings = call
         var c = CleanupSettings()
@@ -44,7 +46,8 @@ extension SyncController {
     func setCallEnabled(_ value: Bool) {
         callSettings.enabled = value
         defaults.set(value, forKey: "call.enabled")
-        if value && callSettings.notify { Notifier.requestPermission() }
+        // The app-closed warning needs the permission as much as the start/end notices do.
+        if value { Notifier.requestPermission() }
         refreshFeatures()
     }
 
@@ -57,12 +60,6 @@ extension SyncController {
         callSettings.notify = value
         defaults.set(value, forKey: "call.notify")
         if value { Notifier.requestPermission() }
-    }
-
-    func setCallKeepAlive(_ value: Bool) {
-        callSettings.keepAlive = value
-        defaults.set(value, forKey: "call.keepAlive")
-        refreshFeatures()
     }
 
     func setCleanupEnabled(_ value: Bool) {
@@ -109,7 +106,7 @@ extension SyncController {
 
     /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
     func refreshFeatures() {
-        if callSettings.enabled && callSettings.keepAlive {
+        if callSettings.keepAlive {
             silentAudio.start()
         } else {
             silentAudio.stop()
@@ -613,5 +610,20 @@ extension SyncController {
             }
             log("Cleanup: \(deleted) recordings deleted from the device")
         }
+    }
+}
+
+extension SyncController {
+    /// The app is being terminated (applicationWillTerminate). Posts the "call recording is off" notice at once when
+    /// that is the case; a normal suspension never reaches this.
+    func appWillTerminate() {
+        guard AppClosedWarning.shouldPost(callRecordingEnabled: callSettings.enabled,
+                                          keepAliveRunning: silentAudio.isRunning, terminating: true) else { return }
+        Notifier.postNow(id: AppClosedWarning.identifier, title: Copy.Calls.closedTitle, body: Copy.Calls.closedBody)
+    }
+
+    /// Next launch: the notice has done its job.
+    func clearAppClosedWarning() {
+        Notifier.remove(id: AppClosedWarning.identifier)
     }
 }

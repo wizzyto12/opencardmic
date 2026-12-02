@@ -149,9 +149,34 @@ final class CallStateMachineTests: XCTestCase {
         XCTAssertEqual(s.hours, 2)
         XCTAssertTrue(s.notify)
         XCTAssertFalse(s.keepAlive)
+        s.enabled = true
+        XCTAssertTrue(s.keepAlive, "one setting: recording calls keeps the app running")
+        s.enabled = false
         s.hours = 40
         s.normalize()
         XCTAssertEqual(s.limitSec, 18_000)
+    }
+}
+
+final class CallBehaviourTests: XCTestCase {
+    func testAppClosedWarningOnlyOnTerminationWhileRecordingAndKeptAlive() {
+        XCTAssertTrue(AppClosedWarning.shouldPost(callRecordingEnabled: true, keepAliveRunning: true, terminating: true))
+        XCTAssertFalse(AppClosedWarning.shouldPost(callRecordingEnabled: true, keepAliveRunning: true, terminating: false),
+                       "normal suspension never warns")
+        XCTAssertFalse(AppClosedWarning.shouldPost(callRecordingEnabled: false, keepAliveRunning: true, terminating: true))
+        XCTAssertFalse(AppClosedWarning.shouldPost(callRecordingEnabled: true, keepAliveRunning: false, terminating: true))
+    }
+
+    func testIdleTimerIsOnlyDisabledForAForegroundFirmwareUpdate() {
+        XCTAssertTrue(IdleTimerPolicy.shouldDisable(firmwareBusy: true, appPhase: .active))
+        XCTAssertFalse(IdleTimerPolicy.shouldDisable(firmwareBusy: false, appPhase: .active), "done, failed or cancelled")
+        XCTAssertFalse(IdleTimerPolicy.shouldDisable(firmwareBusy: true, appPhase: .background), "restored in the background")
+        XCTAssertFalse(IdleTimerPolicy.shouldDisable(firmwareBusy: true, appPhase: .inactive))
+    }
+
+    func testCopyForTheClosedNotice() {
+        XCTAssertEqual(Copy.Calls.closedTitle, "Call recording is off")
+        XCTAssertEqual(Copy.Calls.closedBody, "OpenCardMic was closed. Open it to keep recording calls.")
     }
 }
 

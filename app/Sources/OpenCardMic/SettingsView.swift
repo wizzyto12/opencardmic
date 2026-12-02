@@ -118,15 +118,12 @@ struct SettingsView: View {
                 }
                 Toggle("Notify on start and end", isOn: Binding(get: { controller.callSettings.notify },
                                                                 set: { controller.setCallNotify($0) }))
-                Toggle("Keep running in background",
-                       isOn: Binding(get: { controller.callSettings.keepAlive },
-                                     set: { controller.setCallKeepAlive($0) }))
             }
         } header: {
             Text("Calls")
         } footer: {
             Text(controller.callSettings.enabled
-                 ? "Automatically starts and stops call recording for calls from any app. Uses noticeably more battery."
+                 ? Copy.Calls.settingsFooterOn
                  : "When on, the device records phone calls and the app downloads them afterwards.")
         }
     }
