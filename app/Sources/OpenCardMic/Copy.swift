@@ -53,6 +53,11 @@ enum Copy {
         static let tryAgain = "Try again"
     }
 
+    enum Haptics {
+        static let toggle = "Vibrate on record start and stop"
+        static let footer = "The device vibrates when recording starts or stops from the app."
+    }
+
     enum Link {
         static let checking = "Checking device…"
         static let connecting = "Connecting…"

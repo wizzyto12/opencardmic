@@ -98,6 +98,7 @@ final class SyncController: ObservableObject {
     @Published var pairBusy = false
     /// A background check of the lock state (connect, A3, read) is running.
     @Published var probing = false
+    @Published var hapticsEnabled = true
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
     @Published var linkProblem: String?
     var probeTask: Task<Void, Never>?
@@ -1294,6 +1295,7 @@ final class SyncController: ObservableObject {
         let s = session
         s.targetSerial = card.serial
         s.lockKnowledge = lockKnowledge(card.serial)
+        s.hapticsMask = Haptics.mask(enabled: hapticsEnabled)
         let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
         s.resetForNewOperation(keepLink: reuse)
         do {

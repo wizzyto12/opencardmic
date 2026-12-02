@@ -101,6 +101,9 @@ enum CardProtocol {
     static let opStorage: UInt8 = 0xE8
     static let opBattery: UInt8 = 0xE1
     static let opRtc: UInt8 = 0xE5
+    /// Firmware s7a: haptics mask (bit0 vibrate on record start, bit1 on stop) and the capability query.
+    static let opHaptics: UInt8 = 0xB0
+    static let opCapability: UInt8 = 0xB3
 
     static let pageSize = 10
 
@@ -112,7 +115,7 @@ enum CardProtocol {
     // below throws ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to characteristic
     // 6e400003. The only other write is the firmware installer's file data to 6e400005, through its own CardSession API.
     //
-    // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
+    // Allowlist: B0 [mask 00..03] | B3 | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
@@ -152,6 +155,11 @@ enum CardProtocol {
                 && ((payload.count == 17 && [0x00, 0x01, 0x04].contains(payload[0])) || payload == [0x02])
         case opOtaTrigger:
             ok = scope == .firmware && payload.count == 1 && [0x01, 0x02, 0x03].contains(payload[0])
+        case opHaptics:
+            // B0 queries (no payload) or sets the 2-bit mask. Only bits 0 and 1 exist.
+            ok = payload.isEmpty || (payload.count == 1 && payload[0] <= 0x03)
+        case opCapability:
+            ok = payload.isEmpty
         case opUsbMode, opWifiMode:
             ok = scope == .firmware && (payload.isEmpty || payload == [0x00])
         case CardLock.opDiagnostics:

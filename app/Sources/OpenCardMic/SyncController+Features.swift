@@ -26,6 +26,7 @@ extension SyncController {
         d.removeObject(forKey: "call.keepAlive")
         call.normalize()
         callSettings = call
+        hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
         var c = CleanupSettings()
         c.enabled = d.bool(forKey: "cleanup.enabled")
         // "Wait until downloaded by a computer" no longer exists; drop the stored flag so it can never block cleanup.
@@ -56,6 +57,27 @@ extension SyncController {
     func setCallHours(_ value: Int) {
         callSettings.hours = RecordingLimit.clampHours(value)
         defaults.set(callSettings.hours, forKey: "call.hours")
+    }
+
+    /// "Vibrate on record start and stop": stored here, pushed to the device after every unlock and, when the link is
+    /// idle and open, at once. When the link is busy it applies at the next connection.
+    func setHapticsEnabled(_ value: Bool) {
+        hapticsEnabled = value
+        defaults.set(value, forKey: "haptics.record")
+        let s = cachedSession
+        s?.hapticsMask = Haptics.mask(enabled: value)
+        guard let s = s, s.isOpen, !accessLimited, let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        let version = selectedSerial.flatMap { cardMeta[$0]?.firmware }.flatMap { FirmwareVersion($0) }
+        Task { [weak self] in
+            await s.applyHaptics(version: version)
+            self?.deviceLease.release(token)
+        }
+    }
+
+    /// The row is shown for devices that could have it: not for a device known to be plain.
+    var hapticsRowVisible: Bool {
+        guard let serial = selectedSerial else { return false }
+        return lockKnowledge(serial) != .stock
     }
 
     func setCallNotify(_ value: Bool) {
@@ -258,6 +280,7 @@ extension SyncController {
         let s = session
         s.targetSerial = card.serial
         s.lockKnowledge = lockKnowledge(card.serial)
+        s.hapticsMask = Haptics.mask(enabled: hapticsEnabled)
         s.allowPairing = allowPairing
         s.onPairProgress = onPairProgress
         defer {

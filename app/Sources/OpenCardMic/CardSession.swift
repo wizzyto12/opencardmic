@@ -43,6 +43,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onDeviceInfo: (@MainActor (String?, DeviceInfo) -> Void)?
     /// One key per device: the store is chosen by `targetSerial` at unlock time.
     var keyStoreFor: (String) -> CardKeyStore = { KeychainCardKeyStore(serial: $0) }
+    /// The haptics mask to give a supporting device after every unlock (nil: leave the device alone).
+    var hapticsMask: UInt8?
     /// Set by the controller from the device's record.
     var lockKnowledge: LockKnowledge = .unknown
     var onLockKnowledge: (@MainActor (String?, LockKnowledge) -> Void)?
@@ -67,7 +69,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -443,6 +445,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         switch try await handshake.run() {
         case .ready(let info):
             freshHandshakeInfo = (info, Date())
+            await applyHaptics(version: info.version.flatMap { FirmwareVersion($0) })
         case .locked(let outcome):
             switch outcome {
             case .needsPairing: throw CardLockFailure(status: .needsPairing)
@@ -591,6 +594,40 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         onDeviceInfo?(targetSerial, info)
         return info
+    }
+
+    /// Gives the device the haptics mask. Only lock-capable devices on s7a or newer (or one that answers B3 with the
+    /// haptics bit) get it; a stock device is never sent B0 or B3. Failures are logged and ignored.
+    func applyHaptics(version: FirmwareVersion?) async {
+        guard let mask = hapticsMask, isOpen else { return }
+        switch Haptics.decide(knowledge: lockKnowledge, version: version) {
+        case .no:
+            return
+        case .askCapability:
+            drain(CardProtocol.opCapability)
+            do {
+                try await send([CardProtocol.opCapability])
+                let reply = try await wait(CardProtocol.opCapability, timeout: LinkTimeouts.noReplyWait * 6)
+                guard Haptics.supportsHaptics(capabilityReply: reply) else {
+                    log("Haptics: the device doesn't report the capability")
+                    return
+                }
+            } catch {
+                if isCancellationError(error) { return }
+                log("Haptics: capability query failed: \(error.localizedDescription)")
+                return
+            }
+        case .send:
+            break
+        }
+        drain(CardProtocol.opHaptics)
+        do {
+            try await send([CardProtocol.opHaptics, mask])
+            let reply = try await wait(CardProtocol.opHaptics, timeout: 3)
+            log("Haptics mask \(mask): \(Haptics.accepted(reply: reply, mask: mask) ? "accepted" : "not confirmed")")
+        } catch {
+            if !isCancellationError(error) { log("Haptics: B0 failed: \(error.localizedDescription)") }
+        }
     }
 
     /// Opcode 01 (start recording). Only the call recorder and the Diagnostics button use this.

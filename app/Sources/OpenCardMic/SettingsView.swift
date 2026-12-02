@@ -124,6 +124,14 @@ struct SettingsView: View {
         } footer: {
             Text(Copy.Calls.settingsFooter)
         }
+        if controller.hapticsRowVisible {
+            Section {
+                Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
+                                                          set: { controller.setHapticsEnabled($0) }))
+            } footer: {
+                Text(Copy.Haptics.footer)
+            }
+        }
     }
 
     @ViewBuilder

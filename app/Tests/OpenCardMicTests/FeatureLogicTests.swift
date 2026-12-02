@@ -180,6 +180,40 @@ final class CallBehaviourTests: XCTestCase {
     }
 }
 
+final class HapticsTests: XCTestCase {
+    private let s7a = FirmwareVersion(major: 99, minor: 29, patch: 14)
+
+    func testMask() {
+        XCTAssertEqual(Haptics.mask(enabled: true), 0x03, "bit0 start, bit1 stop")
+        XCTAssertEqual(Haptics.mask(enabled: false), 0)
+    }
+
+    func testOnlyLockCapableDevicesOnS7aOrNewerAreSentB0() {
+        XCTAssertEqual(Haptics.decide(knowledge: .lockCapable, version: s7a), .send)
+        XCTAssertEqual(Haptics.decide(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 30, patch: 0)), .send)
+        XCTAssertEqual(Haptics.decide(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 13)), .no)
+        XCTAssertEqual(Haptics.decide(knowledge: .lockCapable, version: nil), .askCapability)
+        XCTAssertEqual(Haptics.decide(knowledge: .stock, version: s7a), .no, "never to a stock device")
+        XCTAssertEqual(Haptics.decide(knowledge: .unknown, version: s7a), .no)
+        XCTAssertEqual(Haptics.decide(knowledge: .stock, version: nil), .no)
+    }
+
+    func testCapabilityAndAcknowledgementParsing() {
+        XCTAssertTrue(Haptics.supportsHaptics(capabilityReply: [1, 0x07, 8, 150]))
+        XCTAssertFalse(Haptics.supportsHaptics(capabilityReply: [1, 0x06, 8, 150]), "haptics bit clear")
+        XCTAssertFalse(Haptics.supportsHaptics(capabilityReply: nil), "silence is unsupported")
+        XCTAssertFalse(Haptics.supportsHaptics(capabilityReply: [1]))
+        XCTAssertTrue(Haptics.accepted(reply: [0x03, 0x01], mask: 0x03))
+        XCTAssertFalse(Haptics.accepted(reply: [0x03, 0x00], mask: 0x03), "bad mask")
+        XCTAssertFalse(Haptics.accepted(reply: nil, mask: 0x03))
+    }
+
+    func testCopy() {
+        XCTAssertEqual(Copy.Haptics.toggle, "Vibrate on record start and stop")
+        XCTAssertEqual(Copy.Haptics.footer, "The device vibrates when recording starts or stops from the app.")
+    }
+}
+
 final class CleanupPolicyTests: XCTestCase {
     private let recName = "20261201_140500.asr"
     private let sha = String(repeating: "ab", count: 32)
@@ -527,7 +561,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -545,6 +579,17 @@ final class DangerousOpcodeTests: XCTestCase {
         XCTAssertEqual(CardProtocol.encodeSwitchOff(CardProtocol.opUsbMode), [0xE4, 0x00])
         XCTAssertEqual(CardProtocol.encodeSwitchOff(CardProtocol.opWifiMode), [0xF3, 0x00])
         XCTAssertEqual(CardProtocol.encodeSwitchQuery(CardProtocol.opUsbMode), [0xE4])
+    }
+
+    func testHapticsFramesAreExactAndSafe() {
+        for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
+            for ok in [[0xB0], [0xB0, 0x00], [0xB0, 0x01], [0xB0, 0x02], [0xB0, 0x03], [0xB3]] as [[UInt8]] {
+                XCTAssertNoThrow(try CardProtocol.validate(ok, scope: scope), "\(CardProtocol.hex(ok)) \(scope)")
+            }
+            for bad in [[0xB0, 0x04], [0xB0, 0xFF], [0xB0, 0x01, 0x00], [0xB3, 0x00], [0xB1], [0xB1, 0x01], [0xB2, 0, 0, 1]] as [[UInt8]] {
+                XCTAssertThrowsError(try CardProtocol.validate(bad, scope: scope), "\(CardProtocol.hex(bad))")
+            }
+        }
     }
 
     func testOnlyTheFirmwareInstallerApiWritesToTheOtaCharacteristic() throws {
