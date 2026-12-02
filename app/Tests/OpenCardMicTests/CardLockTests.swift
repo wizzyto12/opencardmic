@@ -340,4 +340,74 @@ final class CardLockTests: XCTestCase {
         let p = PendingInstall(releaseId: "r", toVersion: v, serial: "S", phase: .restarting, startedAt: Date())
         XCTAssertEqual(PendingInstallResolver.resolve(p, serial: "S", deviceVersion: v, now: Date()), .updated(v))
     }
+
+    /// Martin's phone: the install worked, the device restarted into s6a (locked, no key) and the app showed "update"
+    /// again from the stale cached version. Plays the whole path against the fake s6a card.
+    func testInstallRestartLockedPairThenReadNewVersionResolvesPendingInstall() async throws {
+        let card = FakeCard()
+        card.ramKey = (0..<32).map { UInt8($0 + 1) }
+        let store = MemoryKeyStore(card.ramKey)
+        let serial = "S1"
+        let old = FirmwareVersion("v19.29.26")!, new = FirmwareVersion("v99.29.13")!
+        let release = FirmwareRelease(id: "r", model: "M", version: new, minSupported: old, parts: [])
+
+        // Before the update: unlocked with the stored key, version read.
+        let before = try await handshake(card, store).run()
+        guard case .ready(let beforeInfo) = before else { return XCTFail("\(before)") }
+        XCTAssertEqual(FirmwareVersion(beforeInfo.version ?? ""), old)
+        var status = FirmwarePolicy.status(device: old, release: release, releaseServer: "s", currentServer: "s", lastCheckOK: true)
+        XCTAssertEqual(status, .available(release))
+
+        // E6 sent: the record is written, then the device restarts locked and without its RAM key.
+        let started = Date()
+        var pending: PendingInstall? = PendingInstall(releaseId: "r", toVersion: new, serial: serial, phase: .restarting,
+                                                      startedAt: started, restartedAt: started)
+        card.restart()
+        card.statusPayload = [0, 0, 0, 0x21, 0, 2, 4] + Array("v99.29.13224/60802528".utf8)
+        card.sent = []
+        let reconnect = try await handshake(card, store).run()
+        guard case .locked(.needsPairing) = reconnect else { return XCTFail("\(reconnect)") }
+        // A locked card drops 0B/E5/24: nothing but the lock exchange was sent, so no version could have been read.
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1, 0xA6, 0xA7])
+
+        // That outcome is "installed, pair to finish" and continues into pairing, not a failure and not "ready".
+        XCTAssertTrue(FirmwareNeedsPairing.isNeedsPairing(CardLockFailure(status: .needsPairing)))
+        XCTAssertTrue(FirmwareContinuation.isAwaitingPairing(pending: pending, serial: serial, now: started.addingTimeInterval(20)))
+        XCTAssertFalse(FirmwareContinuation.failureIsSafe(pendingPhase: pending?.phase))
+
+        // The stale 19.29.26 is never used: unknown while locked, so no "update available" of any kind.
+        let trusted = FirmwareVersionTrust.trusted(cached: old, lock: .needsPairing, pending: pending, serial: serial)
+        XCTAssertNil(trusted)
+        status = FirmwarePolicy.status(device: trusted, release: release, releaseServer: "s", currentServer: "s", lastCheckOK: true)
+        XCTAssertEqual(status, .unknown)
+        XCTAssertNil(FirmwarePolicy.notice(status))
+        XCTAssertFalse(FirmwarePolicy.syncPaused(status))
+        XCTAssertNil(FirmwareVersionTrust.trusted(cached: old, lock: .unlocked, pending: pending, serial: serial),
+                     "even unlocked, the pre-update version stays unknown until it is read back")
+
+        // Pairing: the sheet's dots follow the device's press count, then the new key is accepted.
+        card.pressesPerPoll = 1
+        var seen: [Int] = []
+        var u = unlocker(card, store)
+        let outcome = try await u.unlock(pairing: true, progress: { seen.append($0) })
+        XCTAssertEqual(outcome, .unlocked(.paired))
+        XCTAssertEqual(seen, [1, 2, 3, 4, 5])
+        XCTAssertEqual(seen.map { PairingFlow.phase(forPresses: $0) },
+                       [.waiting(presses: 1), .waiting(presses: 2), .waiting(presses: 3), .waiting(presses: 4), .authenticating])
+
+        // After pairing: 24 is read, shows 99.29.13, the pending install resolves to updated and is cleared.
+        let paired = try await handshake(card, store).run()
+        guard case .ready(let info) = paired else { return XCTFail("\(paired)") }
+        let read = FirmwareVersion(info.version ?? "")
+        XCTAssertEqual(read, new)
+        let p = try XCTUnwrap(pending)
+        let verdict = PendingInstallResolver.resolve(p, serial: serial, deviceVersion: read, now: started.addingTimeInterval(60))
+        XCTAssertEqual(verdict, .updated(new))
+        pending = PendingInstallResolver.afterOutcome(p, try XCTUnwrap(verdict))
+        XCTAssertNil(pending, "the pending install is cleared")
+        let after = FirmwareVersionTrust.trusted(cached: new, lock: .unlocked, pending: pending, serial: serial)
+        XCTAssertEqual(after, new)
+        XCTAssertEqual(FirmwarePolicy.status(device: after, release: release, releaseServer: "s", currentServer: "s", lastCheckOK: true),
+                       .upToDate)
+    }
 }

@@ -35,10 +35,8 @@ struct PairingSheet: View {
                                 onCancel: { controller.pairingSheetDismissed() })
         case .success:
             frame {
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: 44))
-                    .foregroundColor(.green)
-                    .accessibilityHidden(true)
+                PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses)
+                CheckmarkPop()
                 SheetDeviceArt(small: true)
                 SheetTitle(text: "Device paired")
                 SheetCaption(text: "\(name) is ready to sync.")

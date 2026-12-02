@@ -473,7 +473,7 @@ struct DeviceInfoView: View {
                         Text("Up to date")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
-                        Button("Check for Updates") { controller.checkFirmware(force: true) }
+                        Button("Check for Updates") { controller.checkFirmware(.explicit) }
                             .font(.subheadline)
                             .buttonStyle(.borderless)
                             .frame(minHeight: 44)
@@ -483,6 +483,13 @@ struct DeviceInfoView: View {
                 EmptyView()
             }
         }
+    }
+
+    /// The selected device's version only when it is trusted (never the stale pre-update one); others as cached.
+    private func shownFirmware(_ card: PairedCard, meta: CardMeta?) -> String? {
+        if card.serial == controller.selectedSerial { return controller.firmwareVersion?.description }
+        guard let f = meta?.firmware, !f.isEmpty else { return nil }
+        return FirmwareVersion(f)?.description ?? f
     }
 
     private func form(_ card: PairedCard) -> some View {
@@ -495,10 +502,10 @@ struct DeviceInfoView: View {
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
                 }
-                if let firmware = meta?.firmware, !firmware.isEmpty {
+                if let firmware = shownFirmware(card, meta: meta) {
                     LabeledContent("Firmware") {
                         VStack(alignment: .trailing, spacing: 4) {
-                            Text(FirmwareVersion(firmware)?.description ?? firmware)
+                            Text(firmware)
                             firmwareStatusLine(card)
                         }
                     }
@@ -524,7 +531,7 @@ struct DeviceInfoView: View {
         }
         .navigationTitle("Device Info")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if card.serial == controller.selectedSerial { controller.checkFirmware(force: true) } }
+        .onAppear { if card.serial == controller.selectedSerial { controller.checkFirmware(.appeared) } }
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: onGone)
     }
 }

@@ -167,10 +167,9 @@ struct FirmwareNotice: Equatable {
 enum FirmwarePolicy {
     static let minDeviceBattery = 30
     static let minPhoneBattery = 20
-    /// Background cadence: how often a device read may trigger a server check.
-    static let checkInterval: TimeInterval = 6 * 3600
-    /// Launch / foreground cadence: a release published since the last attempt shows up within this time.
-    static let foregroundCheckInterval: TimeInterval = 15 * 60
+    /// Only duplicate calls are suppressed: the server is asked again every time Home appears, the app returns to the
+    /// foreground or Device Info opens, unless it was asked less than this long ago. There is no long-lived result.
+    static let checkDebounce: TimeInterval = 60
 
     static func status(device: FirmwareVersion?, release: FirmwareRelease?) -> FirmwareStatus {
         guard let device = device else { return .unknown }
@@ -197,11 +196,6 @@ enum FirmwarePolicy {
         if device < release.minSupported { return authoritative ? .required(release) : .available(release) }
         if device < release.version { return .available(release) }
         return .upToDate
-    }
-
-    /// Stamp stored after a failed check so the next attempt comes after `failedCheckRetryInterval`, not 6 hours.
-    static func failedCheckStamp(now: Date) -> Date {
-        return now.addingTimeInterval(failedCheckRetryInterval - checkInterval)
     }
 
     /// Only the unmet requirements, in a fixed order.
@@ -231,33 +225,33 @@ enum FirmwarePolicy {
         return status.isRequired
     }
 
-    static func shouldCheck(lastChecked: Date?, now: Date, force: Bool) -> Bool {
-        if force { return true }
-        guard let last = lastChecked else { return true }
-        return now.timeIntervalSince(last) >= checkInterval || now < last
-    }
-
     /// Why a server check is being considered.
     enum CheckTrigger: Equatable {
-        /// After a device read: the 6 h cadence (a failed check retries after 15 min, see `failedCheckStamp`).
-        case background
-        /// App launch or return to the foreground: re-check when the last attempt is older than 15 min.
-        case foreground
-        /// Pull to refresh, opening Device Info or the update sheet, "Check for Updates".
-        case forced
+        /// Home appeared, the app came to the foreground, Device Info opened, or a device read finished.
+        case appeared
+        /// Pull to refresh, "Check for Updates", opening the update sheet, a changed server.
+        case explicit
     }
 
-    /// `lastAttempt` is when a check last ran, successful or not; `lastChecked` is the stamp the background cadence uses.
-    static func shouldCheck(lastChecked: Date?, lastAttempt: Date?, now: Date, trigger: CheckTrigger) -> Bool {
+    static func shouldCheck(lastAttempt: Date?, now: Date, trigger: CheckTrigger) -> Bool {
         switch trigger {
-        case .forced:
+        case .explicit:
             return true
-        case .background:
-            return shouldCheck(lastChecked: lastChecked, now: now, force: false)
-        case .foreground:
-            guard let last = lastAttempt ?? lastChecked else { return true }
-            return now.timeIntervalSince(last) >= foregroundCheckInterval || now < last
+        case .appeared:
+            guard let last = lastAttempt else { return true }
+            return now.timeIntervalSince(last) >= checkDebounce || now < last
         }
+    }
+}
+
+/// The device version that may be used for status and display. After a restart the device boots locked and drops the
+/// version read, so the version cached before the update is stale: unknown while the lock says locked, and unknown from the
+/// apply trigger until a fresh read has resolved the pending install.
+enum FirmwareVersionTrust {
+    static func trusted(cached: FirmwareVersion?, lock: CardLockStatus, pending: PendingInstall?, serial: String) -> FirmwareVersion? {
+        if lock != .unlocked { return nil }
+        if let p = pending, p.serial == serial, p.phase == .restarting, !p.reported { return nil }
+        return cached
     }
 }
 

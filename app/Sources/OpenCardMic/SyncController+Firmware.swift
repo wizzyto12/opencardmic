@@ -18,12 +18,14 @@ private struct FirmwareBlockedError: Error {}
 extension SyncController {
     // MARK: status
 
+    /// Unknown (nil) while the device is locked or its install is unresolved: the cached version is stale then.
     var firmwareVersion: FirmwareVersion? {
-        return selectedMeta?.firmware.flatMap { FirmwareVersion($0) }
+        guard let serial = selectedSerial else { return nil }
+        return FirmwareVersionTrust.trusted(cached: selectedMeta?.firmware.flatMap { FirmwareVersion($0) },
+                                            lock: cardLock, pending: pendingInstall, serial: serial)
     }
 
     private func releaseKey(_ serial: String) -> String { return "firmware.release.\(serial)" }
-    private func checkedKey(_ serial: String) -> String { return "firmware.checked.\(serial)" }
     private func attemptKey(_ serial: String) -> String { return "firmware.attempt.\(serial)" }
     private func releaseServerKey(_ serial: String) -> String { return "firmware.releaseServer.\(serial)" }
     private func checkedServerKey(_ serial: String) -> String { return "firmware.checkedServer.\(serial)" }
@@ -74,7 +76,8 @@ extension SyncController {
         updateFirmwareStatus()
         guard !firmwareBusy else { return }
         resolvePendingInstall(serial: serial, version: info.version.flatMap { FirmwareVersion($0) })
-        checkFirmware(force: false)
+        updateFirmwareStatus()
+        checkFirmware(.appeared)
     }
 
     private func resolvePendingInstall(serial: String, version: FirmwareVersion?) {
@@ -103,15 +106,13 @@ extension SyncController {
     // MARK: server check
 
     /// Asks the server for the release that fits the selected device: at most every 6 hours unless forced.
-    func checkFirmware(force: Bool, foreground: Bool = false) {
+    func checkFirmware(_ trigger: FirmwarePolicy.CheckTrigger) {
         guard firmwareCheckTask == nil, !firmwareBusy,
               let card = selectedCard, let version = firmwareVersion, let cfg = serverConfig else { return }
-        let last = defaults.object(forKey: checkedKey(card.serial)) as? Date
         let attempt = defaults.object(forKey: attemptKey(card.serial)) as? Date
         let serverKey = ServerKey.normalizedURL(cfg.url)
         let otherServer = defaults.string(forKey: checkedServerKey(card.serial)) != serverKey
-        let trigger: FirmwarePolicy.CheckTrigger = (force || otherServer) ? .forced : (foreground ? .foreground : .background)
-        guard FirmwarePolicy.shouldCheck(lastChecked: last, lastAttempt: attempt, now: Date(), trigger: trigger) else { return }
+        guard FirmwarePolicy.shouldCheck(lastAttempt: attempt, now: Date(), trigger: otherServer ? .explicit : trigger) else { return }
         let serial = card.serial
         firmwareChecking = true
         defaults.set(Date(), forKey: attemptKey(serial))
@@ -124,7 +125,6 @@ extension SyncController {
                     self.defaults.set(serverKey, forKey: self.releaseServerKey(serial))
                     self.defaults.set(serverKey, forKey: self.checkedServerKey(serial))
                     self.defaults.set(true, forKey: self.checkOKKey(serial))
-                    self.defaults.set(Date(), forKey: self.checkedKey(serial))
                     self.updateFirmwareStatus()
                     self.log("Firmware check: device \(version), server offers \(release.map { $0.version.description } ?? "nothing") → \(String(describing: self.firmwareStatus))")
                 }
@@ -134,7 +134,6 @@ extension SyncController {
                     if let me = self, me.currentServerKey == serverKey {
                         me.defaults.set(false, forKey: me.checkOKKey(serial))
                         me.defaults.set(serverKey, forKey: me.checkedServerKey(serial))
-                        me.defaults.set(FirmwarePolicy.failedCheckStamp(now: Date()), forKey: me.checkedKey(serial))
                         me.updateFirmwareStatus()
                     }
                 }
@@ -144,9 +143,9 @@ extension SyncController {
         }
     }
 
-    /// App launch or return to the foreground: re-checks when the last attempt is older than 15 minutes.
+    /// Home appeared or the app came to the foreground: asks the server again (duplicate calls within a minute are skipped).
     func recheckFirmwareOnForeground() {
-        checkFirmware(force: false, foreground: true)
+        checkFirmware(.appeared)
     }
 
     // MARK: Update screen
@@ -183,7 +182,7 @@ extension SyncController {
     func firmwareScreenOpened() {
         firmwareScreenOpen = true
         firmwareAttention = false
-        checkFirmware(force: true)
+        checkFirmware(.explicit)
     }
 
     func firmwareScreenClosed() {
@@ -207,6 +206,7 @@ extension SyncController {
         case .ready, .running:
             break
         }
+        updateFirmwareStatus()
         if !firmwareBusy { refreshFeatures() }
     }
 
@@ -286,6 +286,7 @@ extension SyncController {
             p.restartedAt = Date()
         }
         if let data = try? JSONEncoder().encode(p) { defaults.set(data, forKey: pendingKey) }
+        updateFirmwareStatus()
     }
 
     private func reconnectForFirmware(card: PairedCard, attempt: Int) async throws -> DeviceInfo {

@@ -14,44 +14,14 @@ struct HomeView: View {
                 List {
                     bannerSection
                     primarySection
-                    firmwareSection
                     recordingsSection
                 }
                 .listStyle(.insetGrouped)
                 .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil) {
-                    controller.checkFirmware(force: true)
+                    controller.checkFirmware(.explicit)
                     await controller.refreshServerListAndWait()
                 })
                 .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
-            }
-        }
-    }
-
-    /// Below the device surface; only for a real release and never while the device is locked.
-    @ViewBuilder
-    private var firmwareSection: some View {
-        if controller.selectedCard != nil, !controller.selectedReleased, !controller.accessLimited,
-           let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
-            Section {
-                Button { openFirmware() } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: notice.required ? "exclamationmark.triangle" : "arrow.down.circle")
-                            .foregroundColor(notice.required ? .orange : .blue)
-                            .accessibilityHidden(true)
-                        Text(notice.text)
-                            .font(.body)
-                            .foregroundColor(.primary)
-                        Spacer(minLength: 8)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(Color(uiColor: .tertiaryLabel))
-                            .accessibilityHidden(true)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Opens Device Update")
             }
         }
     }
@@ -78,7 +48,7 @@ struct HomeView: View {
     @ViewBuilder
     private var primaryContent: some View {
         if controller.running && controller.addPhase == nil {
-            HeroView(controller: controller, model: controller.transferModel)
+            HeroView(controller: controller, model: controller.transferModel, openFirmware: openFirmware)
         } else {
             stateContent
         }
@@ -88,7 +58,7 @@ struct HomeView: View {
     private var stateContent: some View {
         switch controller.homeState {
         case .idle, .syncing:
-            HeroView(controller: controller, model: controller.transferModel)
+            HeroView(controller: controller, model: controller.transferModel, openFirmware: openFirmware)
         case .released(let name):
             RecoveryTile(icon: .device,
                          title: "\(name) is released",
@@ -423,6 +393,7 @@ struct LocationGlyph: View {
 struct HeroView: View {
     @ObservedObject var controller: SyncController
     @ObservedObject var model: TransferModel
+    var openFirmware: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -464,17 +435,39 @@ struct HeroView: View {
     }
 
     private var identity: some View {
-        HStack(spacing: 13) {
-            DeviceGlyph()
-            VStack(alignment: .leading, spacing: 3) {
-                Text(controller.selectedCard?.name ?? "")
-                    .font(.headline)
-                batteryLabel
-                storageLabel
+        HStack(alignment: .top, spacing: 8) {
+            HStack(spacing: 13) {
+                DeviceGlyph()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(controller.selectedCard?.name ?? "")
+                        .font(.headline)
+                    batteryLabel
+                    storageLabel
+                }
             }
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
+            updateLink
         }
-        .accessibilityElement(children: .combine)
+    }
+
+    /// Small link in the device card's top-right corner, only for a real release and never while locked.
+    @ViewBuilder
+    private var updateLink: some View {
+        if controller.selectedCard != nil, !controller.selectedReleased, !controller.accessLimited,
+           let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
+            Button(action: openFirmware) {
+                Text(notice.text)
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(notice.required ? .orange : .blue)
+                    .multilineTextAlignment(.trailing)
+                    .frame(minHeight: 44, alignment: .top)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, -10)
+            .accessibilityHint("Opens Device Update")
+        }
     }
 
     @ViewBuilder

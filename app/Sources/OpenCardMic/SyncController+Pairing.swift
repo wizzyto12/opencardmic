@@ -21,6 +21,8 @@ extension SyncController {
     func cardLockChanged(from old: CardLockStatus) {
         let new = cardLock
         guard old != new else { return }
+        // The version cached before a lock (or an update) is stale: status is recomputed with it unknown.
+        updateFirmwareStatus()
         if new == .unlocked {
             if !pairBusy && pairingPhase != .success { pairingPresented = false }
             return

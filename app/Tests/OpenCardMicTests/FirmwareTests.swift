@@ -141,25 +141,21 @@ final class FirmwareTests: XCTestCase {
                          "Plug in your iPhone to install.", "Free up space on the device."])
     }
 
-    func testCheckInterval() {
+    func testServerIsAskedEveryTimeExceptWithinTheDebounce() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: nil, now: now, force: false))
-        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-3600), now: now, force: false))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-6 * 3600), now: now, force: false))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-60), now: now, force: true))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(60), now: now, force: false))
-    }
-
-    func testFailedCheckRetriesAfterFifteenMinutes() {
-        let failedAt = Date(timeIntervalSince1970: 1_000_000)
-        let stamp = FirmwarePolicy.failedCheckStamp(now: failedAt)
-        let retryAt = failedAt.addingTimeInterval(15 * 60)
-
-        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: failedAt, force: false))
-        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: retryAt.addingTimeInterval(-1), force: false))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: stamp, now: retryAt, force: false))
-        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: failedAt, now: retryAt, force: false),
-                       "A successful check still uses the normal six-hour interval")
+        func should(_ last: Date?, _ t: FirmwarePolicy.CheckTrigger) -> Bool {
+            return FirmwarePolicy.shouldCheck(lastAttempt: last, now: now, trigger: t)
+        }
+        XCTAssertTrue(should(nil, .appeared))
+        XCTAssertFalse(should(now.addingTimeInterval(-59), .appeared), "duplicate call within a minute")
+        XCTAssertTrue(should(now.addingTimeInterval(-60), .appeared))
+        XCTAssertTrue(should(now.addingTimeInterval(-3600), .appeared), "no hour-long cache")
+        XCTAssertTrue(should(now.addingTimeInterval(-6 * 3600), .appeared))
+        XCTAssertTrue(should(now.addingTimeInterval(30), .appeared), "clock moved back")
+        for last in [nil, now, now.addingTimeInterval(-1)] as [Date?] {
+            XCTAssertTrue(should(last, .explicit), "pull to refresh and the button always ask")
+        }
+        XCTAssertEqual(FirmwarePolicy.checkDebounce, 60)
     }
 
     func testPhaseLabelsAndProgress() {
@@ -495,32 +491,6 @@ final class FirmwareTests: XCTestCase {
 
     // MARK: checks
 
-    func testForegroundRecheckAfterFifteenMinutes() {
-        let now = Date(timeIntervalSince1970: 3_000_000)
-        func should(_ attempt: Date?, _ checked: Date? = nil, _ t: FirmwarePolicy.CheckTrigger) -> Bool {
-            return FirmwarePolicy.shouldCheck(lastChecked: checked, lastAttempt: attempt, now: now, trigger: t)
-        }
-        XCTAssertTrue(should(nil, nil, .foreground))
-        XCTAssertFalse(should(now.addingTimeInterval(-14 * 60), nil, .foreground))
-        XCTAssertTrue(should(now.addingTimeInterval(-15 * 60), nil, .foreground))
-        XCTAssertTrue(should(now.addingTimeInterval(120), nil, .foreground), "clock moved back")
-        // A recent failed attempt does not retry on every foreground, even though its stamp looks old.
-        let failed = now.addingTimeInterval(-60)
-        let stamp = FirmwarePolicy.failedCheckStamp(now: failed)
-        XCTAssertFalse(should(failed, stamp, .foreground))
-        // Without an attempt record the stamp is the reference (older installs).
-        XCTAssertTrue(should(nil, now.addingTimeInterval(-3600), .foreground))
-    }
-
-    func testBackgroundKeepsTheSixHourCadenceAndForcedAlwaysChecks() {
-        let now = Date(timeIntervalSince1970: 3_000_000)
-        XCTAssertFalse(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-3600), lastAttempt: now.addingTimeInterval(-3600), now: now, trigger: .background))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now.addingTimeInterval(-6 * 3600), lastAttempt: nil, now: now, trigger: .background))
-        XCTAssertTrue(FirmwarePolicy.shouldCheck(lastChecked: now, lastAttempt: now, now: now, trigger: .forced))
-        XCTAssertEqual(FirmwarePolicy.foregroundCheckInterval, 900)
-        XCTAssertEqual(FirmwarePolicy.checkInterval, 6 * 3600)
-    }
-
     // MARK: sheet logic
 
     func testSlotShowsOnlyTheFirstUnmetConditionInOrder() {
@@ -554,5 +524,24 @@ final class FirmwareTests: XCTestCase {
         XCTAssertTrue(FirmwareContinuation.failureIsSafe(pendingPhase: nil))
         XCTAssertTrue(FirmwareContinuation.failureIsSafe(pendingPhase: .installing))
         XCTAssertFalse(FirmwareContinuation.failureIsSafe(pendingPhase: .restarting))
+    }
+
+    func testVersionIsUnknownWhileLockedOrUnresolved() {
+        let cached = v("19.29.26")
+        func pending(_ phase: FirmwarePhase, reported: Bool = false) -> PendingInstall {
+            return PendingInstall(releaseId: "r", toVersion: v("99.29.13"), serial: "S1", phase: phase,
+                                  startedAt: Date(), restartedAt: Date(), reported: reported)
+        }
+        func trusted(_ lock: CardLockStatus, _ p: PendingInstall?, serial: String = "S1") -> FirmwareVersion? {
+            return FirmwareVersionTrust.trusted(cached: cached, lock: lock, pending: p, serial: serial)
+        }
+        XCTAssertEqual(trusted(.unlocked, nil), cached)
+        for lock in [CardLockStatus.needsPairing, .pairRejected, .pairTimedOut] {
+            XCTAssertNil(trusted(lock, nil), "a locked device's cached version is stale")
+        }
+        XCTAssertNil(trusted(.unlocked, pending(.restarting)), "applied but not yet read back")
+        XCTAssertEqual(trusted(.unlocked, pending(.restarting, reported: true)), cached, "a fresh read already confirmed it")
+        XCTAssertEqual(trusted(.unlocked, pending(.installing)), cached)
+        XCTAssertEqual(trusted(.unlocked, pending(.restarting), serial: "S2"), cached)
     }
 }

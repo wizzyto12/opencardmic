@@ -114,14 +114,21 @@ struct PressDots: View {
     var body: some View {
         HStack(spacing: 14) {
             ForEach(0..<PairingFlow.requiredPresses, id: \.self) { i in
-                Circle()
-                    .fill(i < filled ? Color.blue : Color.clear)
-                    .overlay(Circle().stroke(i < filled ? Color.blue : Color.secondary, lineWidth: 1.5))
-                    .frame(width: 14, height: 14)
-                    .accessibilityHidden(true)
+                // Each dot pops in with a short spring when the device reports its press. Reduce Motion: plain fade.
+                ZStack {
+                    Circle()
+                        .stroke(i < filled ? Color.blue : Color.secondary, lineWidth: 1.5)
+                    Circle()
+                        .fill(Color.blue)
+                        .scaleEffect(i < filled || reduceMotion ? 1 : 0.2)
+                        .opacity(i < filled ? 1 : 0)
+                }
+                .frame(width: 14, height: 14)
+                .animation(reduceMotion ? .easeOut(duration: 0.1) : .spring(response: 0.3, dampingFraction: 0.5),
+                           value: i < filled)
+                .accessibilityHidden(true)
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: filled)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Device button presses")
         .accessibilityValue(PairingFlow.progressValue(presses) ?? "Waiting for device")
@@ -174,5 +181,27 @@ struct PairingProgressStep: View {
             Button("Cancel", action: onCancel)
                 .buttonStyle(TileSecondaryStyle())
         })
+    }
+}
+
+/// The success checkmark: scales in with a spring; Reduce Motion shows it at once.
+struct CheckmarkPop: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown = false
+
+    var body: some View {
+        Image(systemName: "checkmark.circle")
+            .font(.system(size: 44))
+            .foregroundColor(.green)
+            .scaleEffect(shown || reduceMotion ? 1 : 0.3)
+            .opacity(shown || reduceMotion ? 1 : 0)
+            .accessibilityHidden(true)
+            .onAppear {
+                if reduceMotion {
+                    shown = true
+                } else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.5)) { shown = true }
+                }
+            }
     }
 }
