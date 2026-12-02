@@ -199,3 +199,28 @@ enum BatterySamplePolicy {
         return "Battery sample: method=\(method.rawValue) level=\(percent) charging=\(charging ? "yes" : "no")"
     }
 }
+
+/// Work that must run once the link is really open (after the unlock and the handshake), not while it is being opened:
+/// the configurators check `isOpen`, so running them earlier silently sends nothing.
+struct PostUnlockSequence {
+    var steps: [() async -> Void]
+
+    /// Runs the steps in order. False (nothing run) while the link is not open.
+    @discardableResult
+    func run(isOpen: Bool) async -> Bool {
+        guard isOpen else { return false }
+        for step in steps { await step() }
+        return true
+    }
+}
+
+/// Which wakes reconcile the calls. A heartbeat frame is the intended trigger and always does; any other characteristic
+/// update is throttled so a burst of replies does not re-run the reconcile.
+enum WakePolicy {
+    static let genericThrottle: TimeInterval = 1
+
+    static func shouldReconcile(isHeartbeat: Bool, last: Date, now: Date) -> Bool {
+        if isHeartbeat { return true }
+        return now.timeIntervalSince(last) >= genericThrottle || now < last
+    }
+}

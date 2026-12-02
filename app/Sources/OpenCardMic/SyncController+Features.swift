@@ -135,7 +135,8 @@ extension SyncController {
         let now = Date()
         telemetry.woke(at: now)
         sampleBatteryIfDue(foreground: false)
-        guard callSettings.method == .deviceHeartbeat, now.timeIntervalSince(lastWakeHandled) >= 1 else { return }
+        guard callSettings.method == .deviceHeartbeat,
+              WakePolicy.shouldReconcile(isHeartbeat: heartbeat, last: lastWakeHandled, now: now) else { return }
         lastWakeHandled = now
         trackCalls()
         evaluateCallSoon()

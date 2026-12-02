@@ -51,6 +51,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// A heartbeat frame arrived, and any characteristic update at all (each one wakes a suspended app).
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
     var onAnyUpdate: (@MainActor () -> Void)?
+    private var handledHeartbeat = false
     /// The haptics mask to give a supporting device after every unlock (nil: leave the device alone).
     var hapticsMask: UInt8?
     /// Set by the controller from the device's record.
@@ -329,6 +330,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 try await connectOnce(p, timeout: connectTimeout)
                 try await openSession(p)
                 isOpen = true
+                // After the link is open (the configurators need it) and after the unlock, still under the caller's
+                // operation lease. Haptics first, then the heartbeat; neither throws.
+                await postUnlockConfiguration()
                 return
             } catch {
                 if isCancellationError(error) || Task.isCancelled {
@@ -453,8 +457,6 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         switch try await handshake.run() {
         case .ready(let info):
             freshHandshakeInfo = (info, Date())
-            await applyHaptics(version: info.version.flatMap { FirmwareVersion($0) })
-            await applyHeartbeat(firmware: info.version)
         case .locked(let outcome):
             switch outcome {
             case .needsPairing: throw CardLockFailure(status: .needsPairing)
@@ -603,6 +605,17 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         onDeviceInfo?(targetSerial, info)
         return info
+    }
+
+    /// B0 and B4 (and the B3 capability query behind them) for the device that was just unlocked.
+    func postUnlockConfiguration() async {
+        let info = freshHandshakeInfo?.0
+        let version = info?.version
+        let sequence = PostUnlockSequence(steps: [
+            { [self] in await applyHaptics(version: version.flatMap { FirmwareVersion($0) }) },
+            { [self] in await applyHeartbeat(firmware: version) }
+        ])
+        await sequence.run(isOpen: isOpen)
     }
 
     /// Gives the device the haptics mask. Only lock-capable devices on s7a or newer (or one that answers B3 with the
@@ -1057,7 +1070,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard isCurrent(peripheral) else { return }
-        onAnyUpdate?()
+        // Frame first: a heartbeat does its own work (missed-beat count, reconcile) without the generic throttle; every
+        // other update only then counts as a plain wake.
+        handledHeartbeat = false
+        defer { if !handledHeartbeat { onAnyUpdate?() } }
         if let error = error {
             log("Notification error: \(error.localizedDescription)")
             return
@@ -1080,7 +1096,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let op = bytes[0]
         let payload = Array(bytes.dropFirst())
         if op == HeartbeatProtocol.opHeartbeat {
-            if let hb = HeartbeatFrame.parse(payload) { onHeartbeat?(hb) }
+            if let hb = HeartbeatFrame.parse(payload) {
+                handledHeartbeat = true
+                onHeartbeat?(hb)
+            }
             return
         }
         if op == CardProtocol.opStartRecord, !opWaiter(op).isPending {

@@ -401,6 +401,44 @@ final class CallDetectionTests: XCTestCase {
                        "Battery sample: method=deviceHeartbeat level=unknown charging=yes")
     }
 
+    // MARK: post-unlock sequencing (B0 / B4 are written after the link is open)
+
+    func testPostUnlockStepsRunOnlyWhenOpenAndInOrder() async {
+        var order: [String] = []
+        let seq = PostUnlockSequence(steps: [{ order.append("B0") }, { order.append("B4") }])
+        let early = await seq.run(isOpen: false)
+        XCTAssertFalse(early)
+        XCTAssertTrue(order.isEmpty, "while the link is still opening nothing is sent: the bug the review found")
+        let late = await seq.run(isOpen: true)
+        XCTAssertTrue(late)
+        XCTAssertEqual(order, ["B0", "B4"])
+    }
+
+    func testConfigurationIsStartedAfterTheLinkIsOpenAndNotInsideOpenSession() throws {
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic/CardSession.swift"),
+                          here.appendingPathComponent("../../../app/Sources/OpenCardMic/CardSession.swift")]
+        guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { throw XCTSkip("source not found") }
+        let src = try String(contentsOf: url, encoding: .utf8)
+        let open = try XCTUnwrap(src.range(of: "isOpen = true\n"))
+        let call = try XCTUnwrap(src.range(of: "await postUnlockConfiguration()"))
+        XCTAssertTrue(open.upperBound <= call.lowerBound, "configure only after isOpen = true")
+        // applyHaptics / applyHeartbeat are called only from postUnlockConfiguration
+        XCTAssertEqual(src.components(separatedBy: "await applyHaptics(").count - 1, 1)
+        XCTAssertEqual(src.components(separatedBy: "await applyHeartbeat(").count - 1, 1)
+        let post = try XCTUnwrap(src.range(of: "func postUnlockConfiguration()"))
+        let haptics = try XCTUnwrap(src.range(of: "await applyHaptics("))
+        XCTAssertTrue(haptics.lowerBound > post.lowerBound)
+    }
+
+    func testHeartbeatFramesBypassTheThrottleButGenericUpdatesDoNot() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(WakePolicy.shouldReconcile(isHeartbeat: true, last: now, now: now), "a beat just after another update still reconciles")
+        XCTAssertFalse(WakePolicy.shouldReconcile(isHeartbeat: false, last: now, now: now.addingTimeInterval(0.4)))
+        XCTAssertTrue(WakePolicy.shouldReconcile(isHeartbeat: false, last: now, now: now.addingTimeInterval(1)))
+        XCTAssertTrue(WakePolicy.shouldReconcile(isHeartbeat: false, last: now, now: now.addingTimeInterval(-5)), "clock moved back")
+    }
+
     func testKeepAliveOnlyForTheAudioMethodAndCopy() {
         var s = CallRecordingSettings()
         s.enabled = true
