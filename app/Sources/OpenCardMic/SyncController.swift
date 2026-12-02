@@ -207,8 +207,11 @@ final class SyncController: ObservableObject {
         s.onLinkLost = { [weak self] in
             self?.linkLost()
         }
-        s.onLockStatus = { [weak self] status in
-            self?.cardLock = status
+        s.onLockStatus = { [weak self] serial, status in
+            self?.lockReported(serial: serial, status: status)
+        }
+        s.onDeviceInfo = { [weak self] serial, info in
+            self?.deviceInfoRead(serial: serial, info: info)
         }
         s.onRestore = { [weak self] in
             self?.refreshFeatures()
@@ -746,6 +749,7 @@ final class SyncController: ObservableObject {
 
     private func runAddConnect(_ candidate: Candidate, token: Int) async {
         do {
+            session.targetSerial = candidate.serial
             try session.select(candidate.peripheralUUID)
             try await session.connectAndOpen(attempts: 2)
             let info = try await session.deviceInfo()
@@ -776,6 +780,24 @@ final class SyncController: ObservableObject {
         } catch {
             await session.disconnect()
             guard token == addToken, !isCancellationError(error) else { return }
+            if let lock = error as? CardLockFailure, lock.status == .needsPairing {
+                // A device with the lock is added like any other; it then needs its five-press pairing (limited Home
+                // and the pairing sheet), because adding itself must not pair silently.
+                let card = PairedCard(serial: candidate.serial, name: candidate.name, peripheralUUID: candidate.peripheralUUID)
+                if let i = pairedCards.firstIndex(where: { $0.serial == card.serial }) {
+                    pairedCards[i] = card
+                } else {
+                    pairedCards.append(card)
+                }
+                selectedSerial = card.serial
+                savePaired()
+                cardMissing = false
+                rebuildRows()
+                addPhase = nil
+                log("Added device \(card.name) SN \(card.serial) (locked, pairing needed)")
+                cardLock = .needsPairing
+                return
+            }
             log("Adding device failed: \(error.localizedDescription)")
             addPhase = .error(error.localizedDescription)
         }
@@ -888,19 +910,29 @@ final class SyncController: ObservableObject {
         return info.storage
     }
 
+    /// The one place every device read lands (opcode 24 and E8): the stored record is merged first, the pending
+    /// firmware install is resolved against it second, the status is derived last. See `FirmwareFlow.ingestRead`.
     func recordMeta(serial: String, info: DeviceInfo, storage: StorageInfo?) {
-        var meta = CardMeta(battery: info.battery,
-                            charging: info.isCharging,
-                            firmware: info.version,
-                            lastSeen: Date(),
-                            storage: cardMeta[serial]?.storage)
-        if let st = storage {
-            meta.storage = StorageSnapshot(info: st, at: Date())
-            log("Storage: \(Fmt.storageFreeText(st))")
-        }
-        cardMeta[serial] = meta
+        let pending = pendingInstall
+        let r = FirmwareFlow.ingestRead(meta: cardMeta[serial], info: info, storage: storage, now: Date(), serial: serial,
+                                        pending: pending, resolve: !firmwareBusy,
+                                        lock: serial == selectedSerial ? cardLock : .unlocked,
+                                        release: nil, releaseServer: nil, currentServer: nil, lastCheckOK: false)
+        cardMeta[serial] = r.meta
         saveMeta()
-        firmwareObserved(serial: serial, info: info, storage: storage)
+        if let st = storage { log("Storage: \(Fmt.storageFreeText(st))") }
+        if r.pending != pending { storePendingInstall(r.pending) }
+        if serial == selectedSerial {
+            firmwareModel.snapshot = FirmwareSnapshot(serial: serial, battery: info.battery,
+                                                      recording: !RecordState(code: info.recState).isIdle,
+                                                      wifiOn: info.wifiOn, usbOn: info.usbOn,
+                                                      freeKB: storage?.freeKB ?? info.storage?.freeKB, at: Date())
+            firmwareModel.readError = nil
+        }
+        if let o = r.outcome { applyInstallOutcome(o, version: info.version.flatMap { FirmwareVersion($0) }) }
+        updateFirmwareStatus()
+        guard !firmwareBusy else { return }
+        checkFirmware(.appeared)
     }
 
     private func touchLastSeen(_ serial: String) {
@@ -1202,6 +1234,7 @@ final class SyncController: ObservableObject {
             return o
         }
         let s = session
+        s.targetSerial = card.serial
         let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
         s.resetForNewOperation(keepLink: reuse)
         do {

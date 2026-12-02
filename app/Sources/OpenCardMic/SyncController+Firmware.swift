@@ -64,31 +64,8 @@ extension SyncController {
 
     // MARK: observing the device
 
-    /// Called after every successful device info read (sync, persistent link, Update screen, reconnect).
-    func firmwareObserved(serial: String, info: DeviceInfo, storage: StorageInfo?) {
-        if serial == selectedSerial {
-            let free = storage?.freeKB ?? info.storage?.freeKB
-            firmwareModel.snapshot = FirmwareSnapshot(serial: serial, battery: info.battery,
-                                                      recording: !RecordState(code: info.recState).isIdle,
-                                                      wifiOn: info.wifiOn, usbOn: info.usbOn, freeKB: free, at: Date())
-            firmwareModel.readError = nil
-        }
-        updateFirmwareStatus()
-        guard !firmwareBusy else { return }
-        resolvePendingInstall(serial: serial, version: info.version.flatMap { FirmwareVersion($0) })
-        updateFirmwareStatus()
-        checkFirmware(.appeared)
-    }
-
-    private func resolvePendingInstall(serial: String, version: FirmwareVersion?) {
-        guard let data = defaults.data(forKey: pendingKey),
-              let pending = try? JSONDecoder().decode(PendingInstall.self, from: data),
-              let outcome = PendingInstallResolver.resolve(pending, serial: serial, deviceVersion: version, now: Date()) else { return }
-        if let kept = PendingInstallResolver.afterOutcome(pending, outcome), let kept2 = try? JSONEncoder().encode(kept) {
-            defaults.set(kept2, forKey: pendingKey)
-        } else {
-            defaults.removeObject(forKey: pendingKey)
-        }
+    /// Applies the outcome of a pending-install verdict that came from a read that already landed in `cardMeta`.
+    func applyInstallOutcome(_ outcome: PendingInstallOutcome, version: FirmwareVersion?) {
         switch outcome {
         case .updated(let v):
             log("Firmware: the pending update finished, device is on \(v)")

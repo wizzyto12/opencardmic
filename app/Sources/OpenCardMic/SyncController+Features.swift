@@ -230,6 +230,7 @@ extension SyncController {
     func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool) async throws {
         startBluetooth()
         let s = session
+        s.targetSerial = card.serial
         if s.isOpen && s.openPeripheralID != card.peripheralUUID {
             await s.disconnect()
         }

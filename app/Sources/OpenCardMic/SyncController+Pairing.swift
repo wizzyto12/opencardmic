@@ -12,10 +12,32 @@ extension SyncController {
         return try? JSONDecoder().decode(PendingInstall.self, from: data)
     }
 
+    func storePendingInstall(_ p: PendingInstall?) {
+        if let p = p, let data = try? JSONEncoder().encode(p) {
+            defaults.set(data, forKey: pendingKey)
+        } else {
+            defaults.removeObject(forKey: pendingKey)
+        }
+        updateFirmwareStatus()
+    }
+
     /// The device restarted after the firmware apply trigger and is locked: the pairing step is "Update installed".
     var awaitingFirmwarePairing: Bool {
         guard let serial = selectedSerial else { return false }
         return FirmwareContinuation.isAwaitingPairing(pending: pendingInstall, serial: serial, now: Date())
+    }
+
+    /// A lock report belongs to the device the session was connecting to. Reports for any other device (adding a
+    /// device, a stale session) never change the selected device's state.
+    func lockReported(serial: String?, status: CardLockStatus) {
+        guard serial == nil || serial == selectedSerial else { return }
+        cardLock = status
+    }
+
+    /// A read of opcode 24 from a connection to a paired device lands in the stored record at once.
+    func deviceInfoRead(serial: String?, info: DeviceInfo) {
+        guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }) else { return }
+        recordMeta(serial: serial, info: info, storage: nil)
     }
 
     func cardLockChanged(from old: CardLockStatus) {
@@ -132,13 +154,9 @@ extension SyncController {
         }
     }
 
-    /// A firmware install that was waiting for its version check (24 was dropped while locked) is resolved now.
-    /// After an install the sheet never reports success from the pairing alone: only the read version decides.
+    /// The handshake's version read has already landed in `cardMeta` (`onDeviceInfo`), and a pending install was
+    /// resolved against it there. All that is left is the sheet state when that gave no verdict.
     private func afterPairing(card: PairedCard, context: PairingContext) async {
-        guard pendingInstall != nil || context == .firmwareInstalled else { return }
-        if let info = try? await session.deviceInfo() {
-            firmwareObserved(serial: card.serial, info: info, storage: nil)
-        }
         guard context == .firmwareInstalled else { return }
         switch firmwareModel.state {
         case .done, .failed:

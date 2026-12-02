@@ -34,8 +34,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var allowPairing = false
     /// Button presses (0...5) reported by A8 while pairing.
     var onPairProgress: (@MainActor (Int) -> Void)?
-    /// Called after every unlock step with the result (see CardLock.swift for the RAM-key note).
-    var onLockStatus: (@MainActor (CardLockStatus) -> Void)?
+    /// The serial of the device this session is being connected to. Set by the controller before every connect so lock
+    /// reports, keys and device reads are bound to that device and never to whichever device is selected at the time.
+    var targetSerial: String?
+    /// Called after every unlock step with the serial it concerns and the result (see CardLock.swift for the RAM-key note).
+    var onLockStatus: (@MainActor (String?, CardLockStatus) -> Void)?
+    /// Every successful read of opcode 24, including the handshake's: the single ingest point for device state.
+    var onDeviceInfo: (@MainActor (String?, DeviceInfo) -> Void)?
     var keyStore: CardKeyStore = KeychainCardKeyStore()
     var onRestore: (@MainActor () -> Void)?
     var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
@@ -462,16 +467,16 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         switch outcome {
         case .unlocked(let path):
             log("Device unlocked (\(path))")
-            onLockStatus?(.unlocked)
+            onLockStatus?(targetSerial, .unlocked)
         case .needsPairing:
             log("Device is locked and needs pairing")
-            onLockStatus?(.needsPairing)
+            onLockStatus?(targetSerial, .needsPairing)
         case .pairRejected:
             log("Device didn't accept the pairing")
-            onLockStatus?(.pairRejected)
+            onLockStatus?(targetSerial, .pairRejected)
         case .pairTimedOut:
             log("Pairing window didn't open in time")
-            onLockStatus?(.pairTimedOut)
+            onLockStatus?(targetSerial, .pairTimedOut)
         case .noResponse:
             break
         }
@@ -576,6 +581,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         guard let info = CardProtocol.parseDeviceInfo(payload) else {
             throw SyncFailure("Response to 24 too short: \(CardProtocol.hex(payload))")
         }
+        onDeviceInfo?(targetSerial, info)
         return info
     }
 

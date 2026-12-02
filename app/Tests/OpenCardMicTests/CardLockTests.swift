@@ -410,4 +410,60 @@ final class CardLockTests: XCTestCase {
         XCTAssertEqual(FirmwarePolicy.status(device: after, release: release, releaseServer: "s", currentServer: "s", lastCheckOK: true),
                        .upToDate)
     }
+
+    // MARK: single ingest point (regression for "update offered again after a successful install")
+
+    private func deviceInfo(version: String?) -> DeviceInfo {
+        return DeviceInfo(wifiOn: false, usbOn: false, recState: 0, battery: 90, charging: 0, tailText: "", version: version)
+    }
+
+    func testReadLandsInMetaBeforeThePendingInstallIsResolved() {
+        let old = FirmwareVersion("19.29.26")!, new = FirmwareVersion("99.29.13")!
+        let release = FirmwareRelease(id: "r", model: "M", version: new, minSupported: old, parts: [])
+        let now = Date()
+        let pending = PendingInstall(releaseId: "r", toVersion: new, serial: "S1", phase: .restarting, startedAt: now, restartedAt: now)
+        var meta = CardMeta(); meta.firmware = "v19.29.26"; meta.cleanupDeleted = 4; meta.battery = 80
+        let r = FirmwareFlow.ingestRead(meta: meta, info: deviceInfo(version: "v99.29.13"), storage: nil, now: now,
+                                        serial: "S1", pending: pending, resolve: true, lock: .unlocked,
+                                        release: release, releaseServer: "s", currentServer: "s", lastCheckOK: true)
+        XCTAssertEqual(r.meta.firmware, "v99.29.13", "the read version is stored")
+        XCTAssertEqual(r.outcome, .updated(new))
+        XCTAssertNil(r.pending, "resolved and cleared")
+        XCTAssertEqual(r.status, .upToDate, "no 'update available' from the stale version")
+        XCTAssertEqual(r.meta.cleanupDeleted, 4, "the cleanup counter survives a device read")
+
+        // The old order (resolve first, merge never) is what produced the bug: the stale cached version is trusted again.
+        let staleVersion = FirmwareVersionTrust.trusted(cached: old, lock: .unlocked, pending: nil, serial: "S1")
+        XCTAssertEqual(FirmwarePolicy.status(device: staleVersion, release: release, releaseServer: "s", currentServer: "s",
+                                             lastCheckOK: true), .available(release))
+    }
+
+    func testReplyWithoutVersionNeverErasesTheKnownVersion() {
+        var meta = CardMeta(); meta.firmware = "v19.29.26"
+        let merged = DeviceMetaIngest.merged(meta, info: deviceInfo(version: nil), storage: nil, now: Date())
+        XCTAssertEqual(merged.firmware, "v19.29.26")
+        XCTAssertEqual(merged.battery, 90)
+    }
+
+    func testPairedHandshakeReadFeedsTheIngestAndFinishesTheUpdate() async throws {
+        let card = FakeCard()
+        card.ramKey = (0..<32).map { UInt8($0 + 1) }
+        let store = MemoryKeyStore(card.ramKey)
+        let old = FirmwareVersion("19.29.26")!, new = FirmwareVersion("99.29.13")!
+        let release = FirmwareRelease(id: "r", model: "M", version: new, minSupported: old, parts: [])
+        let started = Date()
+        let pending = PendingInstall(releaseId: "r", toVersion: new, serial: "S1", phase: .restarting, startedAt: started, restartedAt: started)
+        var meta = CardMeta(); meta.firmware = "v19.29.26"
+        card.restart()
+        card.statusPayload = [0, 0, 0, 0x21, 0, 2, 4] + Array("v99.29.13224/60802528".utf8)
+        card.pressesPerPoll = 5
+        // the pairing handshake's own 24 read is what reaches the ingest
+        let result = try await handshake(card, store, pairing: true).run()
+        guard case .ready(let info) = result else { return XCTFail("\(result)") }
+        let r = FirmwareFlow.ingestRead(meta: meta, info: info, storage: nil, now: started.addingTimeInterval(30), serial: "S1",
+                                        pending: pending, resolve: true, lock: .unlocked, release: release,
+                                        releaseServer: "s", currentServer: "s", lastCheckOK: true)
+        XCTAssertEqual(r.status, .upToDate)
+        XCTAssertEqual(r.meta.firmware, "v99.29.13")
+    }
 }
