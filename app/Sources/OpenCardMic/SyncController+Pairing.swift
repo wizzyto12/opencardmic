@@ -99,11 +99,11 @@ extension SyncController {
             log("Pairing unavailable: needs an idle app and a device that isn't released")
             return
         }
-        guard let token = deviceLease.tryAcquire(.pair) else {
+        guard let leaseToken = deviceLease.tryAcquire(.pair) else {
             log("Pairing unavailable: the device link is in use")
             return
         }
-        pairLease = token
+        pairLease = leaseToken
         let ctx = context ?? (awaitingFirmwarePairing ? .firmwareInstalled : .normal)
         pairingContext = ctx
         pairToken += 1
