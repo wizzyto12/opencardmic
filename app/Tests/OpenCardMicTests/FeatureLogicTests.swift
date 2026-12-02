@@ -214,6 +214,190 @@ final class HapticsTests: XCTestCase {
     }
 }
 
+final class CallDetectionTests: XCTestCase {
+    // MARK: protocol
+
+    func testB4FramesAreExactAndSafe() {
+        for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
+            for ok in [[0xB4], [0xB4, 0x00], [0xB4, 0x03], [0xB4, 0x05], [0xB4, 0x3C]] as [[UInt8]] {
+                XCTAssertNoThrow(try CardProtocol.validate(ok, scope: scope), "\(CardProtocol.hex(ok))")
+            }
+            for bad in [[0xB4, 0x01], [0xB4, 0x02], [0xB4, 0x3D], [0xB4, 0xFF], [0xB4, 0x05, 0x00], [0xB5], [0xB5, 0x01, 0x02, 0x03]] as [[UInt8]] {
+                XCTAssertThrowsError(try CardProtocol.validate(bad, scope: scope), "\(CardProtocol.hex(bad))")
+            }
+        }
+        XCTAssertEqual(HeartbeatProtocol.encodeSet(seconds: 5), [0xB4, 0x05])
+        XCTAssertEqual(HeartbeatProtocol.encodeQuery(), [0xB4])
+    }
+
+    func testHeartbeatFrameAndCapabilityParsing() {
+        XCTAssertEqual(HeartbeatFrame.parse([7, 1, 88]), HeartbeatFrame(seq: 7, recState: 1, battery: 88))
+        XCTAssertNil(HeartbeatFrame.parse([7, 1]))
+        XCTAssertNil(HeartbeatFrame.parse([]))
+        let caps = DeviceCaps.parse([1, 0x0F, 8, 150])
+        XCTAssertEqual(caps?.heartbeat, true)
+        XCTAssertEqual(caps?.haptics, true)
+        XCTAssertEqual(caps?.vibrate, true)
+        XCTAssertEqual(caps?.led, true)
+        XCTAssertEqual(DeviceCaps.parse([1, 0x07, 8, 150])?.heartbeat, false, "bit3 clear")
+        XCTAssertNil(DeviceCaps.parse(nil), "silence")
+        XCTAssertNil(DeviceCaps.parse([1]))
+        XCTAssertTrue(HeartbeatProtocol.confirmed(reply: [5, 1], seconds: 5))
+        XCTAssertFalse(HeartbeatProtocol.confirmed(reply: [5, 0], seconds: 5), "refused")
+        XCTAssertFalse(HeartbeatProtocol.confirmed(reply: [0, 1], seconds: 5), "device runs a different interval")
+        XCTAssertFalse(HeartbeatProtocol.confirmed(reply: nil, seconds: 5))
+    }
+
+    // MARK: capability gating
+
+    func testHeartbeatIsOfferedOnlyWhenTheDeviceReportsBit3() {
+        XCTAssertTrue(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x08))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x07))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: nil), "never queried or silent")
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .stock, capabilityBits: 0x08))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .unknown, capabilityBits: 0x08))
+        XCTAssertTrue(CallDetectionMethod.deviceHeartbeat.isSelectable)
+        XCTAssertFalse(CallDetectionMethod.ancs.isSelectable, "coming later")
+        var s = CallRecordingSettings()
+        s.method = .ancs
+        s.normalize()
+        XCTAssertEqual(s.method, .backgroundAudio, "a stored unavailable method falls back")
+    }
+
+    // MARK: method switching sends B4 correctly
+
+    private final class FakeBeatDevice {
+        var seconds: UInt8 = 0
+        var sent: [[UInt8]] = []
+        var refuse = false
+        var silent = false
+        func exchange(_ frame: [UInt8], _ reply: UInt8) async throws -> [UInt8]? {
+            sent.append(frame)
+            if silent { return nil }
+            guard frame.count == 2 else { return [seconds, 1] }
+            if refuse { return [seconds, 0] }
+            seconds = frame[1]
+            return [seconds, 1]
+        }
+    }
+
+    private func settings(_ method: CallDetectionMethod, enabled: Bool = true, seconds: Int = 5) -> UInt8 {
+        return HeartbeatPolicy.wantedSeconds(enabled: enabled, method: method, interval: seconds)
+    }
+
+    func testWantedSecondsFollowTheMethod() {
+        XCTAssertEqual(settings(.deviceHeartbeat), 5)
+        XCTAssertEqual(settings(.deviceHeartbeat, seconds: 1), 3, "clamped to 3...60")
+        XCTAssertEqual(settings(.deviceHeartbeat, seconds: 600), 60)
+        XCTAssertEqual(settings(.backgroundAudio), 0, "not heartbeat: B4 00")
+        XCTAssertEqual(settings(.deviceHeartbeat, enabled: false), 0, "calls off: heartbeat off")
+        XCTAssertEqual(HeartbeatInterval.label(5), "Every 5 s")
+    }
+
+    func testSwitchingMethodSendsB4ToACapableDevice() async {
+        let device = FakeBeatDevice()
+        let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
+        let caps = DeviceCaps.parse([1, 0x0F, 8, 150])
+        let on = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: settings(.deviceHeartbeat, seconds: 7))
+        XCTAssertEqual(on, .confirmed(7))
+        XCTAssertEqual(device.seconds, 7)
+        let off = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: settings(.backgroundAudio))
+        XCTAssertEqual(off, .confirmed(0))
+        XCTAssertEqual(device.sent, [[0xB4, 7], [0xB4, 0]])
+        for frame in device.sent { XCTAssertNoThrow(try CardProtocol.validate(frame)) }
+    }
+
+    func testB4IsNeverSentToStockOrUnsupportedDevices() async {
+        let device = FakeBeatDevice()
+        let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
+        let stock = await cfg.apply(knowledge: .stock, caps: DeviceCaps.parse([1, 0x0F]), wanted: 5)
+        let unknown = await cfg.apply(knowledge: .unknown, caps: DeviceCaps.parse([1, 0x0F]), wanted: 0)
+        let noBit = await cfg.apply(knowledge: .lockCapable, caps: DeviceCaps.parse([1, 0x07]), wanted: 0)
+        let noCaps = await cfg.apply(knowledge: .lockCapable, caps: nil, wanted: 0)
+        XCTAssertEqual([stock, unknown, noBit, noCaps], [.skipped, .skipped, .skipped, .skipped])
+        XCTAssertTrue(device.sent.isEmpty)
+    }
+
+    func testRefusedOrSilentB4IsNotConfirmed() async {
+        let device = FakeBeatDevice()
+        let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
+        let caps = DeviceCaps.parse([1, 0x08])
+        device.refuse = true
+        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 5)
+        XCTAssertEqual(refused, .notConfirmed)
+        device.refuse = false; device.silent = true
+        let silent = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 5)
+        XCTAssertEqual(silent, .notConfirmed)
+    }
+
+    // MARK: reconcile on wake
+
+    func testWakeStartsAStopsAndIgnoresACallShorterThanTheInterval() {
+        var machine = CallRecordingMachine()
+        // a call is active when the app wakes: start
+        XCTAssertEqual(WakeReconcile.action(machine: &machine, enabled: true, released: false, activeCalls: 1, device: .idle), .start)
+        machine.started(serial: "S", filename: "20261201_140500.asr", at: Date())
+        // still on the call at the next wake: nothing
+        XCTAssertEqual(WakeReconcile.action(machine: &machine, enabled: true, released: false, activeCalls: 1, device: .recording), .none)
+        // the call ended before the wake: stop the recording the app started
+        XCTAssertEqual(WakeReconcile.action(machine: &machine, enabled: true, released: false, activeCalls: 0, device: .recording), .stop)
+        machine.finished()
+        // a call that began and ended between two beats is never seen: nothing starts for it
+        var other = CallRecordingMachine()
+        XCTAssertEqual(WakeReconcile.action(machine: &other, enabled: true, released: false, activeCalls: 0, device: .idle), .none)
+        // recording off: a ringing call does nothing
+        XCTAssertEqual(WakeReconcile.action(machine: &other, enabled: false, released: false, activeCalls: 1, device: .idle), .none)
+    }
+
+    // MARK: telemetry
+
+    func testTelemetryLineHasMethodWakeAndLatency() {
+        var t = CallTelemetry()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        t.callStarted(method: .deviceHeartbeat, at: start)
+        t.callStarted(method: .backgroundAudio, at: start.addingTimeInterval(1))   // a repeat is ignored
+        t.woke(at: start.addingTimeInterval(3.2))
+        t.woke(at: start.addingTimeInterval(9))                                      // only the first wake counts
+        let line = t.recordingStarted(at: start.addingTimeInterval(3.9))
+        XCTAssertNotNil(line)
+        XCTAssertTrue(line!.contains("method=deviceHeartbeat"), line!)
+        XCTAssertTrue(line!.contains("wake=+3.2s"), line!)
+        XCTAssertTrue(line!.contains("rec=+3.9s"), line!)
+        XCTAssertTrue(line!.contains("latency=3.9s"), line!)
+        XCTAssertNil(t.recordingStarted(at: start.addingTimeInterval(10)), "one line per call")
+        t.callEnded()
+        XCTAssertFalse(t.isOpen)
+        XCTAssertNil(t.recordingStarted(at: start), "nothing without a call")
+    }
+
+    func testBatterySamplingPolicy() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(BatterySamplePolicy.shouldSample(last: nil, now: now, foreground: false))
+        XCTAssertTrue(BatterySamplePolicy.shouldSample(last: now, now: now, foreground: true), "every foreground")
+        XCTAssertFalse(BatterySamplePolicy.shouldSample(last: now.addingTimeInterval(-3599), now: now, foreground: false))
+        XCTAssertTrue(BatterySamplePolicy.shouldSample(last: now.addingTimeInterval(-3600), now: now, foreground: false))
+        XCTAssertEqual(BatterySamplePolicy.line(method: .backgroundAudio, level: 0.874, charging: false),
+                       "Battery sample: method=backgroundAudio level=87% charging=no")
+        XCTAssertEqual(BatterySamplePolicy.line(method: .deviceHeartbeat, level: -1, charging: true),
+                       "Battery sample: method=deviceHeartbeat level=unknown charging=yes")
+    }
+
+    func testKeepAliveOnlyForTheAudioMethodAndCopy() {
+        var s = CallRecordingSettings()
+        s.enabled = true
+        XCTAssertTrue(s.keepAlive)
+        s.method = .deviceHeartbeat
+        XCTAssertFalse(s.keepAlive, "no silent audio for the heartbeat method")
+        XCTAssertTrue(s.backgroundServiceActive)
+        s.enabled = false
+        XCTAssertFalse(s.backgroundServiceActive)
+        XCTAssertEqual(Copy.Detection.needsFirmware, "Needs newer device firmware")
+        XCTAssertEqual(Copy.Detection.comingLater, "Coming later")
+        XCTAssertEqual(CallDetectionMethod.backgroundAudio.title, "Background audio")
+        XCTAssertEqual(CallDetectionMethod.deviceHeartbeat.title, "Device heartbeat")
+    }
+}
+
 final class CleanupPolicyTests: XCTestCase {
     private let recName = "20261201_140500.asr"
     private let sha = String(repeating: "ab", count: 32)
@@ -538,7 +722,7 @@ final class DangerousOpcodeTests: XCTestCase {
             [0x09], [0xFA], [0xFA, 0x00], [0xFA, 0xF0], [0xE9], [0xE9, 0x00], [0xE9, 0xAA], [0xE9, 0xFF],
             [0x1D], [0xF8], [0xF8, 0x00], [0xF8, 0x01, 0x01], [0xF8, 0x02, 0x01], [0xE6], [0xE6, 0x01], [0xE6, 0x03],
             [0xF6], [0xF6, 0x00], [0xF6, 0x03], [0x07], [0x07, 0x10], [0x0B], [0x0B, 0x00], [0x0B, 0x02], [0x0B, 0x01, 0x00],
-            [0x0F], [0x0F, 0x01, 0x01], [0xE4], [0xE4, 0x00], [0xE4, 0x01], [0xE4, 0x02], [0xEA], [0xEA, 0x01], [0xF7], [0xF7, 0x01],
+            [0x0F], [0x0F, 0x01, 0x01], [0xB4, 0x01], [0xB4, 0x02], [0xB4, 0x3D], [0xB4, 0xFF], [0xB5], [0xB5, 0x01], [0xE4], [0xE4, 0x00], [0xE4, 0x01], [0xE4, 0x02], [0xEA], [0xEA, 0x01], [0xF7], [0xF7, 0x01],
             [0xF3], [0xF3, 0x00], [0xF3, 0x01], [0xF0], [0xF0, 0x41], [0xF1], [0xF1, 0x41], [0xF9], [0xF9, 0x02], [0xFB], [0xFD], [0xFF], [0xFC],
             [0x06, 0x01, 0x41], [0x08], [0x08, 0x01]
         ]
@@ -561,7 +745,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "B4", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {

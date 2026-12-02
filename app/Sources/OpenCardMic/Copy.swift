@@ -53,6 +53,19 @@ enum Copy {
         static let tryAgain = "Try again"
     }
 
+    enum Detection {
+        static let row = "Detection"
+        static let audioTitle = "Background audio"
+        static let heartbeatTitle = "Device heartbeat"
+        static let ancsTitle = "Incoming-call alerts (ANCS)"
+        static let audioFooter = "Most reliable, uses the most battery."
+        static let heartbeatFooter = "Uses less battery, a call may start recording a few seconds late."
+        static let ancsFooter = "Uses the least battery."
+        static let needsFirmware = "Needs newer device firmware"
+        static let comingLater = "Coming later"
+        static let interval = "Interval"
+    }
+
     enum Haptics {
         static let toggle = "Vibrate on record start and stop"
         static let footer = "The device vibrates when recording starts or stops from the app."

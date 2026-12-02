@@ -99,6 +99,9 @@ final class SyncController: ObservableObject {
     /// A background check of the lock state (connect, A3, read) is running.
     @Published var probing = false
     @Published var hapticsEnabled = true
+    var telemetry = CallTelemetry()
+    var lastBatterySample: Date?
+    var lastWakeHandled = Date.distantPast
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
     @Published var linkProblem: String?
     var probeTask: Task<Void, Never>?
@@ -224,6 +227,11 @@ final class SyncController: ObservableObject {
         }
         s.onLockStatus = { [weak self] serial, status in
             self?.lockReported(serial: serial, status: status)
+        }
+        s.onHeartbeat = { [weak self] _ in self?.deviceWoke(heartbeat: true) }
+        s.onAnyUpdate = { [weak self] in self?.deviceWoke(heartbeat: false) }
+        s.onCapabilities = { [weak self] serial, firmware, bits in
+            self?.rememberCapabilities(serial, firmware: firmware, bits: bits)
         }
         s.onLockKnowledge = { [weak self] serial, k in
             self?.rememberLockKnowledge(serial, k)
@@ -391,6 +399,7 @@ final class SyncController: ObservableObject {
             }
         case .resume:
             recheckFirmwareOnForeground()
+            sampleBatteryIfDue(foreground: true)
             refreshBluetooth()
             cameraAccess = CameraAccess.current
             autoSyncNow()
@@ -1296,6 +1305,7 @@ final class SyncController: ObservableObject {
         s.targetSerial = card.serial
         s.lockKnowledge = lockKnowledge(card.serial)
         s.hapticsMask = Haptics.mask(enabled: hapticsEnabled)
+        configureDeviceFeatures(s, serial: card.serial)
         let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
         s.resetForNewOperation(keepLink: reuse)
         do {

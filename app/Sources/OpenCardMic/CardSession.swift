@@ -43,6 +43,14 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onDeviceInfo: (@MainActor (String?, DeviceInfo) -> Void)?
     /// One key per device: the store is chosen by `targetSerial` at unlock time.
     var keyStoreFor: (String) -> CardKeyStore = { KeychainCardKeyStore(serial: $0) }
+    /// Heartbeat interval to give a supporting device after every unlock (0 = off; nil: leave the device alone).
+    var heartbeatSeconds: UInt8?
+    /// Capabilities remembered for this device with the firmware version they were read on.
+    var cachedCaps: (firmware: String, bits: UInt8)?
+    var onCapabilities: (@MainActor (String?, String, UInt8) -> Void)?
+    /// A heartbeat frame arrived, and any characteristic update at all (each one wakes a suspended app).
+    var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
+    var onAnyUpdate: (@MainActor () -> Void)?
     /// The haptics mask to give a supporting device after every unlock (nil: leave the device alone).
     var hapticsMask: UInt8?
     /// Set by the controller from the device's record.
@@ -69,7 +77,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -446,6 +454,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .ready(let info):
             freshHandshakeInfo = (info, Date())
             await applyHaptics(version: info.version.flatMap { FirmwareVersion($0) })
+            await applyHeartbeat(firmware: info.version)
         case .locked(let outcome):
             switch outcome {
             case .needsPairing: throw CardLockFailure(status: .needsPairing)
@@ -627,6 +636,41 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             log("Haptics mask \(mask): \(Haptics.accepted(reply: reply, mask: mask) ? "accepted" : "not confirmed")")
         } catch {
             if !isCancellationError(error) { log("Haptics: B0 failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// B3, once per firmware version per device (silent firmware costs one short wait, then it is remembered).
+    private func capabilities(firmware: String?) async -> DeviceCaps? {
+        if let c = cachedCaps, let f = firmware, c.firmware == f {
+            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+        }
+        drain(CardProtocol.opCapability)
+        do {
+            try await send([CardProtocol.opCapability])
+            let reply = try await wait(CardProtocol.opCapability, timeout: LinkTimeouts.noReplyWait * 6)
+            let caps = DeviceCaps.parse(reply)
+            if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
+            return caps
+        } catch {
+            if !isCancellationError(error) { log("Capability query failed: \(error.localizedDescription)") }
+            return nil
+        }
+    }
+
+    /// Gives a lock-capable device that reports the heartbeat capability its B4 interval (0 switches it off). Never
+    /// sent to a stock device; failures are logged and ignored.
+    func applyHeartbeat(firmware: String?) async {
+        guard let wanted = heartbeatSeconds, isOpen, lockKnowledge == .lockCapable else { return }
+        let caps = await capabilities(firmware: firmware)
+        let configurator = HeartbeatConfigurator(exchange: { [self] frame, replyOp in
+            drain(replyOp)
+            try await send(frame)
+            return try await wait(replyOp, timeout: 3)
+        })
+        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, wanted: wanted) {
+        case .skipped: break
+        case .confirmed(let s): log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
+        case .notConfirmed: log("Heartbeat: B4 \(wanted) was not confirmed")
         }
     }
 
@@ -1013,6 +1057,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard isCurrent(peripheral) else { return }
+        onAnyUpdate?()
         if let error = error {
             log("Notification error: \(error.localizedDescription)")
             return
@@ -1034,6 +1079,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         let op = bytes[0]
         let payload = Array(bytes.dropFirst())
+        if op == HeartbeatProtocol.opHeartbeat {
+            if let hb = HeartbeatFrame.parse(payload) { onHeartbeat?(hb) }
+            return
+        }
         if op == CardProtocol.opStartRecord, !opWaiter(op).isPending {
             if let notice = CardProtocol.parseRecordingStoppedNotice(payload) {
                 log("<- device stopped recording \(notice.filename ?? "?")")

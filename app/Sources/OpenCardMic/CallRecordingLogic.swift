@@ -4,13 +4,20 @@ struct CallRecordingSettings: Equatable {
     var enabled = false
     var hours = RecordingLimit.defaultHours
     var notify = true
-    /// Automatic call recording and the background keep-alive are one setting: on means both, off means neither.
-    var keepAlive: Bool { return enabled }
+    var method: CallDetectionMethod = .backgroundAudio
+    var heartbeatSeconds = HeartbeatInterval.default
+
+    /// The silent-audio keep-alive runs only for the background-audio method; the heartbeat method needs none.
+    var keepAlive: Bool { return enabled && method == .backgroundAudio }
+    /// The app is kept reachable in the background by some method (used by the closed-app warning).
+    var backgroundServiceActive: Bool { return enabled && method != .ancs }
 
     var limitSec: Int { return RecordingLimit.seconds(hours: hours) }
 
     mutating func normalize() {
         hours = RecordingLimit.clampHours(hours)
+        heartbeatSeconds = HeartbeatInterval.clamp(heartbeatSeconds)
+        if !method.isSelectable { method = .backgroundAudio }
     }
 }
 

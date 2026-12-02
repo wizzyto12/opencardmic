@@ -1,0 +1,187 @@
+import Foundation
+
+/// How the app learns that a call started or ended while it is in the background.
+enum CallDetectionMethod: String, CaseIterable, Equatable {
+    /// The silent-audio keep-alive: the app never suspends. Most reliable, highest battery.
+    case backgroundAudio
+    /// The device sends a BLE notification every N seconds; iOS wakes the suspended app for it and the app reads the
+    /// current calls. No silent audio.
+    case deviceHeartbeat
+    /// Incoming-call alerts from iOS through ANCS. The firmware is not ready: shown, not selectable.
+    case ancs
+
+    var isSelectable: Bool { return self != .ancs }
+    var title: String {
+        switch self {
+        case .backgroundAudio: return Copy.Detection.audioTitle
+        case .deviceHeartbeat: return Copy.Detection.heartbeatTitle
+        case .ancs: return Copy.Detection.ancsTitle
+        }
+    }
+    var footer: String {
+        switch self {
+        case .backgroundAudio: return Copy.Detection.audioFooter
+        case .deviceHeartbeat: return Copy.Detection.heartbeatFooter
+        case .ancs: return Copy.Detection.ancsFooter
+        }
+    }
+}
+
+enum HeartbeatInterval {
+    static let range = 3...60
+    static let `default` = 5
+
+    static func clamp(_ seconds: Int) -> Int { return min(range.upperBound, max(range.lowerBound, seconds)) }
+    static func label(_ seconds: Int) -> String { return "Every \(clamp(seconds)) s" }
+}
+
+/// What the device reports in the B3 reply `ver caps maxVib maxLedDur`.
+struct DeviceCaps: Equatable {
+    var version: UInt8
+    var bits: UInt8
+    var maxVib: UInt8
+    var maxLedDur: UInt8
+
+    var haptics: Bool { return bits & 0x01 != 0 }
+    var vibrate: Bool { return bits & 0x02 != 0 }
+    var led: Bool { return bits & 0x04 != 0 }
+    var heartbeat: Bool { return bits & 0x08 != 0 }
+
+    /// Payload without the opcode.
+    static func parse(_ payload: [UInt8]?) -> DeviceCaps? {
+        guard let p = payload, p.count >= 2 else { return nil }
+        return DeviceCaps(version: p[0], bits: p[1], maxVib: p.count > 2 ? p[2] : 0, maxLedDur: p.count > 3 ? p[3] : 0)
+    }
+}
+
+/// The heartbeat notification `B5 seq rec_state battery` (payload without the opcode).
+struct HeartbeatFrame: Equatable {
+    var seq: UInt8
+    var recState: UInt8
+    var battery: UInt8
+
+    static func parse(_ payload: [UInt8]) -> HeartbeatFrame? {
+        guard payload.count >= 3 else { return nil }
+        return HeartbeatFrame(seq: payload[0], recState: payload[1], battery: payload[2])
+    }
+}
+
+enum HeartbeatProtocol {
+    static let opHeartbeat: UInt8 = 0xB5
+    static let opInterval: UInt8 = 0xB4
+    static func encodeSet(seconds: UInt8) -> [UInt8] { return [opInterval, seconds] }
+    static func encodeQuery() -> [UInt8] { return [opInterval] }
+
+    /// Reply `B4 secs status` (payload without the opcode); status 01 ok, 00 refused.
+    static func confirmed(reply: [UInt8]?, seconds: UInt8) -> Bool {
+        guard let r = reply, r.count >= 2 else { return false }
+        return r[0] == seconds && r[1] == 0x01
+    }
+}
+
+enum HeartbeatPolicy {
+    /// Seconds the device should beat: the interval when calls are recorded with the heartbeat method, otherwise 0
+    /// (off), so a device left on from an earlier setting is switched off again.
+    static func wantedSeconds(enabled: Bool, method: CallDetectionMethod, interval: Int) -> UInt8 {
+        guard enabled, method == .deviceHeartbeat else { return 0 }
+        return UInt8(HeartbeatInterval.clamp(interval))
+    }
+
+    /// Whether B4 may be sent at all: never to a device that isn't lock-capable, never to one that doesn't report
+    /// caps bit3 (heartbeat).
+    static func mayConfigure(knowledge: LockKnowledge, caps: DeviceCaps?) -> Bool {
+        return knowledge == .lockCapable && caps?.heartbeat == true
+    }
+
+    /// The row in Settings: offered only when the connected device reports the heartbeat capability.
+    static func isOffered(knowledge: LockKnowledge, capabilityBits: UInt8?) -> Bool {
+        return knowledge == .lockCapable && (capabilityBits ?? 0) & 0x08 != 0
+    }
+}
+
+/// Sends B4 and checks the answer. The exchange is injected so it can be tested without a device.
+struct HeartbeatConfigurator {
+    /// Frame and the opcode of the expected reply; returns the reply payload without the opcode, nil when silent.
+    var exchange: ([UInt8], UInt8) async throws -> [UInt8]?
+
+    enum Outcome: Equatable {
+        case skipped
+        case confirmed(UInt8)
+        case notConfirmed
+    }
+
+    func apply(knowledge: LockKnowledge, caps: DeviceCaps?, wanted: UInt8) async -> Outcome {
+        guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps) else { return .skipped }
+        let reply = try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)
+        return HeartbeatProtocol.confirmed(reply: reply ?? nil, seconds: wanted) ? .confirmed(wanted) : .notConfirmed
+    }
+}
+
+/// What a wake of the app (any characteristic update) has to do about calls. The call-recording machine decides; this
+/// only says whether the decision needs the device at all.
+enum WakeReconcile {
+    /// The active-call count came from CXCallObserver.calls just now. A call that began and ended between two wakes was
+    /// never seen: nothing is started for it and nothing is pending.
+    static func action(machine: inout CallRecordingMachine, enabled: Bool, released: Bool, activeCalls: Int,
+                       device: RecordState?) -> CallAction {
+        return machine.decide(enabled: enabled, released: released, activeCalls: activeCalls, device: device)
+    }
+}
+
+/// One compact log line per call, so the detection methods can be compared from the Logs.
+struct CallTelemetry {
+    private(set) var method: CallDetectionMethod = .backgroundAudio
+    private(set) var callStart: Date?
+    private(set) var firstWake: Date?
+    private(set) var recordingStart: Date?
+
+    var isOpen: Bool { return callStart != nil }
+
+    mutating func callStarted(method: CallDetectionMethod, at: Date) {
+        guard callStart == nil else { return }
+        self.method = method
+        callStart = at
+        firstWake = nil
+        recordingStart = nil
+    }
+
+    /// The first wake after the call began (a wake that merely repeats is ignored).
+    mutating func woke(at: Date) {
+        guard callStart != nil, firstWake == nil else { return }
+        firstWake = at
+    }
+
+    /// Returns the line once, when the recording has started for this call.
+    mutating func recordingStarted(at: Date) -> String? {
+        guard let start = callStart, recordingStart == nil else { return nil }
+        recordingStart = at
+        let clock = DateFormatter()
+        clock.dateFormat = "HH:mm:ss"
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        func secs(_ d: Date?) -> String { return d.map { String(format: "+%.1fs", max(0, $0.timeIntervalSince(start))) } ?? "none" }
+        return "Call telemetry: method=\(method.rawValue) start=\(clock.string(from: start)) wake=\(secs(firstWake)) "
+            + "rec=\(secs(at)) latency=\(String(format: "%.1fs", max(0, at.timeIntervalSince(start))))"
+    }
+
+    mutating func callEnded() {
+        callStart = nil
+        firstWake = nil
+        recordingStart = nil
+    }
+}
+
+enum BatterySamplePolicy {
+    static let interval: TimeInterval = 3600
+
+    /// Once on every foreground, and otherwise at most once an hour (checked on wakes and timer ticks).
+    static func shouldSample(last: Date?, now: Date, foreground: Bool) -> Bool {
+        if foreground { return true }
+        guard let last = last else { return true }
+        return now.timeIntervalSince(last) >= interval || now < last
+    }
+
+    static func line(method: CallDetectionMethod, level: Float, charging: Bool) -> String {
+        let percent = level < 0 ? "unknown" : "\(Int((level * 100).rounded()))%"
+        return "Battery sample: method=\(method.rawValue) level=\(percent) charging=\(charging ? "yes" : "no")"
+    }
+}

@@ -4,6 +4,7 @@ enum SettingsRoute: Hashable {
     case device(String)
     case logs
     case server
+    case detection
 }
 
 struct SettingsView: View {
@@ -39,6 +40,8 @@ struct SettingsView: View {
                 case .device(let serial):
                     DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() },
                                    openFirmware: { showFirmware = true })
+                case .detection:
+                    DetectionView(controller: controller)
                 case .server:
                     ServerDetailView(controller: controller, showSetup: $showSetup, onRemoved: { path.removeAll() })
                 case .logs:
@@ -110,6 +113,10 @@ struct SettingsView: View {
             Toggle("Record calls automatically", isOn: Binding(get: { controller.callSettings.enabled },
                                                                 set: { controller.setCallEnabled($0) }))
             if controller.callSettings.enabled {
+                NavigationLink(value: SettingsRoute.detection) {
+                    LabeledContent(Copy.Detection.row, value: controller.callSettings.method.title)
+                        .frame(minHeight: 44)
+                }
                 Picker("Safety limit", selection: Binding(get: { controller.callSettings.hours },
                                                           set: { controller.setCallHours($0) })) {
                     ForEach(RecordingLimit.minHours...RecordingLimit.maxHours, id: \.self) { h in
@@ -593,5 +600,72 @@ struct LogsView: View {
         }
         .onAppear { store.setVisible(true) }
         .onDisappear { store.setVisible(false) }
+    }
+}
+
+
+/// Choose how calls are detected while the app is in the background. One checkmark list; unavailable methods are shown
+/// but disabled, with the reason.
+struct DetectionView: View {
+    @ObservedObject var controller: SyncController
+
+    private func available(_ m: CallDetectionMethod) -> Bool {
+        switch m {
+        case .backgroundAudio: return true
+        case .deviceHeartbeat: return controller.heartbeatOffered
+        case .ancs: return false
+        }
+    }
+
+    private func reason(_ m: CallDetectionMethod) -> String? {
+        switch m {
+        case .backgroundAudio: return nil
+        case .deviceHeartbeat: return controller.heartbeatOffered ? nil : Copy.Detection.needsFirmware
+        case .ancs: return Copy.Detection.comingLater
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(CallDetectionMethod.allCases, id: \.self) { method in
+                    let selected = controller.callSettings.method == method
+                    Button {
+                        controller.setCallMethod(method)
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(method.title).foregroundColor(available(method) ? .primary : .secondary)
+                                Text(reason(method) ?? method.footer)
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer(minLength: 4)
+                            if selected {
+                                Image(systemName: "checkmark").foregroundColor(.blue).accessibilityHidden(true)
+                            }
+                        }
+                        .frame(minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!available(method))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            if controller.callSettings.method == .deviceHeartbeat {
+                Section {
+                    Stepper(value: Binding(get: { controller.callSettings.heartbeatSeconds },
+                                           set: { controller.setHeartbeatSeconds($0) }),
+                            in: HeartbeatInterval.range, step: 1) {
+                        LabeledContent(Copy.Detection.interval, value: HeartbeatInterval.label(controller.callSettings.heartbeatSeconds))
+                    }
+                    .frame(minHeight: 44)
+                }
+            }
+        }
+        .navigationTitle(Copy.Detection.row)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -27,6 +27,9 @@ extension SyncController {
         call.normalize()
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
+        if let raw = d.string(forKey: "call.method"), let m = CallDetectionMethod(rawValue: raw) { callSettings.method = m }
+        if d.object(forKey: "call.heartbeatSeconds") != nil { callSettings.heartbeatSeconds = d.integer(forKey: "call.heartbeatSeconds") }
+        callSettings.normalize()
         var c = CleanupSettings()
         c.enabled = d.bool(forKey: "cleanup.enabled")
         // "Wait until downloaded by a computer" no longer exists; drop the stored flag so it can never block cleanup.
@@ -52,11 +55,98 @@ extension SyncController {
         // The app-closed warning needs the permission as much as the start/end notices do.
         if value { Notifier.requestPermission() }
         refreshFeatures()
+        pushHeartbeat()
     }
 
     func setCallHours(_ value: Int) {
         callSettings.hours = RecordingLimit.clampHours(value)
         defaults.set(callSettings.hours, forKey: "call.hours")
+    }
+
+    // MARK: call detection method
+
+    func setCallMethod(_ method: CallDetectionMethod) {
+        guard method.isSelectable else { return }
+        if method == .deviceHeartbeat, !heartbeatOffered { return }
+        callSettings.method = method
+        defaults.set(method.rawValue, forKey: "call.method")
+        refreshFeatures()
+        pushHeartbeat()
+    }
+
+    func setHeartbeatSeconds(_ value: Int) {
+        callSettings.heartbeatSeconds = HeartbeatInterval.clamp(value)
+        defaults.set(callSettings.heartbeatSeconds, forKey: "call.heartbeatSeconds")
+        pushHeartbeat()
+    }
+
+    /// "Device heartbeat" is offered only when the connected device reported the capability.
+    var heartbeatOffered: Bool {
+        guard let serial = selectedSerial else { return false }
+        return HeartbeatPolicy.isOffered(knowledge: lockKnowledge(serial), capabilityBits: cardMeta[serial]?.capabilities)
+    }
+
+    var heartbeatWanted: UInt8 {
+        return HeartbeatPolicy.wantedSeconds(enabled: callSettings.enabled, method: callSettings.method,
+                                             interval: callSettings.heartbeatSeconds)
+    }
+
+    /// Hands the session what it needs to configure the device after every unlock.
+    func configureDeviceFeatures(_ s: CardSession, serial: String) {
+        s.heartbeatSeconds = heartbeatWanted
+        if let m = cardMeta[serial], let bits = m.capabilities, let f = m.capabilitiesFirmware {
+            s.cachedCaps = (f, bits)
+        } else {
+            s.cachedCaps = nil
+        }
+    }
+
+    func rememberCapabilities(_ serial: String?, firmware: String, bits: UInt8) {
+        guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }) else { return }
+        var m = cardMeta[serial] ?? CardMeta()
+        guard m.capabilities != bits || m.capabilitiesFirmware != firmware else { return }
+        m.capabilities = bits
+        m.capabilitiesFirmware = firmware
+        cardMeta[serial] = m
+        saveMeta()
+    }
+
+    /// The setting changed while connected: give the device its new interval now if the link is idle, otherwise at the
+    /// next unlock (every connection sends it).
+    func pushHeartbeat() {
+        let s = cachedSession
+        s?.heartbeatSeconds = heartbeatWanted
+        guard let s = s, s.isOpen, !accessLimited, let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        let firmware = selectedSerial.flatMap { cardMeta[$0]?.firmware }
+        Task { [weak self] in
+            await s.applyHeartbeat(firmware: firmware)
+            self?.deviceLease.release(token)
+        }
+    }
+
+    // MARK: wakes and telemetry
+
+    /// Any characteristic update wakes a suspended app. With the heartbeat method every wake reconciles the calls
+    /// CXCallObserver reports right now (one long-lived observer) and lets the call-recording logic start or stop.
+    func deviceWoke(heartbeat: Bool) {
+        guard callSettings.enabled else { return }
+        let now = Date()
+        telemetry.woke(at: now)
+        sampleBatteryIfDue(foreground: false)
+        guard callSettings.method == .deviceHeartbeat, now.timeIntervalSince(lastWakeHandled) >= 1 else { return }
+        lastWakeHandled = now
+        trackCalls()
+        evaluateCallSoon()
+    }
+
+    func sampleBatteryIfDue(foreground: Bool) {
+        let now = Date()
+        guard callSettings.enabled,
+              BatterySamplePolicy.shouldSample(last: lastBatterySample, now: now, foreground: foreground) else { return }
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        lastBatterySample = now
+        log(BatterySamplePolicy.line(method: callSettings.method, level: UIDevice.current.batteryLevel,
+                                     charging: UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full))
     }
 
     /// "Vibrate on record start and stop": stored here, pushed to the device after every unlock and, when the link is
@@ -106,6 +196,11 @@ extension SyncController {
     /// Feeds the counted calls to the tracker and keeps the app-started recording's call info current.
     func trackCalls() {
         let counted = callMonitor.countedCalls
+        if counted.isEmpty {
+            telemetry.callEnded()
+        } else {
+            telemetry.callStarted(method: callSettings.method, at: Date())
+        }
         let ended = callTracker.observe(counted, connectedSignal: callMonitor.connectedSeen, now: Date())
         if counted.isEmpty { callMonitor.clearConnectedSeen() }
         let before = callMachine.app?.call
@@ -281,6 +376,7 @@ extension SyncController {
         s.targetSerial = card.serial
         s.lockKnowledge = lockKnowledge(card.serial)
         s.hapticsMask = Haptics.mask(enabled: hapticsEnabled)
+        configureDeviceFeatures(s, serial: card.serial)
         s.allowPairing = allowPairing
         s.onPairProgress = onPairProgress
         defer {
@@ -424,6 +520,7 @@ extension SyncController {
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording started (limit \(settings.hours) h)")
+                    if let line = telemetry.recordingStarted(at: Date()) { log(line) }
                     if settings.notify { Notifier.post(title: CallNotice.startedTitle, body: CallNotice.startedBody) }
                 } else {
                     callMachine.startFailed()
@@ -687,7 +784,7 @@ extension SyncController {
     /// that is the case; a normal suspension never reaches this.
     func appWillTerminate() {
         guard AppClosedWarning.shouldPost(callRecordingEnabled: callSettings.enabled,
-                                          keepAliveRunning: silentAudio.isRunning, terminating: true) else { return }
+                                          keepAliveRunning: silentAudio.isRunning || callSettings.backgroundServiceActive, terminating: true) else { return }
         Notifier.postNow(id: AppClosedWarning.identifier, title: Copy.Calls.closedTitle, body: Copy.Calls.closedBody)
     }
 
