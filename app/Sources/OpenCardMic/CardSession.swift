@@ -49,7 +49,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opList, CardProtocol.opFetch,
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
-                                                CardProtocol.opDelete]
+                                                CardProtocol.opDelete, CardProtocol.opOtaPrepare]
     private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
 
@@ -110,9 +110,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     }
 
     /// Returns when the open link drops (or the task is cancelled).
-    func waitForLinkDrop() async {
+    func waitForLinkDrop(timeout: Double = 86_400) async {
         guard isOpen else { return }
-        _ = try? await dropWaiter.wait(tag: "drop", timeout: 86_400, onTimeout: { .success(()) }, start: {})
+        _ = try? await dropWaiter.wait(tag: "drop", timeout: timeout, onTimeout: { .success(()) }, start: {})
     }
 
     /// Resolves every pending wait of the current operation (Stop, teardown).
@@ -690,6 +690,100 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             try? fm.removeItem(at: part)
             throw error
         }
+    }
+
+    // MARK: firmware update (the only code that sends F6/E6 or writes to 6e400005; used by FirmwareInstaller)
+
+    enum OtaPrepareResult: Equatable {
+        case ready
+        case notReady(UInt8)
+        case noReply
+    }
+
+    /// `F6 <sel> <md5>`. The device deletes any staged file and answers `F6 01` when it can take the package.
+    func otaPrepare(target: OtaTarget, md5: [UInt8]) async throws -> OtaPrepareResult {
+        let frame = try CardProtocol.encodeOtaPrepare(target: target, md5: md5)
+        drain(CardProtocol.opOtaPrepare)
+        try await send(frame, scope: .firmware)
+        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 5) else { return .noReply }
+        switch FirmwareReply.parse(payload) {
+        case .ready: return .ready
+        case .notReady(let code): return .notReady(code)
+        default: return .notReady(payload.first ?? 0xFF)
+        }
+    }
+
+    /// Streams the package to 6e400005, strictly one write with response after the other, in chunks of
+    /// min(500, max write length). Any failure aborts; the device has no resume.
+    func otaSendFile(url: URL, size: Int, progress: @escaping @MainActor (Int) -> Void) async throws {
+        guard let p = peripheral, let ch = chars[CardProtocol.otaDataCharacteristic], ch.properties.contains(.write) else {
+            throw SyncFailure("This device can't be updated from the app")
+        }
+        let chunk = CardProtocol.otaChunkSize(maxWriteWithResponse: p.maximumWriteValueLength(for: .withResponse))
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let started = Date()
+        var sent = 0
+        var lastReport = Date.distantPast
+        log("Firmware transfer: \(size) B in chunks of \(chunk) B")
+        while sent < size {
+            try Task.checkCancellation()
+            guard let block = try handle.read(upToCount: 64 * 1024), !block.isEmpty else {
+                throw SyncFailure("The firmware file ended early")
+            }
+            var offset = 0
+            while offset < block.count {
+                try Task.checkCancellation()
+                if disconnected || p.state != .connected { throw SyncFailure("Connection to device lost") }
+                if let e = terminalError { throw e }
+                let piece = block.subdata(in: offset..<min(block.count, offset + chunk))
+                do {
+                    try await step("write:\(CardProtocol.otaDataCharacteristic)", "firmware write", timeout: 10) {
+                        p.writeValue(piece, for: ch, type: .withResponse)
+                    }
+                } catch {
+                    if isCancellationError(error) { throw error }
+                    if disconnected { throw SyncFailure("Connection to device lost") }
+                    throw error
+                }
+                offset += piece.count
+                sent += piece.count
+                if Date().timeIntervalSince(lastReport) >= 0.2 {
+                    lastReport = Date()
+                    progress(sent)
+                }
+            }
+        }
+        progress(sent)
+        let elapsed = max(0.001, Date().timeIntervalSince(started))
+        log("Firmware transfer done: \(sent) B in \(Int(elapsed * 1000)) ms (\(String(format: "%.1f", Double(sent) / 1024 / elapsed)) KiB/s)")
+    }
+
+    /// `F6 02`: true when the device's MD5 of the staged file matches (`F6 02`), false on `F6 03`.
+    func otaFinalize() async throws -> Bool {
+        drain(CardProtocol.opOtaPrepare)
+        try await send(CardProtocol.encodeOtaFinalize(), scope: .firmware)
+        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 60) else {
+            throw SyncFailure("No reply from the device")
+        }
+        switch FirmwareReply.parse(payload) {
+        case .verified: return true
+        case .mismatch: return false
+        default: throw SyncFailure("Unexpected reply from the device")
+        }
+    }
+
+    /// `E6 <sel>`: the device sends no reply, drops the link about half a second later and restarts to apply the
+    /// package. Returns once the link dropped, or after 10 s without a drop; either way the link is then cut.
+    func otaTrigger(target: OtaTarget) async throws {
+        do {
+            try await send(CardProtocol.encodeOtaTrigger(target: target), scope: .firmware)
+        } catch {
+            guard disconnected, !isCancellationError(error) else { throw error }
+            log("Link dropped while sending E6 (expected)")
+        }
+        await waitForLinkDrop(timeout: 10)
+        await disconnect()
     }
 
     // MARK: CBCentralManagerDelegate

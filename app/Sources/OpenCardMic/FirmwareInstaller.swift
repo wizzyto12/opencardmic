@@ -1,0 +1,116 @@
+import Foundation
+
+/// Installs one verified release on a connected device, one part at a time in manifest order:
+/// prepare (F6) -> stream the file -> finalize (F6 02) -> trigger (E6) -> reconnect -> confirm the version.
+/// Nothing here downloads or decides whether an update may start; the caller has done both.
+actor FirmwareInstaller {
+    struct Hooks {
+        let session: CardSession
+        let log: @MainActor (String) -> Void
+        let progress: @MainActor (FirmwareProgress) -> Void
+        let persist: @MainActor (FirmwarePhase) -> Void
+        let reconnect: @MainActor (Int) async throws -> DeviceInfo
+    }
+
+    static let reconnectWindow: TimeInterval = 120
+    static let reconnectPause: UInt64 = 3_000_000_000
+
+    private var running = false
+
+    func install(release: FirmwareRelease,
+                 files: [OtaTarget: URL],
+                 startVersion: FirmwareVersion,
+                 hooks: Hooks) async throws -> FirmwareVersion {
+        guard !running else { throw SyncFailure("An update is already running") }
+        running = true
+        defer { running = false }
+
+        let startedAt = Date()
+        func ms() -> Int { Int(Date().timeIntervalSince(startedAt) * 1000) }
+        func say(_ text: String) async { await hooks.log("Firmware [\(ms()) ms] \(text)") }
+
+        let total = release.totalBytes
+        var completed = 0
+        var confirmed = startVersion
+
+        await say("Installing \(release.id) (\(release.parts.count) part(s), \(total) B) over \(startVersion)")
+        for (index, part) in release.parts.enumerated() {
+            guard let url = files[part.target], let md5 = part.md5Bytes else {
+                throw SyncFailure("Download failed")
+            }
+            let isLast = index == release.parts.count - 1
+            let base = completed
+
+            var attempt = 0
+            while true {
+                attempt += 1
+                try Task.checkCancellation()
+                await hooks.progress(FirmwareProgress(phase: .installing,
+                                                      fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: 0, totalBytes: total),
+                                                      cancelable: true))
+                await hooks.persist(.installing)
+                await say("\(part.target.rawValue): prepare (attempt \(attempt))")
+                switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
+                case .ready:
+                    await say("\(part.target.rawValue): device ready")
+                case .notReady(let code):
+                    await say("\(part.target.rawValue): not ready, reply F6 \(String(format: "%02x", Int(code)))")
+                    throw SyncFailure("Device not ready")
+                case .noReply:
+                    await say("\(part.target.rawValue): no reply to prepare")
+                    throw SyncFailure("No reply from the device")
+                }
+
+                try await hooks.session.otaSendFile(url: url, size: part.size) { sent in
+                    hooks.progress(FirmwareProgress(phase: .installing,
+                                                    fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: sent, totalBytes: total),
+                                                    cancelable: true))
+                }
+                await hooks.progress(FirmwareProgress(phase: .installing,
+                                                      fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: part.size, totalBytes: total),
+                                                      cancelable: false))
+                await say("\(part.target.rawValue): sent, verifying")
+                let matches = try await hooks.session.otaFinalize()
+                await say("\(part.target.rawValue): device checksum \(matches ? "matches (F6 02)" : "mismatch (F6 03)")")
+                if matches { break }
+                if attempt >= 2 { throw SyncFailure("The device rejected the file") }
+            }
+
+            await hooks.persist(.restarting)
+            await hooks.progress(FirmwareProgress(phase: .restarting, fraction: 1, cancelable: false))
+            await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
+            try await hooks.session.otaTrigger(target: part.target)
+            await say("\(part.target.rawValue): link dropped, waiting for the device")
+
+            let info = try await reconnect(hooks: hooks, say: say)
+            completed += part.size
+            let reported = FirmwareVersion(info.version ?? "")
+            await say("\(part.target.rawValue): back, firmware \(info.version ?? "unknown")")
+            if let v = reported { confirmed = v }
+            if isLast {
+                guard reported == release.version else {
+                    throw SyncFailure("Still on \(reported.map { $0.description } ?? "an unknown version")")
+                }
+            }
+        }
+        await say("Done: \(confirmed)")
+        return confirmed
+    }
+
+    private func reconnect(hooks: Hooks, say: (String) async -> Void) async throws -> DeviceInfo {
+        let deadline = Date().addingTimeInterval(FirmwareInstaller.reconnectWindow)
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let info = try await hooks.reconnect(attempt)
+                await say("reconnected on attempt \(attempt)")
+                return info
+            } catch {
+                await say("reconnect attempt \(attempt) failed: \(error.localizedDescription)")
+                if Date() > deadline { throw SyncFailure("The device didn't come back") }
+                try await Task.sleep(nanoseconds: FirmwareInstaller.reconnectPause)
+            }
+        }
+    }
+}
