@@ -166,7 +166,7 @@ final class CardLockTests: XCTestCase {
         let r = try await CardUnlocker(transport: card, store: store).unlock(allowPairing: true)
         XCTAssertEqual(r, .unlocked(.notLocked))
         XCTAssertNil(store.key)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3])
     }
 
     func testLockedCardWithoutKeyDoesNotProbeWith0x24() async throws {
@@ -194,12 +194,12 @@ final class CardLockTests: XCTestCase {
         XCTAssertEqual(card.sent.filter { $0[0] == 0xA5 }.count, 1)
     }
 
-    func testNoBatteryAnswerIsALinkProblemNotALockProblem() async throws {
+    func testSilentCardIsHandedToTheOldHandshakeNotReportedAsLocked() async throws {
         struct Silent: CardLockTransport {
             func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? { nil }
         }
         let r = try await CardUnlocker(transport: Silent(), store: MemoryKeyStore()).unlock(allowPairing: true)
-        XCTAssertEqual(r, .noResponse)
+        XCTAssertEqual(r, .unlocked(.notLocked))
     }
 
     func testLockFailureTextIsNotATimeout() {

@@ -188,7 +188,10 @@ struct CardUnlocker {
            let d = CardLockDiagnostics.parse(a3) {
             lockedFlag = d.locked
         } else {
+            // Stock firmware ignores 0xA3. Hand the card straight back to the old handshake (bind, clock, 0x24)
+            // without sending anything else: a stock card with an unset clock answers nothing until it gets E5.
             log("A3 got no usable reply: treating the card as a plain card without a lock")
+            return .unlocked(.notLocked)
         }
         guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
             return .noResponse
