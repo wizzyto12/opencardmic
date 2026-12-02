@@ -3,6 +3,7 @@ import SwiftUI
 struct HomeView: View {
     @ObservedObject var controller: SyncController
     var openSetup: () -> Void
+    @State private var player = InlinePlayer()
 
     var body: some View {
         List {
@@ -11,6 +12,7 @@ struct HomeView: View {
             recordingsSection
         }
         .listStyle(.insetGrouped)
+        .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
     }
 
     @ViewBuilder
@@ -124,7 +126,7 @@ struct HomeView: View {
             let states = controller.rows.map { $0.state }
             Section {
                 ForEach(controller.rows) { row in
-                    RecordingRowView(row: row)
+                    RecordingRowView(row: row, player: player, config: controller.serverConfig)
                 }
             } header: {
                 RecordingsHeader(title: recordingsTitle,
@@ -380,6 +382,14 @@ struct DownloadProgressView: View {
 
 struct RecordingRowView: View {
     var row: RecordingRow
+    @ObservedObject var player: InlinePlayer
+    var config: ServerConfig?
+
+    private var playable: Bool {
+        return InlinePlaybackRules.isPlayable(state: row.state, name: row.name)
+    }
+
+    private var phase: RowPlayback { return player.state.phase(for: row.name) }
 
     private var title: String {
         if let date = row.date { return Fmt.rowDate(date) }
@@ -397,10 +407,7 @@ struct RecordingRowView: View {
 
     var body: some View {
         HStack(spacing: 13) {
-            Image(systemName: "waveform")
-                .frame(width: 25)
-                .foregroundColor(.primary)
-                .accessibilityHidden(true)
+            leadingIcon
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(.body.weight(.medium))
@@ -420,8 +427,72 @@ struct RecordingRowView: View {
                 .accessibilityHidden(true)
         }
         .frame(minHeight: 52)
+        .overlay(alignment: .bottom) { progressLine }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title), \(Fmt.spokenDuration(row.durationS)), \(Fmt.size(row.size)), \(HomeLogic.stateAccessibility(row.state))")
+        .accessibilityActions {
+            if playable {
+                Button(playActionName) { player.tap(row.name, config: config) }
+            }
+        }
+    }
+
+    private var playActionName: String {
+        switch phase {
+        case .idle, .paused: return "Play recording"
+        case .playing: return "Pause playback"
+        case .loading: return "Cancel loading"
+        case .failed: return "Retry playback"
+        }
+    }
+
+    @ViewBuilder
+    private var leadingIcon: some View {
+        if playable {
+            Button { player.tap(row.name, config: config) } label: {
+                playGlyph
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, -9.5)
+            .accessibilityHidden(true)
+        } else {
+            Image(systemName: "waveform")
+                .frame(width: 25)
+                .foregroundColor(.primary)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var playGlyph: some View {
+        switch phase {
+        case .idle, .paused:
+            Image(systemName: "play.fill").foregroundColor(.blue)
+        case .playing:
+            Image(systemName: "pause.fill").foregroundColor(.blue)
+        case .loading:
+            ProgressView()
+        case .failed:
+            Image(systemName: "arrow.clockwise").foregroundColor(.red)
+        }
+    }
+
+    @ViewBuilder
+    private var progressLine: some View {
+        let showing = phase == .playing || phase == .paused
+        if showing {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.secondary.opacity(0.25))
+                    Rectangle().fill(Color.blue)
+                        .frame(width: geo.size.width * CGFloat(player.state.fraction(for: row.name)))
+                }
+            }
+            .frame(height: 2)
+            .accessibilityHidden(true)
+        }
     }
 }
 
