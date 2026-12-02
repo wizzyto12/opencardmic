@@ -421,12 +421,9 @@ struct DeviceInfoView: View {
             }
             .frame(height: 6)
             .accessibilityHidden(true)
-            Text("As of \(Fmt.relative(snap.at))")
-                .font(.caption)
-                .foregroundColor(.secondary)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info)), as of \(Fmt.relative(snap.at))")
+        .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info))")
     }
 
     @ViewBuilder
@@ -522,8 +519,8 @@ struct DeviceInfoView: View {
                 }
                 if let battery = meta?.battery {
                     LabeledContent("Battery") {
-                        Text("\(battery)% last seen")
-                            .accessibilityLabel("Battery at last connection: \(battery) percent")
+                        Text("\(battery)%")
+                            .accessibilityLabel("Battery \(battery) percent")
                     }
                 }
             }

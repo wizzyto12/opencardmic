@@ -22,14 +22,14 @@ final class RecordingsHomeLogicTests: XCTestCase {
     func testServerRefreshNotesAndFreshnessDescribeSavedSnapshot() {
         let cases: [(ServerListStatus, ServerListNote?, ServerListFreshness)] = [
             (ServerListStatus(loadingFirst: true, fetchedAt: checkedAt, hasCache: true),
-             ServerListNote(text: "Server list last updated just now.", retry: false), .savedAt(checkedAt)),
+             nil, .savedAt(checkedAt)),
             (ServerListStatus(lastRefreshFailed: true, fetchedAt: checkedAt, hasCache: true),
-             ServerListNote(text: "Couldn't refresh server recordings. Last updated just now.", retry: true),
+             ServerListNote(text: "Couldn't refresh server recordings.", retry: true),
              .savedAt(checkedAt)),
             (ServerListStatus(loadingFirst: true, hasCache: true),
              ServerListNote(text: "Showing saved server recordings.", retry: false), .saved),
             (ServerListStatus(lastRefreshFailed: true, hasCache: true),
-             ServerListNote(text: "Couldn't refresh server recordings. Showing saved recordings.", retry: true), .saved),
+             ServerListNote(text: "Couldn't refresh server recordings.", retry: true), .saved),
             (ServerListStatus(fetchedAt: checkedAt, hasCache: true), nil, .current),
             (ServerListStatus(lastRefreshFailed: true), nil, .current)
         ]
@@ -100,7 +100,7 @@ final class RecordingsHomeLogicTests: XCTestCase {
         XCTAssertEqual(label(recording, phase: .paused, fraction: 0.5,
                              deviceCheckedAt: checkedAt, freshness: .savedAt(checkedAt)),
                        "November 20, 2026 at 14:05. Duration: 2 minutes. Size: 6.1 megabytes. " +
-                       "On device at last check, just now. On iPhone. On server. Server list last updated just now. " +
+                       "On device. On iPhone. On server. " +
                        "Uploading to server. Paused, 1 minute of 2 minutes. Transfer error: HTTP 500.")
     }
 
@@ -110,7 +110,7 @@ final class RecordingsHomeLogicTests: XCTestCase {
         XCTAssertEqual(label(row(phone: true)),
                        metadata + "On iPhone, waiting to upload. Playback unavailable.")
         XCTAssertEqual(label(row(device: true, transfer: .queuedDownload)),
-                       metadata + "On device at last check. Waiting to download from device this sync. Playback unavailable.")
+                       metadata + "On device. Waiting to download from device this sync. Playback unavailable.")
         XCTAssertEqual(label(row(transfer: .downloading(0.429)), phase: .playing),
                        metadata + "Location not confirmed. Downloading from device, 42 percent. Playback unavailable.")
     }

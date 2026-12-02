@@ -477,7 +477,7 @@ struct HeroView: View {
             Label("\(battery)%", systemImage: charging ? "battery.100.bolt" : "battery.100")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
-                .accessibilityLabel("Battery at last connection: \(battery) percent")
+                .accessibilityLabel("Battery \(battery) percent")
         }
     }
 
@@ -487,7 +487,7 @@ struct HeroView: View {
             Label(Fmt.storageCompact(snap.info), systemImage: "externaldrive")
                 .font(.subheadline)
                 .foregroundColor(snap.info.isLow ? .orange : .secondary)
-                .accessibilityLabel("Device storage at last connection: \(Fmt.storageFreeText(snap.info))")
+                .accessibilityLabel("Device storage: \(Fmt.storageFreeText(snap.info))")
         }
     }
 
@@ -574,7 +574,7 @@ struct HeroView: View {
 
     private func lastSyncText(_ date: Date, now: Date) -> String {
         let relative = Fmt.relative(date, now: now)
-        return controller.lastSyncOK ? "Last synced \(relative)" : "Last attempt \(relative)"
+        return controller.lastSyncOK ? "Synced \(relative)" : "Sync failed \(relative)"
     }
 }
 

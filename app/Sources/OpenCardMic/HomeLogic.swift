@@ -311,16 +311,11 @@ extension HomeLogic {
     static func serverListNote(_ s: ServerListStatus, configured: Bool, now: Date) -> ServerListNote? {
         guard configured, s.hasCache else { return nil }
         if s.lastRefreshFailed {
-            if let at = s.fetchedAt {
-                return ServerListNote(text: "Couldn't refresh server recordings. Last updated \(Fmt.relative(at, now: now)).", retry: true)
-            }
-            return ServerListNote(text: "Couldn't refresh server recordings. Showing saved recordings.", retry: true)
+            return ServerListNote(text: "Couldn't refresh server recordings.", retry: true)
         }
         if s.loadingFirst {
-            if let at = s.fetchedAt {
-                return ServerListNote(text: "Server list last updated \(Fmt.relative(at, now: now)).", retry: false)
-            }
-            return ServerListNote(text: "Showing saved server recordings.", retry: false)
+            // No "last updated" note any more: only the saved-list hint when no refresh has ever finished.
+            return s.fetchedAt == nil ? ServerListNote(text: "Showing saved server recordings.", retry: false) : nil
         }
         return nil
     }
@@ -359,7 +354,7 @@ extension HomeLogic {
         }
     }
 
-    static let legendAccessibility = "Locations: Device, iPhone, Server. Icons show confirmed copies. Device copies reflect the last check."
+    static let legendAccessibility = "Locations: Device, iPhone, Server."
 
     static func recordingAccessibility(row: UnifiedRow,
                                        playback: RowPlayback,
@@ -374,11 +369,7 @@ extension HomeLogic {
         parts.append("Size: \(Fmt.spokenSize(row.size)).")
 
         if row.onDevice {
-            if let at = deviceCheckedAt {
-                parts.append("On device at last check, \(Fmt.relative(at, now: now)).")
-            } else {
-                parts.append("On device at last check.")
-            }
+            parts.append("On device.")
         }
         if row.onPhone {
             switch row.transfer {
@@ -389,7 +380,7 @@ extension HomeLogic {
         if row.onServer {
             switch freshness {
             case .current: parts.append("On server.")
-            case .savedAt(let at): parts.append("On server. Server list last updated \(Fmt.relative(at, now: now)).")
+            case .savedAt: parts.append("On server.")
             case .saved: parts.append("On server. Showing saved server recordings.")
             }
         }

@@ -64,7 +64,7 @@ struct LimitedHomeView: View {
                     Label("\(battery)%", systemImage: charging ? "battery.100.bolt" : "battery.100")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
-                        .accessibilityLabel("Battery at last connection: \(battery) percent")
+                        .accessibilityLabel("Battery \(battery) percent")
                 }
             }
             Spacer(minLength: 0)
