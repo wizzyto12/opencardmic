@@ -108,15 +108,16 @@ enum CardProtocol {
 
     // This client only READS from the card. Several opcodes are destructive or
     // irreversible: 05 (delete a recording), 06 (rename), 01/02 (start/stop recording),
-    // 09 (reboot), 0B 00 (unbind), E9 (factory reset / wipe files) and E6/F6 (firmware
-    // OTA, can brick the card). Everything that is not explicitly listed below throws
-    // ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to
-    // characteristic 6e400003, and nothing in the app writes to any other characteristic.
+    // 09 (reboot), 0B 00 (unbind) and E9 (factory reset / wipe files). Everything that is not explicitly listed
+    // below throws ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to characteristic
+    // 6e400003. The only other write is the firmware installer's file data to 6e400005, through its own CardSession API.
     //
     // Allowlist: 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
-    // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. Everything else stays forbidden.
+    // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
+    // allowed only with scope `.firmware`, used by the installer API in CardSession alone: F6 <00|01|04> <16 MD5 bytes>,
+    // F6 02 and E6 <01|02|03>. Everything else stays forbidden.
     @discardableResult
     static func validate(_ frame: [UInt8], scope: CommandScope = .read) throws -> [UInt8] {
         guard let op = frame.first else {
@@ -145,6 +146,11 @@ enum CardProtocol {
             ok = scope == .recording && payload == [0x00, 0x00]
         case opRecordControl:
             ok = scope == .recording && payload == [0x00]
+        case opOtaPrepare:
+            ok = scope == .firmware
+                && ((payload.count == 17 && [0x00, 0x01, 0x04].contains(payload[0])) || payload == [0x02])
+        case opOtaTrigger:
+            ok = scope == .firmware && payload.count == 1 && [0x01, 0x02, 0x03].contains(payload[0])
         case opDelete:
             ok = scope == .cleanup && payload.count >= 2 && Int(payload[0]) == payload.count - 1
                 && RecordingFilename.isValid(String(decoding: payload.dropFirst(), as: UTF8.self))

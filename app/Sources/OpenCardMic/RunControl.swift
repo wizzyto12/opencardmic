@@ -11,6 +11,7 @@ enum StopReason: Equatable {
     case background
     case release
     case preemptedByCall
+    case firmware
 }
 
 enum AppPhase: Equatable {

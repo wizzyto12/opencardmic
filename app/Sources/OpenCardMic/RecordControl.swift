@@ -53,11 +53,12 @@ enum RecordingLimit {
     }
 }
 
-/// Which feature is sending: opcodes 01/02 are allowed only for `.recording`, opcode 05 only for `.cleanup`.
+/// Which feature is sending: opcodes 01/02 are allowed only for `.recording`, opcode 05 only for `.cleanup`, F6/E6 only for `.firmware`.
 enum CommandScope: Equatable {
     case read
     case recording
     case cleanup
+    case firmware
 }
 
 extension CardProtocol {
