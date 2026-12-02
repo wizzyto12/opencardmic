@@ -99,6 +99,11 @@ extension SyncController {
             log("Pairing unavailable: needs an idle app and a device that isn't released")
             return
         }
+        guard let token = deviceLease.tryAcquire(.pair) else {
+            log("Pairing unavailable: the device link is in use")
+            return
+        }
+        pairLease = token
         let ctx = context ?? (awaitingFirmwarePairing ? .firmwareInstalled : .normal)
         pairingContext = ctx
         pairToken += 1
@@ -117,30 +122,26 @@ extension SyncController {
             do {
                 try Task.checkCancellation()
                 if s.isOpen { await s.disconnect() }
-                s.allowPairing = true
-                s.onPairProgress = { [weak self] n in
+                // Pairing is a parameter of this one connection, never state left on a session that may be replaced.
+                try await self.openLink(card, connectTimeout: 20, scan: false, allowPairing: true, onPairProgress: { [weak self] n in
                     guard let self = self, token == self.pairToken else { return }
                     self.pairingPhase = PairingFlow.phase(forPresses: n)
-                }
-                try await self.openLink(card, connectTimeout: 20, scan: false)
+                })
                 guard token == self.pairToken else { return }
                 self.log("Device paired")
                 await self.afterPairing(card: card, context: ctx)
                 if !self.persistentWanted { await s.disconnect() }
             } catch {
-                s.allowPairing = false
-                s.onPairProgress = nil
                 guard token == self.pairToken, !isCancellationError(error) else { return }
                 failure = (error as? CardLockFailure)?.status
                 failed = true
                 self.log("Pairing failed: \(error.localizedDescription)")
                 await s.disconnect()
             }
-            s.allowPairing = false
-            s.onPairProgress = nil
             guard token == self.pairToken else { return }
             self.pairBusy = false
             self.pairTask = nil
+            self.releasePairLease()
             if failed {
                 self.pairingPhase = PairingFlow.phase(afterFailure: failure)
             } else if ctx == .normal {
@@ -148,9 +149,11 @@ extension SyncController {
             } else {
                 self.pairingPresented = false
                 self.pairingPhase = .intro
+                // A multi-part release restarted between parts: continue with the parts that were never triggered.
+                if let p = self.pendingInstall, p.hasPartsLeft { self.startFirmwareUpdate(resume: p) }
             }
             self.startPersistentLoop()
-            if self.cardLock == .unlocked { self.autoSyncNow() }
+            if !self.cardLock.isLocked { self.autoSyncNow() }
         }
     }
 
@@ -167,6 +170,11 @@ extension SyncController {
         }
     }
 
+    func releasePairLease() {
+        deviceLease.release(pairLease)
+        pairLease = nil
+    }
+
     /// Cancels a running attempt through the supported path: pending waits fail, the link is cut, and nothing the
     /// cancelled work still reports is applied.
     func cancelPairing() {
@@ -178,6 +186,7 @@ extension SyncController {
         s?.allowPairing = false
         s?.onPairProgress = nil
         pairBusy = false
+        releasePairLease()
         pairingPhase = .intro
         log("Pairing cancelled")
         Task { [weak self] in

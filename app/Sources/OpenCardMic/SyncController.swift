@@ -38,14 +38,15 @@ final class SyncController: ObservableObject {
     @Published private(set) var pairedCards: [PairedCard]
     @Published private(set) var selectedSerial: String? {
         didSet {
-            updateFirmwareStatus()
-            scheduleListRebuild()
             if oldValue != selectedSerial {
-                // The lock belongs to the device that reported it; another device starts unlocked until it says otherwise.
+                // The lock belongs to the device that reported it: another device starts unknown (and is probed),
+                // before the status and the lists are recomputed, because the status depends on the lock.
                 if pairBusy { cancelPairing() }
                 pairingPresented = false
-                cardLock = .unlocked
+                cardLock = .unknown
             }
+            updateFirmwareStatus()
+            scheduleListRebuild()
         }
     }
     @Published var cardMeta: [String: CardMeta]
@@ -78,7 +79,6 @@ final class SyncController: ObservableObject {
     let firmwareInstaller = FirmwareInstaller()
     var firmwareTask: Task<Void, Never>?
     var firmwareCheckTask: Task<Void, Never>?
-    var firmwareRefreshing = false
     var firmwareScreenOpen = false
 
     let logStore = LogStore()
@@ -88,10 +88,12 @@ final class SyncController: ObservableObject {
     @Published var cleanup = CleanupSettings()
     @Published var diagnosticBusy = false
     /// Result of the last unlock step. `.unlocked` until a connection proves otherwise.
-    @Published var cardLock: CardLockStatus = .unlocked {
+    @Published var cardLock: CardLockStatus = .unknown {
         didSet { cardLockChanged(from: oldValue) }
     }
     @Published var pairBusy = false
+    /// A background check of the lock state (connect, A3, read) is running.
+    @Published var probing = false
     /// The pairing sheet, its content and what it was opened for.
     @Published var pairingPresented = false
     @Published var pairingPhase: PairingPhase = .intro
@@ -108,6 +110,11 @@ final class SyncController: ObservableObject {
     var persistentSeq = 0
     let callMonitor = CallMonitor()
     let silentAudio = SilentAudioKeeper()
+
+    /// Exclusive access to the device link; see `DeviceLease`.
+    let deviceLease = DeviceLease()
+    var syncLease: DeviceLease.Token?
+    var pairLease: DeviceLease.Token?
 
     var running: Bool { return runMode != nil }
     var canStop: Bool { return runMode != nil && stopState != .stopping }
@@ -210,6 +217,9 @@ final class SyncController: ObservableObject {
         s.onLockStatus = { [weak self] serial, status in
             self?.lockReported(serial: serial, status: status)
         }
+        s.onLockCapable = { [weak self] serial in
+            self?.markLockCapable(serial)
+        }
         s.onDeviceInfo = { [weak self] serial, info in
             self?.deviceInfoRead(serial: serial, info: info)
         }
@@ -272,6 +282,9 @@ final class SyncController: ObservableObject {
         self.storage = StorageWorker(baseDir: docs.appendingPathComponent("pending", isDirectory: true))
         self.receipts = ReceiptStore(entries: d.stringArray(forKey: "receipts.v1") ?? [])
 
+        // Keys became per device: the single old key moves to the selected device once.
+        LockKeyMigration.migrate(store: KeychainSecrets(), selectedSerial: selectedSerial)
+        for key in d.dictionaryRepresentation().keys where key.hasPrefix("firmware.checked.") { d.removeObject(forKey: key) }
         d.removeObject(forKey: "serverURL")
         d.removeObject(forKey: "cardUUID")
         migrateLegacyReceipts(config: config)
@@ -304,6 +317,7 @@ final class SyncController: ObservableObject {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
             self?.refreshFeatures()
+            self?.probeLockIfNeeded()
         }
     }
 
@@ -363,6 +377,7 @@ final class SyncController: ObservableObject {
             cameraAccess = CameraAccess.current
             autoSyncNow()
             refreshFeatures()
+            probeLockIfNeeded()
             refreshServerList()
         case .none:
             break
@@ -411,7 +426,7 @@ final class SyncController: ObservableObject {
     }
 
     func autoSyncNow() {
-        guard autoSync, appPhase != .background, callMachine.app == nil, cardLock == .unlocked, !pairBusy else { return }
+        guard autoSync, appPhase != .background, callMachine.app == nil, !cardLock.isLocked, !pairBusy else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
             && !FirmwarePolicy.syncPaused(firmwareStatus) {
             syncNow()
@@ -551,10 +566,15 @@ final class SyncController: ObservableObject {
                 result = .unreachable
             }
         } catch {
-            if token == serverCheckToken, serverStatus == .checking {
-                serverStatus = previous == .checking ? .unreachable : previous
+            if isCancellationError(error) {
+                if token == serverCheckToken, serverStatus == .checking {
+                    serverStatus = previous == .checking ? .unreachable : previous
+                }
+                throw CancellationError()
             }
-            throw CancellationError()
+            // A real network error is a result, not an interruption: the run goes on with the server unreachable.
+            result = .unreachable
+            log("Server check failed: \(error.localizedDescription)")
         }
         if token == serverCheckToken && serverConfig == cfg {
             serverStatus = result
@@ -624,6 +644,7 @@ final class SyncController: ObservableObject {
         }
         if bluetooth == .ready && previous != .ready {
             refreshFeatures()
+            probeLockIfNeeded()
         }
         if bluetooth == .ready && (previous == .off || previous == .denied) && !pairedCards.isEmpty {
             autoSyncNow()
@@ -815,6 +836,7 @@ final class SyncController: ObservableObject {
         savePaired()
         refreshFeatures()
         autoSyncNow()
+        probeLockIfNeeded()
         return true
     }
 
@@ -828,6 +850,7 @@ final class SyncController: ObservableObject {
     func forgetCard(_ serial: String) -> Bool {
         guard canForget(serial), pairedCards.contains(where: { $0.serial == serial }) else { return false }
         pairedCards.removeAll { $0.serial == serial }
+        KeychainCardKeyStore(serial: serial).deleteKey()
         cardMeta[serial] = nil
         deviceListings[serial] = nil
         if releasedSerials.contains(serial) {
@@ -1077,10 +1100,14 @@ final class SyncController: ObservableObject {
 
     // MARK: sync entry points
 
+    /// The single answer to "may a sync start now": the Sync button and `syncNow` both read it.
+    var canSync: Bool {
+        return control.canStart && !firmwareBusy && !FirmwarePolicy.syncPaused(firmwareStatus) && addTask == nil
+            && addPhase == nil && !accessLimited && !pairBusy && selectedCard != nil && !selectedReleased
+    }
+
     func syncNow() {
-        guard control.canStart, !firmwareBusy, !FirmwarePolicy.syncPaused(firmwareStatus), addTask == nil, addPhase == nil,
-              !accessLimited, !pairBusy,
-              let card = selectedCard, !releasedSerials.contains(card.serial) else { return }
+        guard canSync else { return }
         startRun(.sync)
     }
 
@@ -1092,6 +1119,13 @@ final class SyncController: ObservableObject {
     func startRun(_ mode: RunMode) {
         if firmwareBusy { return }
         if mode == .sync && (FirmwarePolicy.syncPaused(firmwareStatus) || accessLimited || pairBusy) { return }
+        if mode == .sync {
+            // A sync can be preempted by a call or a firmware update; its lease is released when the run ends.
+            guard let token = deviceLease.tryAcquire(.sync, onPreempt: { [weak self] by in
+                self?.requestStop(by == .firmware ? .firmware : .preemptedByCall)
+            }) else { return }
+            syncLease = token
+        }
         let gen = control.begin()
         runMode = mode
         stopState = control.stopState
@@ -1212,6 +1246,8 @@ final class SyncController: ObservableObject {
             lastSyncText = summary.text
             status = summary.ok ? "Done" : summary.text
         }
+        deviceLease.release(syncLease)
+        syncLease = nil
         control.finish()
         stopState = control.stopState
         runMode = nil
@@ -1235,6 +1271,7 @@ final class SyncController: ObservableObject {
         }
         let s = session
         s.targetSerial = card.serial
+        s.lockCapable = cardMeta[card.serial]?.lockCapable == true
         let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
         s.resetForNewOperation(keepLink: reuse)
         do {

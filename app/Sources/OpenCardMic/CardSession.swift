@@ -41,7 +41,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onLockStatus: (@MainActor (String?, CardLockStatus) -> Void)?
     /// Every successful read of opcode 24, including the handshake's: the single ingest point for device state.
     var onDeviceInfo: (@MainActor (String?, DeviceInfo) -> Void)?
-    var keyStore: CardKeyStore = KeychainCardKeyStore()
+    /// One key per device: the store is chosen by `targetSerial` at unlock time.
+    var keyStoreFor: (String) -> CardKeyStore = { KeychainCardKeyStore(serial: $0) }
+    /// Set by the controller from the device's record: it has answered A3 before.
+    var lockCapable = false
+    var onLockCapable: (@MainActor (String?) -> Void)?
     var onRestore: (@MainActor () -> Void)?
     var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
     var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
@@ -458,7 +462,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private func runUnlock() async throws -> UnlockOutcome {
         let pairing = allowPairing
         allowPairing = false
-        var unlocker = CardUnlocker(transport: self, store: keyStore)
+        var unlocker = CardUnlocker(transport: self, store: keyStoreFor(targetSerial ?? "unknown"))
+        unlocker.lockCapable = lockCapable
+        unlocker.onLockCapable = { [weak self] in
+            guard let me = self else { return }
+            me.lockCapable = true
+            me.onLockCapable?(me.targetSerial)
+        }
         unlocker.log = { [weak self] in self?.log($0) }
         let report = onPairProgress
         let outcome = try await unlocker.unlock(pairing: pairing, progress: { n in

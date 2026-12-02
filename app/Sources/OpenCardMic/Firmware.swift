@@ -249,7 +249,7 @@ enum FirmwarePolicy {
 /// apply trigger until a fresh read has resolved the pending install.
 enum FirmwareVersionTrust {
     static func trusted(cached: FirmwareVersion?, lock: CardLockStatus, pending: PendingInstall?, serial: String) -> FirmwareVersion? {
-        if lock != .unlocked { return nil }
+        if lock.isLocked { return nil }
         if let p = pending, p.serial == serial, p.phase == .restarting, !p.reported { return nil }
         return cached
     }
@@ -309,9 +309,15 @@ struct PendingInstall: Codable, Equatable {
     var startedAt: Date
     var restartedAt: Date?
     var reported: Bool
+    /// Parts whose apply trigger was sent, and the parts in the release. A multi-part release restarts between parts;
+    /// while `doneParts < totalParts` the device is expected to be on an intermediate version, not on `toVersion`.
+    var doneParts: Int
+    var totalParts: Int
+
+    var hasPartsLeft: Bool { return phase == .restarting && doneParts < totalParts }
 
     init(releaseId: String, toVersion: FirmwareVersion, serial: String, phase: FirmwarePhase,
-         startedAt: Date, restartedAt: Date? = nil, reported: Bool = false) {
+         startedAt: Date, restartedAt: Date? = nil, reported: Bool = false, doneParts: Int? = nil, totalParts: Int = 1) {
         self.releaseId = releaseId
         self.toVersion = toVersion
         self.serial = serial
@@ -319,6 +325,8 @@ struct PendingInstall: Codable, Equatable {
         self.startedAt = startedAt
         self.restartedAt = restartedAt
         self.reported = reported
+        self.totalParts = totalParts
+        self.doneParts = doneParts ?? (phase == .restarting ? totalParts : 0)
     }
 
     init(from decoder: Decoder) throws {
@@ -330,6 +338,8 @@ struct PendingInstall: Codable, Equatable {
         startedAt = try c.decode(Date.self, forKey: .startedAt)
         restartedAt = try c.decodeIfPresent(Date.self, forKey: .restartedAt)
         reported = try c.decodeIfPresent(Bool.self, forKey: .reported) ?? false
+        totalParts = try c.decodeIfPresent(Int.self, forKey: .totalParts) ?? 1
+        doneParts = try c.decodeIfPresent(Int.self, forKey: .doneParts) ?? (phase == .restarting ? totalParts : 0)
     }
 }
 
@@ -349,6 +359,8 @@ enum PendingInstallResolver {
         guard p.serial == serial, let v = deviceVersion else { return nil }
         if v == p.toVersion { return .updated(v) }
         if now.timeIntervalSince(p.startedAt) > staleAfter { return .discard }
+        // Between the parts of a multi-part release the device is expected to be on an intermediate version.
+        if p.hasPartsLeft { return nil }
         switch p.phase {
         case .downloading:
             return .discard

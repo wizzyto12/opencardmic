@@ -132,7 +132,7 @@ extension SyncController {
         device.isBatteryMonitoringEnabled = true
         let level = device.batteryLevel
         let charging = device.batteryState == .charging || device.batteryState == .full
-        return FirmwarePhoneState(callActive: callMonitor.activeConnectedCount > 0,
+        return FirmwarePhoneState(callActive: callMonitor.activeCallCount > 0,
                                   battery: level < 0 ? nil : Int((level * 100).rounded()),
                                   charging: charging)
     }
@@ -189,13 +189,13 @@ extension SyncController {
 
     /// Reads the device so the Update screen can show what blocks the update. Keeps the link open while the screen is up.
     func refreshFirmwareSnapshot(maxAge: TimeInterval) async {
-        guard !firmwareBusy, !firmwareRefreshing, !control.running, addTask == nil, addPhase == nil,
+        guard !firmwareBusy, !control.running, addTask == nil, addPhase == nil,
               !accessLimited, !pairBusy,
               let card = selectedCard, !selectedReleased else { return }
         if let at = firmwareModel.snapshot?.at, firmwareModel.snapshot?.serial == card.serial,
            Date().timeIntervalSince(at) < maxAge { return }
-        firmwareRefreshing = true
-        defer { firmwareRefreshing = false }
+        guard let leaseToken = deviceLease.tryAcquire(.snapshot) else { return }
+        defer { deviceLease.release(leaseToken) }
         await pausePersistentLoop()
         do {
             let s = session
@@ -224,19 +224,32 @@ extension SyncController {
 
     // MARK: install
 
-    func startFirmwareUpdate() {
+    /// Starts the install, or with `resume` continues a multi-part release after the device restarted into pairing:
+    /// the parts whose apply trigger was already sent are skipped.
+    func startFirmwareUpdate(resume pending: PendingInstall? = nil) {
         guard !firmwareBusy, !accessLimited, !pairBusy, let card = selectedCard, !selectedReleased,
-              let release = firmwareStatus.release, let cfg = serverConfig else { return }
-        switch firmwareModel.state {
-        case .running, .done, .pairing, .verifying: return
-        case .ready, .failed: break
+              let cfg = serverConfig else { return }
+        let release: FirmwareRelease
+        var startPart = 0
+        if let p = pending {
+            guard p.serial == card.serial, let r = storedRelease(card.serial), r.id == p.releaseId,
+                  r.parts.count == p.totalParts, p.doneParts < r.parts.count else { return }
+            release = r
+            startPart = p.doneParts
+        } else {
+            guard let r = firmwareStatus.release else { return }
+            switch firmwareModel.state {
+            case .running, .done, .pairing, .verifying: return
+            case .ready, .failed: break
+            }
+            // Checked again at install time, not only when the sheet opened.
+            guard firmwareSlot(r).installEnabled else { return }
+            release = r
         }
-        // Checked again at install time, not only when the sheet opened.
-        guard firmwareSlot(release).installEnabled else { return }
         firmwareBusy = true
         firmwareModel.state = .running(FirmwareProgress(phase: .downloading, fraction: 0, cancelable: true))
         firmwareTask = Task { [weak self] in
-            await self?.runFirmwareUpdate(card: card, release: release, config: cfg)
+            await self?.runFirmwareUpdate(card: card, release: release, config: cfg, startPart: startPart)
         }
     }
 
@@ -249,11 +262,14 @@ extension SyncController {
 
     private func setFirmwareProgress(_ p: FirmwareProgress) {
         guard firmwareBusy else { return }
+        // Progress ticks hop to the main actor one by one and can land slightly out of order: never move the bar back.
+        if case .running(let cur) = firmwareModel.state, cur.phase == p.phase, cur.fraction - p.fraction > 0, cur.fraction - p.fraction <= 0.02 { return }
         firmwareModel.state = .running(p)
     }
 
-    private func savePendingInstall(release: FirmwareRelease, serial: String, phase: FirmwarePhase) {
-        var p = PendingInstall(releaseId: release.id, toVersion: release.version, serial: serial, phase: phase, startedAt: Date())
+    private func savePendingInstall(release: FirmwareRelease, serial: String, phase: FirmwarePhase, doneParts: Int) {
+        var p = PendingInstall(releaseId: release.id, toVersion: release.version, serial: serial, phase: phase, startedAt: Date(),
+                               doneParts: doneParts, totalParts: release.parts.count)
         if phase == .restarting,
            let data = defaults.data(forKey: pendingKey),
            let old = try? JSONDecoder().decode(PendingInstall.self, from: data), old.releaseId == release.id, old.serial == serial {
@@ -274,14 +290,19 @@ extension SyncController {
         return info
     }
 
-    private func runFirmwareUpdate(card: PairedCard, release: FirmwareRelease, config: ServerConfig) async {
+    private func runFirmwareUpdate(card: PairedCard, release: FirmwareRelease, config: ServerConfig, startPart: Int) async {
         let startedAt = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(startedAt) * 1000) }
         log("Firmware update started: \(release.id) → \(release.version), \(release.parts.count) part(s), \(release.totalBytes) B")
         UIApplication.shared.isIdleTimerDisabled = true
         var backgroundID = UIBackgroundTaskIdentifier.invalid
         backgroundID = UIApplication.shared.beginBackgroundTask(withName: "opencardmic.firmware") { [weak self] in
-            self?.firmwareTask?.cancel()
+            // Never cancel between the final verification and the apply trigger: the UI says it cannot be cancelled.
+            if case .running(let p)? = self?.firmwareModel.state, p.cancelable {
+                self?.firmwareTask?.cancel()
+            } else {
+                self?.log("Firmware: background time ran out in a phase that cannot be cancelled")
+            }
             if backgroundID != .invalid {
                 UIApplication.shared.endBackgroundTask(backgroundID)
                 backgroundID = .invalid
@@ -289,20 +310,25 @@ extension SyncController {
         }
         var result = FirmwareUiState.ready
         var keepLink = false
+        var leaseToken: DeviceLease.Token?
 
         do {
             if control.running {
                 requestStop(.firmware)
                 await runTask?.value
             }
+            guard let acquired = await deviceLease.acquire(.firmware, timeout: 20) else {
+                throw SyncFailure("The device is busy. Try again in a moment.")
+            }
+            leaseToken = acquired
             await pausePersistentLoop()
             try Task.checkCancellation()
 
             let catalog = FirmwareCatalog(config: config)
             let total = release.totalBytes
             var files: [OtaTarget: URL] = [:]
-            var finished = 0
-            for part in release.parts {
+            var finished = release.parts.prefix(startPart).reduce(0) { $0 + $1.size }
+            for (partIndex, part) in release.parts.enumerated() where partIndex >= startPart {
                 let base = finished
                 files[part.target] = try await catalog.file(for: part, release: release) { [weak self] fraction in
                     let current = Int(fraction * Double(part.size))
@@ -349,12 +375,12 @@ extension SyncController {
                 session: s,
                 log: { [weak self] message in self?.log(message) },
                 progress: { [weak self] p in self?.setFirmwareProgress(p) },
-                persist: { [weak self] phase in self?.savePendingInstall(release: release, serial: card.serial, phase: phase) },
+                persist: { [weak self] phase, done in self?.savePendingInstall(release: release, serial: card.serial, phase: phase, doneParts: done) },
                 reconnect: { [weak self] attempt in
                     guard let me = self else { throw CancellationError() }
                     return try await me.reconnectForFirmware(card: card, attempt: attempt)
                 })
-            let version = try await firmwareInstaller.install(release: release, files: files, startVersion: startVersion, hooks: hooks)
+            let version = try await firmwareInstaller.install(release: release, files: files, startVersion: startVersion, startPart: startPart, hooks: hooks)
             result = .done(version.description)
             keepLink = true
             FirmwareCatalog.clearCache()
@@ -394,6 +420,7 @@ extension SyncController {
             UIApplication.shared.endBackgroundTask(backgroundID)
             backgroundID = .invalid
         }
+        deviceLease.release(leaseToken)
         firmwareModel.state = result
         firmwareBusy = false
         firmwareTask = nil

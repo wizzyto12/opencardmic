@@ -46,13 +46,23 @@ enum KeychainStore {
     }
 }
 
-/// The card's 32-byte access key, stored like the server token (same Keychain service, same
-/// AfterFirstUnlock protection). Never logged.
+/// The Keychain as a `SecretStore`.
+struct KeychainSecrets: SecretStore {
+    func read(account: String) -> String? { return KeychainStore.read(account: account) }
+    func write(_ value: String, account: String) -> Bool { return KeychainStore.write(value, account: account) == errSecSuccess }
+    func delete(account: String) { KeychainStore.delete(account: account) }
+}
+
+/// A device's 32-byte access key, stored like the server token (same Keychain service, same AfterFirstUnlock
+/// protection), one item per serial so pairing one device never overwrites another's key. Never logged.
 struct KeychainCardKeyStore: CardKeyStore {
-    static let account = "card-lock-key"
+    var serial: String
+    var secrets: SecretStore = KeychainSecrets()
+
+    private var account: String { return LockKeyAccount.account(serial: serial) }
 
     func loadKey() -> [UInt8]? {
-        guard let hex = KeychainStore.read(account: Self.account), hex.count == CardLock.keyLength * 2 else { return nil }
+        guard let hex = secrets.read(account: account), hex.count == CardLock.keyLength * 2 else { return nil }
         var out = [UInt8]()
         var i = hex.startIndex
         while i < hex.endIndex {
@@ -66,6 +76,8 @@ struct KeychainCardKeyStore: CardKeyStore {
 
     func saveKey(_ key: [UInt8]) -> Bool {
         let hex = key.map { String(format: "%02x", Int($0)) }.joined()
-        return KeychainStore.write(hex, account: Self.account) == errSecSuccess
+        return secrets.write(hex, account: account)
     }
+
+    func deleteKey() { secrets.delete(account: account) }
 }

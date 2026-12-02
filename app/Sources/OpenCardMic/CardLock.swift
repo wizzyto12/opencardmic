@@ -22,6 +22,8 @@ import CryptoKit
 
 /// What is wrong with the lock, for the UI. `unlocked` is also used when the card has no lock firmware.
 enum CardLockStatus: Equatable {
+    /// Not probed yet (launch, foreground, a newly selected device). Not a lock: nothing is hidden for it.
+    case unknown
     case unlocked
     /// The device is locked and this phone has no working key: the user has to pair.
     case needsPairing
@@ -30,13 +32,17 @@ enum CardLockStatus: Equatable {
     /// The pairing window never opened.
     case pairTimedOut
 
+    /// The device needs the five-press pairing: needs-pairing, refused or timed out.
+    var isLocked: Bool {
+        switch self {
+        case .needsPairing, .pairRejected, .pairTimedOut: return true
+        case .unknown, .unlocked: return false
+        }
+    }
+
     static let lockedTitle = "Device locked"
-    static let lockedMessage = "Pair this device to unlock it."
     static let pairRejectedMessage = "The device didn't accept the pairing. Try again."
     static let pairTimedOutMessage = "Pairing timed out. Try again."
-    static let pairInstruction = "Press the button on your device 5 times"
-    static func pairProgress(_ presses: Int) -> String { "\(min(max(presses, 0), 5)) of 5" }
-    static let ramNote = "After the device restarts, it must be paired again. Press its button 5 times."
 }
 
 /// Thrown by the connection sequence when the card could not be unlocked. Distinct from a timeout.
@@ -197,6 +203,10 @@ struct CardUnlocker {
     var replyTimeout: Double = 2
     var makeKey: () -> [UInt8] = CardLock.generateKey
     var log: (String) -> Void = { _ in }
+    /// This device has answered A3 before. For it a silent A3 is a link problem (retry), never "a stock card".
+    var lockCapable = false
+    /// Called the first time (and every time) A3 gets a usable reply.
+    var onLockCapable: () -> Void = {}
     var pollInterval: Double = 0.5
     var pairWindow: Double = 60
     var sleep: (Double) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
@@ -209,11 +219,16 @@ struct CardUnlocker {
     func unlock(pairing: Bool = false, progress: ((Int) -> Void)? = nil) async throws -> UnlockOutcome {
         guard let a3 = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: replyTimeout),
               let d = CardLockDiagnostics.parse(a3) else {
+            if lockCapable {
+                log("A3 got no reply from a device that has answered it before: a slow link, not a stock card")
+                return .noResponse
+            }
             // Stock firmware ignores 0xA3. Hand the card straight back to the old handshake (bind, clock, 0x24)
             // without sending anything else: a stock card with an unset clock answers nothing until it gets E5.
             log("A3 got no usable reply: treating the card as a plain card without a lock")
             return .unlocked(.notLocked)
         }
+        onLockCapable()
         // E1 is on the allowed list while locked (s6a), so it works as the liveness check either way.
         guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
             return .noResponse
@@ -291,5 +306,36 @@ struct ConnectHandshake {
         try await setClock()
         guard let info = try await readInfo() else { return .noStatusReply }
         return .ready(info)
+    }
+}
+
+// MARK: - per-device keys
+
+/// Minimal secret storage (the Keychain in the app) so key handling can be tested without it.
+protocol SecretStore {
+    func read(account: String) -> String?
+    func write(_ value: String, account: String) -> Bool
+    func delete(account: String)
+}
+
+enum LockKeyAccount {
+    /// The single key every device shared before keys became per device.
+    static let legacy = "card-lock-key"
+    static func account(serial: String) -> String { return "\(legacy).\(serial)" }
+}
+
+enum LockKeyMigration {
+    /// Moves the old single key to the currently selected device, once, and removes the old item. With no selected
+    /// device the old key stays where it is. A device that already has its own key keeps it.
+    @discardableResult
+    static func migrate(store: SecretStore, selectedSerial: String?) -> Bool {
+        guard let legacy = store.read(account: LockKeyAccount.legacy) else { return false }
+        guard let serial = selectedSerial else { return false }
+        let target = LockKeyAccount.account(serial: serial)
+        if store.read(account: target) == nil {
+            guard store.write(legacy, account: target) else { return false }
+        }
+        store.delete(account: LockKeyAccount.legacy)
+        return true
     }
 }

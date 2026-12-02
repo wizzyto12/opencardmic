@@ -166,7 +166,7 @@ extension SyncController {
 
     func startPersistentLoop() {
         guard persistentTask == nil, persistentWanted, !control.running, addTask == nil, !firmwareBusy,
-              bluetooth == .ready, cardLock == .unlocked, !pairBusy else { return }
+              bluetooth == .ready, !cardLock.isLocked, !pairBusy, deviceLease.isFree else { return }
         persistentSeq += 1
         let seq = persistentSeq
         persistentTask = Task { [weak self] in
@@ -227,10 +227,18 @@ extension SyncController {
     }
 
     /// Connects and opens the paired device: by its saved identifier first, by scanning for its serial otherwise.
-    func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool) async throws {
+    func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool,
+                  allowPairing: Bool = false, onPairProgress: (@MainActor (Int) -> Void)? = nil) async throws {
         startBluetooth()
         let s = session
         s.targetSerial = card.serial
+        s.lockCapable = cardMeta[card.serial]?.lockCapable == true
+        s.allowPairing = allowPairing
+        s.onPairProgress = onPairProgress
+        defer {
+            s.allowPairing = false
+            s.onPairProgress = nil
+        }
         if s.isOpen && s.openPeripheralID != card.peripheralUUID {
             await s.disconnect()
         }
@@ -304,7 +312,7 @@ extension SyncController {
             return
         }
         let released = releasedSerials.contains(card.serial)
-        let calls = callMonitor.activeConnectedCount
+        let calls = callMonitor.activeCallCount
         let expired = callMachine.app.map { LimitClock.isExpired($0, now: Date(), fallbackLimitSec: settings.limitSec) } ?? false
         if expired { log("Call recording: the safety limit has passed") }
         if !callMachine.needsDeviceState(enabled: settings.enabled, released: released, activeCalls: calls, limitExpired: expired) {
@@ -341,6 +349,11 @@ extension SyncController {
             }
         }
 
+        guard let leaseToken = await deviceLease.acquire(.call) else {
+            log("Call recording: the device link is busy; trying again on the next wake")
+            return
+        }
+        defer { deviceLease.release(leaseToken) }
         await pausePersistentLoop()
         var syncAfter = false
         do {
@@ -352,7 +365,7 @@ extension SyncController {
             let info = try await s.deviceInfo()
             let state = RecordState(code: info.recState)
             let action = callMachine.decide(enabled: settings.enabled, released: released,
-                                            activeCalls: callMonitor.activeConnectedCount, device: state,
+                                            activeCalls: callMonitor.activeCallCount, device: state,
                                             limitExpired: expired)
             switch action {
             case .start:
@@ -423,11 +436,16 @@ extension SyncController {
             log("Diagnostics unavailable: needs an idle app and a device that isn't released")
             return
         }
+        guard let token = deviceLease.tryAcquire(.diagnostics) else {
+            log("Diagnostics unavailable: the device link is in use")
+            return
+        }
         diagnosticBusy = true
         Task { [weak self] in
             guard let self = self else { return }
             await self.diagnosticOnce(action, card: card)
             self.diagnosticBusy = false
+            self.deviceLease.release(token)
         }
     }
 
@@ -462,6 +480,42 @@ extension SyncController {
             await session.disconnect()
         }
         startPersistentLoop()
+    }
+
+    // MARK: lock probe
+
+    /// Finds out whether the selected device is locked without waiting for a sync: connect, A3, read, disconnect.
+    /// Runs when the state is unknown (launch, foreground, a newly selected device) and nothing else uses the link.
+    func probeLockIfNeeded() {
+        guard cardLock == .unknown, !probing, bluetooth == .ready, appPhase != .background,
+              let card = selectedCard, !selectedReleased, !persistentWanted, !control.running, addTask == nil,
+              !firmwareBusy, !pairBusy, !diagnosticBusy,
+              let token = deviceLease.tryAcquire(.probe) else { return }
+        probing = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.pausePersistentLoop()
+            do {
+                // The unlock result arrives through onLockStatus and the version read through onDeviceInfo.
+                try await self.openLink(card, connectTimeout: 15, scan: false)
+                if !self.persistentWanted { await self.session.disconnect() }
+            } catch {
+                if !isCancellationError(error) { self.log("Device check: \(error.localizedDescription)") }
+                await self.cachedSession?.disconnect()
+            }
+            self.probing = false
+            self.deviceLease.release(token)
+            self.startPersistentLoop()
+        }
+    }
+
+    func markLockCapable(_ serial: String?) {
+        guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }) else { return }
+        var m = cardMeta[serial] ?? CardMeta()
+        guard m.lockCapable != true else { return }
+        m.lockCapable = true
+        cardMeta[serial] = m
+        saveMeta()
     }
 
     // MARK: delete from device after backup

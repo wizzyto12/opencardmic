@@ -22,6 +22,8 @@ struct CardMeta: Codable, Equatable {
     var lastSeen: Date?
     var storage: StorageSnapshot?
     var cleanupDeleted: Int?
+    /// True once the device has answered A3: it has the lock firmware, so a silent A3 is never "no lock".
+    var lockCapable: Bool?
 }
 
 struct Candidate: Identifiable, Equatable {

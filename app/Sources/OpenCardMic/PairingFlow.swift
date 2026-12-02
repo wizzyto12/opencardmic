@@ -50,7 +50,7 @@ enum PairingFlow {
     /// working to needing pairing. Status polls that repeat the same lock never re-present it, and an attempt that
     /// is already running or a firmware install in progress owns its own screen.
     static func shouldPresent(old: CardLockStatus, new: CardLockStatus, suppressed: Bool) -> Bool {
-        return old == .unlocked && new == .needsPairing && !suppressed
+        return !old.isLocked && new == .needsPairing && !suppressed
     }
 
     static func progressValue(_ presses: Int?) -> String? {
@@ -73,7 +73,7 @@ enum LimitedAction: Equatable {
 enum LimitedAccess {
     /// The selected, unreleased device is locked and this phone has no working key.
     static func isLimited(lock: CardLockStatus, hasCard: Bool, released: Bool) -> Bool {
-        return hasCard && !released && lock != .unlocked
+        return hasCard && !released && lock.isLocked
     }
 
     static func allows(_ action: LimitedAction, limited: Bool) -> Bool {

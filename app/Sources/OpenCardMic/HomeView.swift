@@ -517,6 +517,13 @@ struct HeroView: View {
 
     private var idleView: some View {
         VStack(alignment: .leading, spacing: 22) {
+            if controller.probing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking device…").font(.subheadline).foregroundColor(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text(headline.text)
                     .font(.title3.weight(.semibold))
@@ -540,8 +547,7 @@ struct HeroView: View {
             .buttonBorderShape(.roundedRectangle(radius: 12))
             .controlSize(.large)
             .tint(.blue)
-            .disabled(controller.running || controller.selectedCard == nil || controller.addPhase != nil
-                      || controller.firmwareBusy || FirmwarePolicy.syncPaused(controller.firmwareStatus))
+            .disabled(controller.running || !controller.canSync)
         }
     }
 

@@ -8,7 +8,8 @@ actor FirmwareInstaller {
         let session: CardSession
         let log: @MainActor (String) -> Void
         let progress: @MainActor (FirmwareProgress) -> Void
-        let persist: @MainActor (FirmwarePhase) -> Void
+        /// The phase and how many parts have had their apply trigger sent (including the one being triggered).
+        let persist: @MainActor (FirmwarePhase, Int) -> Void
         let reconnect: @MainActor (Int) async throws -> DeviceInfo
     }
 
@@ -21,6 +22,7 @@ actor FirmwareInstaller {
     func install(release: FirmwareRelease,
                  files: [OtaTarget: URL],
                  startVersion: FirmwareVersion,
+                 startPart: Int = 0,
                  hooks: Hooks) async throws -> FirmwareVersion {
         guard !running else { throw SyncFailure("An update is already running") }
         running = true
@@ -31,11 +33,12 @@ actor FirmwareInstaller {
         func say(_ text: String) async { await hooks.log("Firmware [\(ms()) ms] \(text)") }
 
         let total = release.totalBytes
-        var completed = 0
+        // A resumed install (after re-pairing) starts at the first part that was never triggered; earlier bytes count as done.
+        var completed = release.parts.prefix(startPart).reduce(0) { $0 + $1.size }
         var confirmed = startVersion
 
         await say("Installing \(release.id) (\(release.parts.count) part(s), \(total) B) over \(startVersion)")
-        for (index, part) in release.parts.enumerated() {
+        for (index, part) in release.parts.enumerated() where index >= startPart {
             guard let url = files[part.target], let md5 = part.md5Bytes else {
                 throw SyncFailure("Download failed")
             }
@@ -49,7 +52,7 @@ actor FirmwareInstaller {
                 await hooks.progress(FirmwareProgress(phase: .installing,
                                                       fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: 0, totalBytes: total),
                                                       cancelable: true))
-                await hooks.persist(.installing)
+                await hooks.persist(.installing, index)
                 await say("\(part.target.rawValue): prepare (attempt \(attempt))")
                 switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
                 case .ready:
@@ -77,7 +80,7 @@ actor FirmwareInstaller {
                 if attempt >= 2 { throw SyncFailure("The device rejected the file") }
             }
 
-            await hooks.persist(.restarting)
+            await hooks.persist(.restarting, index + 1)
             await hooks.progress(FirmwareProgress(phase: .restarting, fraction: 1, cancelable: false))
             await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
             try await hooks.session.otaTrigger(target: part.target)

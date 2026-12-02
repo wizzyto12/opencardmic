@@ -466,4 +466,91 @@ final class CardLockTests: XCTestCase {
         XCTAssertEqual(r.status, .upToDate)
         XCTAssertEqual(r.meta.firmware, "v99.29.13")
     }
+
+    // MARK: lock-capable devices, per-device keys
+
+    private final class MemorySecrets: SecretStore {
+        var items: [String: String] = [:]
+        func read(account: String) -> String? { items[account] }
+        func write(_ value: String, account: String) -> Bool { items[account] = value; return true }
+        func delete(account: String) { items[account] = nil }
+    }
+
+    func testSilentA3OnADeviceThatAnsweredBeforeIsALinkProblemNotAStockCard() async throws {
+        let card = FakeCard()
+        card.locked = false
+        var answered = 0
+        var u = unlocker(card, MemoryKeyStore())
+        u.onLockCapable = { answered += 1 }
+        let first = try await u.unlock()
+        XCTAssertEqual(first, .unlocked(.notLocked))
+        XCTAssertEqual(answered, 1, "the first usable A3 marks the device lock-capable")
+
+        // After an OTA reboot the first A3 is slow: for a lock-capable device that is not "no lock".
+        let slow = FakeCard()
+        slow.noA3 = true
+        var capable = unlocker(slow, MemoryKeyStore())
+        capable.lockCapable = true
+        let silent = try await capable.unlock()
+        XCTAssertEqual(silent, .noResponse)
+        XCTAssertEqual(slow.sent.map { $0[0] }, [0xA3], "nothing else is sent")
+
+        // A device that never answered A3 still takes the legacy path.
+        var stock = unlocker(slow, MemoryKeyStore())
+        stock.lockCapable = false
+        let legacy = try await stock.unlock()
+        XCTAssertEqual(legacy, .unlocked(.notLocked))
+    }
+
+    func testTwoDevicesKeepSeparateKeys() async throws {
+        let secrets = MemorySecrets()
+        func store(_ serial: String) -> KeyStoreAdapter { KeyStoreAdapter(secrets: secrets, serial: serial) }
+        let a = FakeCard(), b = FakeCard()
+        a.pressesPerPoll = 5; b.pressesPerPoll = 5
+        _ = try await unlocker(a, store("A")).unlock(pairing: true)
+        _ = try await unlocker(b, store("B")).unlock(pairing: true)
+        XCTAssertNotEqual(secrets.items[LockKeyAccount.account(serial: "A")], secrets.items[LockKeyAccount.account(serial: "B")])
+        // Pairing B did not touch A: A still authenticates with its own key after a reconnect.
+        a.locked = true
+        a.nonceFresh = false
+        let again = try await unlocker(a, store("A")).unlock()
+        XCTAssertEqual(again, .unlocked(.authenticated))
+    }
+
+    func testLegacyKeyMovesToTheSelectedDeviceOnce() {
+        let secrets = MemorySecrets()
+        secrets.items[LockKeyAccount.legacy] = "aa"
+        XCTAssertFalse(LockKeyMigration.migrate(store: secrets, selectedSerial: nil), "no selected device: left alone")
+        XCTAssertNotNil(secrets.items[LockKeyAccount.legacy])
+        XCTAssertTrue(LockKeyMigration.migrate(store: secrets, selectedSerial: "S1"))
+        XCTAssertEqual(secrets.items[LockKeyAccount.account(serial: "S1")], "aa")
+        XCTAssertNil(secrets.items[LockKeyAccount.legacy])
+        XCTAssertFalse(LockKeyMigration.migrate(store: secrets, selectedSerial: "S2"), "migrated once")
+        secrets.items[LockKeyAccount.legacy] = "bb"
+        XCTAssertTrue(LockKeyMigration.migrate(store: secrets, selectedSerial: "S1"))
+        XCTAssertEqual(secrets.items[LockKeyAccount.account(serial: "S1")], "aa", "an existing per-device key is never overwritten")
+    }
+
+    func testUnknownLockIsNotLockedAndANewLockedDevicePresentsPairing() {
+        XCTAssertFalse(CardLockStatus.unknown.isLocked)
+        XCTAssertFalse(LimitedAccess.isLimited(lock: .unknown, hasCard: true, released: false))
+        XCTAssertTrue(PairingFlow.shouldPresent(old: .unknown, new: .needsPairing, suppressed: false))
+        XCTAssertNotNil(FirmwareVersionTrust.trusted(cached: FirmwareVersion("1.2.3"), lock: .unknown, pending: nil, serial: "S"))
+    }
+}
+
+/// Test-side twin of `KeychainCardKeyStore` (which needs the Security framework).
+private struct KeyStoreAdapter: CardKeyStore {
+    var secrets: SecretStore
+    var serial: String
+    init(secrets: SecretStore, serial: String) { self.secrets = secrets; self.serial = serial }
+    func loadKey() -> [UInt8]? {
+        guard let hex = secrets.read(account: LockKeyAccount.account(serial: serial)) else { return nil }
+        var out = [UInt8](); var i = hex.startIndex
+        while i < hex.endIndex { let j = hex.index(i, offsetBy: 2); out.append(UInt8(hex[i..<j], radix: 16)!); i = j }
+        return out
+    }
+    func saveKey(_ key: [UInt8]) -> Bool {
+        return secrets.write(key.map { String(format: "%02x", Int($0)) }.joined(), account: LockKeyAccount.account(serial: serial))
+    }
 }

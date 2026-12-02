@@ -24,7 +24,7 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
     /// Called once the tracker has seen the end of an episode.
     func clearConnectedSeen() { connectedSeen = false }
 
-    var activeConnectedCount: Int { return countedCalls.count }
+    var activeCallCount: Int { return countedCalls.count }
 
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         let connected = call.hasConnected
@@ -33,7 +33,7 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             if connected { self.connectedSeen = true }
-            self.onLog?(line + " · active \(self.activeConnectedCount)")
+            self.onLog?(line + " · active \(self.activeCallCount)")
             self.onChange?()
         }
     }

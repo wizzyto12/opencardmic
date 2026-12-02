@@ -544,4 +544,33 @@ final class FirmwareTests: XCTestCase {
         XCTAssertEqual(trusted(.unlocked, pending(.installing)), cached)
         XCTAssertEqual(trusted(.unlocked, pending(.restarting), serial: "S2"), cached)
     }
+
+    func testMultiPartInstallIsNotDeclaredFailedBetweenParts() {
+        let now = Date(timeIntervalSince1970: 5_000_000)
+        let first = PendingInstall(releaseId: "r", toVersion: v("2.5.0"), serial: "S", phase: .restarting,
+                                   startedAt: now.addingTimeInterval(-3000), restartedAt: now.addingTimeInterval(-2000),
+                                   doneParts: 1, totalParts: 2)
+        XCTAssertTrue(first.hasPartsLeft)
+        XCTAssertNil(PendingInstallResolver.resolve(first, serial: "S", deviceVersion: v("2.4.9"), now: now),
+                     "an intermediate version after the first part is not 'didn't finish'")
+        XCTAssertEqual(PendingInstallResolver.resolve(first, serial: "S", deviceVersion: v("2.5.0"), now: now), .updated(v("2.5.0")))
+        var last = first
+        last.doneParts = 2
+        XCTAssertFalse(last.hasPartsLeft)
+        XCTAssertEqual(PendingInstallResolver.resolve(last, serial: "S", deviceVersion: v("2.4.9"), now: now), .notFinished)
+    }
+
+    func testOldPendingRecordsDecodeAsSinglePart() throws {
+        let json = """
+        {"releaseId":"r","toVersion":"2.5.0","serial":"S","phase":"restarting","startedAt":700000000}
+        """
+        let p = try JSONDecoder().decode(PendingInstall.self, from: Data(json.utf8))
+        XCTAssertEqual(p.totalParts, 1)
+        XCTAssertEqual(p.doneParts, 1)
+        XCTAssertFalse(p.hasPartsLeft)
+        let again = try JSONDecoder().decode(PendingInstall.self, from: try JSONEncoder().encode(
+            PendingInstall(releaseId: "r", toVersion: v("2.5.0"), serial: "S", phase: .restarting, startedAt: Date(), doneParts: 1, totalParts: 3)))
+        XCTAssertEqual(again.doneParts, 1)
+        XCTAssertEqual(again.totalParts, 3)
+    }
 }
