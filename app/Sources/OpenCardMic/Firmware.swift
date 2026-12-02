@@ -395,6 +395,10 @@ enum FirmwareApplyDecision: Equatable {
 
 enum FirmwareApplyPolicy {
     static let window: TimeInterval = 90
+    /// Between parts of a multi-part release.
+    static let reconnectWindow: TimeInterval = 120
+    /// The device advertises again about 14 s after the apply trigger: poll quickly from the first second.
+    static let reconnectPause: UInt64 = 1_000_000_000
 
     /// After E6 on the last part: the target version ends the wait, an older or unreadable one keeps it going until
     /// the window from the trigger has passed.

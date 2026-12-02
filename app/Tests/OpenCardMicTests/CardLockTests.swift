@@ -259,7 +259,7 @@ final class CardLockTests: XCTestCase {
         let r = try await unlocker(card, store).unlock()
         XCTAssertEqual(r, .unlocked(.notLocked))
         XCTAssertNil(store.key)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA3])
     }
 
     func testSilentCardIsHandedToTheOldHandshakeNotReportedAsLocked() async throws {
@@ -326,7 +326,7 @@ final class CardLockTests: XCTestCase {
         card.locked = false
         let result = try await handshake(card, MemoryKeyStore()).run()
         guard case .ready = result else { return XCTFail("\(result)") }
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA3, 0x0B, 0xE5, 0x24])
     }
 
     func testNeedsPairingAfterFirmwareRestartIsNotAFailure() {
@@ -493,7 +493,7 @@ final class CardLockTests: XCTestCase {
         capable.lockCapable = true
         let silent = try await capable.unlock()
         XCTAssertEqual(silent, .noResponse)
-        XCTAssertEqual(slow.sent.map { $0[0] }, [0xA3], "nothing else is sent")
+        XCTAssertEqual(slow.sent.map { $0[0] }, [0xA3, 0xA3], "A3 twice, nothing else is sent")
 
         // A device that never answered A3 still takes the legacy path.
         var stock = unlocker(slow, MemoryKeyStore())
@@ -552,5 +552,87 @@ private struct KeyStoreAdapter: CardKeyStore {
     }
     func saveKey(_ key: [UInt8]) -> Bool {
         return secrets.write(key.map { String(format: "%02x", Int($0)) }.joined(), account: LockKeyAccount.account(serial: serial))
+    }
+}
+
+final class CardLockTimingTests: XCTestCase {
+    private func handshake(_ card: FakeCard, _ store: CardKeyStore) -> ConnectHandshake {
+        var u = unlocker(card, store)
+        u.pollInterval = 0
+        return ConnectHandshake(
+            unlock: { try await u.unlock(pairing: false) },
+            bind: { try await card.exchange([0x0B, 0x01], reply: 0x0B, timeout: 1) != nil },
+            setClock: { _ = try await card.exchange([0xE5, 0, 0, 0, 0], reply: 0xE5, timeout: 1) },
+            readInfo: {
+                guard let p = try await card.exchange([0x24], reply: 0x24, timeout: 3) else { return nil }
+                return CardProtocol.parseDeviceInfo(p)
+            })
+    }
+
+    // MARK: timings measured on hardware
+
+    /// A3 answers only on the Nth try (a slow first reply right after connect or an OTA reboot).
+    private final class SlowA3: CardLockTransport {
+        let inner: FakeCard
+        var a3Calls = 0
+        var timeouts: [Double] = []
+        let answerOn: Int
+        init(_ inner: FakeCard, answerOn: Int) { self.inner = inner; self.answerOn = answerOn }
+        func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+            if frame[0] == 0xA3 {
+                a3Calls += 1
+                timeouts.append(timeout)
+                if a3Calls < answerOn { return nil }
+            }
+            return try await inner.exchange(frame, reply: reply, timeout: timeout)
+        }
+    }
+
+    func testOneSlowA3IsRetriedNotTreatedAsAStockCard() async throws {
+        let card = FakeCard()
+        let slow = SlowA3(card, answerOn: 2)
+        var u = CardUnlocker(transport: slow, store: MemoryKeyStore())
+        u.pollInterval = 0
+        u.sleep = { _ in }
+        let outcome = try await u.unlock()
+        XCTAssertEqual(outcome, .needsPairing, "the device is locked; the first slow A3 did not make it 'stock'")
+        XCTAssertEqual(slow.a3Calls, 2)
+        XCTAssertGreaterThanOrEqual(slow.timeouts.min() ?? 0, 2.5)
+    }
+
+    func testTwoSilentA3sStillMeanStockForAnUnknownDeviceButNeverForALockCapableOne() async throws {
+        let stockCard = FakeCard(); stockCard.noA3 = true; stockCard.locked = false
+        var stock = CardUnlocker(transport: stockCard, store: MemoryKeyStore())
+        let a = try await stock.unlock()
+        XCTAssertEqual(a, .unlocked(.notLocked))
+        XCTAssertEqual(stockCard.sent.filter { $0[0] == 0xA3 }.count, 2)
+        let capableCard = FakeCard(); capableCard.noA3 = true
+        var capable = CardUnlocker(transport: capableCard, store: MemoryKeyStore())
+        capable.lockCapable = true
+        let b = try await capable.unlock()
+        XCTAssertEqual(b, .noResponse)
+    }
+
+    func testProvisionedLockedDeviceAfterTheRebootUsesTheStoredKeyBeforePairing() async throws {
+        // a3 05 03: locked but provisioned, the RAM key survived the OTA reboot.
+        let card = FakeCard()
+        let key = (0..<32).map { UInt8($0 + 9) }
+        card.ramKey = key
+        card.locked = true
+        let result = try await handshake(card, MemoryKeyStore(key)).run()
+        guard case .ready = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(card.sent.map { $0[0] }.prefix(4), [0xA3, 0xE1, 0xA6, 0xA7], "A6/A7 with the stored key, no pairing")
+        XCTAssertFalse(card.sent.contains { $0[0] == 0xA5 })
+        // [A7,00] (key refused, or unprovisioned): only now the pairing sheet
+        let other = FakeCard()
+        other.ramKey = (0..<32).map { UInt8($0 + 50) }
+        let refused = try await handshake(other, MemoryKeyStore(key)).run()
+        guard case .locked(.needsPairing) = refused else { return XCTFail("\(refused)") }
+    }
+
+    func testReconnectWindowsAndPollingKeepTheMeasuredCeiling() {
+        XCTAssertEqual(FirmwareApplyPolicy.window, 90)
+        XCTAssertGreaterThanOrEqual(FirmwareApplyPolicy.reconnectWindow, 90)
+        XCTAssertLessThanOrEqual(FirmwareApplyPolicy.reconnectPause, 2_000_000_000, "polls at least every 2 s from the start")
     }
 }

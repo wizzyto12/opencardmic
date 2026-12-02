@@ -13,9 +13,9 @@ actor FirmwareInstaller {
         let reconnect: @MainActor (Int) async throws -> DeviceInfo
     }
 
-    static let reconnectWindow: TimeInterval = 120
+    static let reconnectWindow = FirmwareApplyPolicy.reconnectWindow
     static let applyWindow = FirmwareApplyPolicy.window
-    static let reconnectPause: UInt64 = 3_000_000_000
+    static let reconnectPause = FirmwareApplyPolicy.reconnectPause
 
     private var running = false
 

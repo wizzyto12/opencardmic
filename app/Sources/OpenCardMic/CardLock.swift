@@ -201,6 +201,10 @@ struct CardUnlocker {
     let transport: CardLockTransport
     let store: CardKeyStore
     var replyTimeout: Double = 2
+    /// A3 after a connect or an OTA reboot took 0.4 to 1.1 s on hardware; allow well beyond that, and ask twice before
+    /// a device is called a stock card (or a lock-capable one is called silent).
+    var a3Timeout: Double = 3
+    var a3Attempts = 2
     var makeKey: () -> [UInt8] = CardLock.generateKey
     var log: (String) -> Void = { _ in }
     /// This device has answered A3 before. For it a silent A3 is a link problem (retry), never "a stock card".
@@ -217,8 +221,13 @@ struct CardUnlocker {
     /// the user has to pair again. With `pairing` set (the user tapped "Pair this device") the auth round is
     /// skipped and the pairing procedure runs. Nothing is retried and no key is ever sent outside a pairing.
     func unlock(pairing: Bool = false, progress: ((Int) -> Void)? = nil) async throws -> UnlockOutcome {
-        guard let a3 = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: replyTimeout),
-              let d = CardLockDiagnostics.parse(a3) else {
+        var a3Reply: [UInt8]?
+        for attempt in 1...max(1, a3Attempts) {
+            a3Reply = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: a3Timeout)
+            if a3Reply.flatMap({ CardLockDiagnostics.parse($0) }) != nil { break }
+            if attempt < a3Attempts { log("A3 got no reply (attempt \(attempt)), asking again") }
+        }
+        guard let a3 = a3Reply, let d = CardLockDiagnostics.parse(a3) else {
             if lockCapable {
                 log("A3 got no reply from a device that has answered it before: a slow link, not a stock card")
                 return .noResponse

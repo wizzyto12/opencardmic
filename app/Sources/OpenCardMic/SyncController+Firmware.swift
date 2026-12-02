@@ -283,7 +283,9 @@ extension SyncController {
     }
 
     private func reconnectForFirmware(card: PairedCard, attempt: Int) async throws -> DeviceInfo {
-        try await openLink(card, connectTimeout: 10, scan: attempt % 3 == 0)
+        // Scanning starts at once: after the restart the old connection handle may be useless, and the device is found
+        // as soon as it advertises. The ceiling (applyWindow / reconnectWindow) stays at 90 / 120 s.
+        try await openLink(card, connectTimeout: 10, scan: true)
         let s = session
         let info = try await s.deviceInfo()
         recordMeta(serial: card.serial, info: info, storage: nil)
