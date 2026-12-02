@@ -226,10 +226,36 @@ extension SyncController {
     /// Connects and opens the paired device: by its saved identifier first, by scanning for its serial otherwise.
     func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool,
                   allowPairing: Bool = false, onPairProgress: (@MainActor (Int) -> Void)? = nil) async throws {
+        // A device that answers the link but not its commands is reconnected and asked again for up to 30 s before the
+        // user is told "Can't reach the device"; a slow radio is not an error. Cancel and Release end the wait at once.
+        let started = Date()
+        var pairing = allowPairing
+        while true {
+            do {
+                try await openLinkOnce(card, connectTimeout: max(connectTimeout, LinkTimeouts.connect), scan: scan,
+                                       allowPairing: pairing, onPairProgress: onPairProgress)
+                linkProblem = nil
+                return
+            } catch {
+                guard LinkRetry.shouldRetry(error: error, elapsed: Date().timeIntervalSince(started)) else {
+                    if error is DeviceUnreachable { linkProblem = DeviceUnreachable.message }
+                    throw error
+                }
+                log("Device didn't answer; reconnecting (\(Int(Date().timeIntervalSince(started))) s of \(Int(LinkTimeouts.silentRetryBudget)) s)")
+                await cachedSession?.disconnect()
+                try Task.checkCancellation()
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                pairing = allowPairing
+            }
+        }
+    }
+
+    private func openLinkOnce(_ card: PairedCard, connectTimeout: Double, scan: Bool,
+                              allowPairing: Bool, onPairProgress: (@MainActor (Int) -> Void)?) async throws {
         startBluetooth()
         let s = session
         s.targetSerial = card.serial
-        s.lockCapable = cardMeta[card.serial]?.lockCapable == true
+        s.lockKnowledge = lockKnowledge(card.serial)
         s.allowPairing = allowPairing
         s.onPairProgress = onPairProgress
         defer {
@@ -484,12 +510,12 @@ extension SyncController {
     /// Finds out whether the selected device is locked without waiting for a sync: connect, A3, read, disconnect.
     /// Runs when the state is unknown (launch, foreground, a newly selected device) and nothing else uses the link.
     func probeLockIfNeeded() {
-        guard cardLock == .unknown, !probing, bluetooth == .ready, appPhase != .background,
+        guard cardLock == .unknown, !probing, linkProblem == nil, bluetooth == .ready, appPhase != .background,
               let card = selectedCard, !selectedReleased, !persistentWanted, !control.running, addTask == nil,
               !firmwareBusy, !pairBusy, !diagnosticBusy,
               let token = deviceLease.tryAcquire(.probe) else { return }
         probing = true
-        Task { [weak self] in
+        probeTask = Task { [weak self] in
             guard let self = self else { return }
             await self.pausePersistentLoop()
             do {
@@ -501,18 +527,36 @@ extension SyncController {
                 await self.cachedSession?.disconnect()
             }
             self.probing = false
+            self.probeTask = nil
             self.deviceLease.release(token)
             self.startPersistentLoop()
         }
     }
 
-    func markLockCapable(_ serial: String?) {
-        guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }) else { return }
+    func lockKnowledge(_ serial: String) -> LockKnowledge {
+        switch cardMeta[serial]?.lockCapable {
+        case true?: return .lockCapable
+        case false?: return .stock
+        case nil: return .unknown
+        }
+    }
+
+    /// Remembered per serial: true answered A3, false answered 24 without A3 (a plain card).
+    func rememberLockKnowledge(_ serial: String?, _ k: LockKnowledge) {
+        guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }), k != .unknown else { return }
         var m = cardMeta[serial] ?? CardMeta()
-        guard m.lockCapable != true else { return }
-        m.lockCapable = true
+        let value = (k == .lockCapable)
+        guard m.lockCapable != value else { return }
+        m.lockCapable = value
         cardMeta[serial] = m
         saveMeta()
+    }
+
+    /// "Retry" on the can't-reach state: probe again.
+    func retryDeviceCheck() {
+        linkProblem = nil
+        if cardLock != .unknown, !cardLock.isLocked { cardLock = .unknown }
+        probeLockIfNeeded()
     }
 
     // MARK: delete from device after backup

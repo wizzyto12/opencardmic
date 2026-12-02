@@ -520,9 +520,18 @@ struct HeroView: View {
             if controller.probing {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Checking device…").font(.subheadline).foregroundColor(.secondary)
+                    Text(Copy.Link.checking).font(.subheadline).foregroundColor(.secondary)
                 }
                 .accessibilityElement(children: .combine)
+            } else if let problem = controller.linkProblem {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle").foregroundColor(.secondary).accessibilityHidden(true)
+                    Text(problem).font(.subheadline).foregroundColor(.secondary)
+                    Spacer(minLength: 8)
+                    Button(Copy.Link.retry) { controller.retryDeviceCheck() }
+                        .font(.subheadline)
+                        .frame(minHeight: 44)
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(headline.text)

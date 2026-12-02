@@ -40,6 +40,13 @@ enum Copy {
         static let keepNearby = "Keep the device nearby."
     }
 
+    enum Link {
+        static let checking = "Checking device…"
+        static let connecting = "Connecting…"
+        static let unreachable = "Can't reach the device"
+        static let retry = "Retry"
+    }
+
     enum Calls {
         static let settingsFooterOn = "Automatically starts and stops call recording for calls from any app. Keeps the app running in the background and uses noticeably more battery."
         static let closedTitle = "Call recording is off"

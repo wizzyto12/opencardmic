@@ -43,9 +43,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onDeviceInfo: (@MainActor (String?, DeviceInfo) -> Void)?
     /// One key per device: the store is chosen by `targetSerial` at unlock time.
     var keyStoreFor: (String) -> CardKeyStore = { KeychainCardKeyStore(serial: $0) }
-    /// Set by the controller from the device's record: it has answered A3 before.
-    var lockCapable = false
-    var onLockCapable: (@MainActor (String?) -> Void)?
+    /// Set by the controller from the device's record.
+    var lockKnowledge: LockKnowledge = .unknown
+    var onLockKnowledge: (@MainActor (String?, LockKnowledge) -> Void)?
     var onRestore: (@MainActor () -> Void)?
     var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
     var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
@@ -309,7 +309,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     // MARK: connect + open
 
-    func connectAndOpen(attempts: Int = 3, connectTimeout: Double = 10) async throws {
+    func connectAndOpen(attempts: Int = 3, connectTimeout: Double = LinkTimeouts.connect) async throws {
         guard let p = peripheral else { throw SyncFailure("No device selected") }
         var last: Error = SyncFailure("No connection to the device")
         for i in 1...attempts {
@@ -377,13 +377,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     private func openSession(_ p: CBPeripheral) async throws {
         let svcUUID = CBUUID(string: CardProtocol.serviceUUID)
-        try await step("services", "discovering services", timeout: 6) {
+        try await step("services", "discovering services", timeout: 10) {
             p.discoverServices([svcUUID])
         }
         guard let svc = p.services?.first(where: { $0.uuid == svcUUID }) else {
             throw SyncFailure("Service 6e400001 not found")
         }
-        try await step("characteristics", "discovering characteristics", timeout: 6) {
+        try await step("characteristics", "discovering characteristics", timeout: 10) {
             p.discoverCharacteristics(nil, for: svc)
         }
         for key in [2, 3, 6] where chars[CardProtocol.char(key)] == nil {
@@ -397,7 +397,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 continue
             }
             do {
-                try await step("subscribe:\(CardProtocol.char(n))", "subscribing 000\(n)", timeout: 4) {
+                try await step("subscribe:\(CardProtocol.char(n))", "subscribing 000\(n)", timeout: 10) {
                     p.setNotifyValue(true, for: ch)
                 }
             } catch {
@@ -448,10 +448,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             case .needsPairing: throw CardLockFailure(status: .needsPairing)
             case .pairRejected: throw CardLockFailure(status: .pairRejected)
             case .pairTimedOut: throw CardLockFailure(status: .pairTimedOut)
-            default: throw SyncFailure("Connected, but the device isn't responding to commands.")
+            default: throw DeviceUnreachable()
             }
         case .noStatusReply:
-            throw SyncFailure("Connected, but the device isn't responding to commands.")
+            throw DeviceUnreachable()
         }
     }
 
@@ -461,11 +461,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let pairing = allowPairing
         allowPairing = false
         var unlocker = CardUnlocker(transport: self, store: keyStoreFor(targetSerial ?? "unknown"))
-        unlocker.lockCapable = lockCapable
-        unlocker.onLockCapable = { [weak self] in
+        unlocker.knowledge = lockKnowledge
+        unlocker.onKnowledge = { [weak self] k in
             guard let me = self else { return }
-            me.lockCapable = true
-            me.onLockCapable?(me.targetSerial)
+            me.lockKnowledge = k
+            me.onLockKnowledge?(me.targetSerial, k)
         }
         unlocker.log = { [weak self] in self?.log($0) }
         let report = onPairProgress
@@ -548,7 +548,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                     throw SyncFailure("The frame (\(frame.count) bytes) exceeds the write limit (\(limit))")
                 }
                 if writeType == .withResponse {
-                    try await step("write:\(CardProtocol.char(3))", "write", timeout: 3) {
+                    try await step("write:\(CardProtocol.char(3))", "write", timeout: 10) {
                         p.writeValue(Data(frame), for: ch, type: .withResponse)
                     }
                 } else {
@@ -583,7 +583,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         drain(CardProtocol.opDeviceInfo)
         try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
-        guard let payload = try await wait(CardProtocol.opDeviceInfo, timeout: 3) else {
+        guard let payload = try await wait(CardProtocol.opDeviceInfo, timeout: LinkTimeouts.command) else {
             throw SyncFailure("No response to 24 (device info)")
         }
         guard let info = CardProtocol.parseDeviceInfo(payload) else {
@@ -598,7 +598,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let frame = CardProtocol.encodeStartRecord()
         drain(CardProtocol.opStartRecord)
         try await send(frame, scope: .recording)
-        guard let payload = try await wait(CardProtocol.opStartRecord, timeout: 3) else {
+        guard let payload = try await wait(CardProtocol.opStartRecord, timeout: LinkTimeouts.command) else {
             log("No response to 01 (start recording)")
             return nil
         }
@@ -638,7 +638,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let frame = try CardProtocol.encodeDelete(name: name)
         drain(CardProtocol.opDelete)
         try await send(frame, scope: .cleanup)
-        guard let payload = try await wait(CardProtocol.opDelete, timeout: 3) else {
+        guard let payload = try await wait(CardProtocol.opDelete, timeout: LinkTimeouts.command) else {
             log("No response to 05 for \(name)")
             return false
         }
@@ -650,7 +650,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func storageInfo() async throws -> StorageInfo? {
         drain(CardProtocol.opStorage)
         try await send(CardProtocol.encodeSimple(CardProtocol.opStorage))
-        guard let payload = try await wait(CardProtocol.opStorage, timeout: 2) else {
+        guard let payload = try await wait(CardProtocol.opStorage, timeout: LinkTimeouts.command) else {
             log("No response to E8 (storage)")
             return nil
         }
@@ -662,7 +662,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func listFiles() async throws -> [FileEntry] {
         drain(CardProtocol.opList)
         try await send(CardProtocol.encodeList())
-        guard var payload = try await wait(CardProtocol.opList, timeout: 3) else {
+        guard var payload = try await wait(CardProtocol.opList, timeout: LinkTimeouts.command) else {
             throw SyncFailure("No response to 03 (file list)")
         }
         var entries: [FileEntry] = []
@@ -725,7 +725,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         do {
             drain(CardProtocol.opFetch)
             try await send(try CardProtocol.encodeFetch(name))
-            guard let first = try await wait(CardProtocol.opFetch, timeout: 3), let firstStatus = first.first else {
+            guard let first = try await wait(CardProtocol.opFetch, timeout: LinkTimeouts.command), let firstStatus = first.first else {
                 throw SyncFailure("No response to 04")
             }
             if firstStatus == 0 {
@@ -791,7 +791,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let frame = try CardProtocol.encodeOtaPrepare(target: target, md5: md5)
         drain(CardProtocol.opOtaPrepare)
         try await send(frame, scope: .firmware)
-        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 5) else { return .noReply }
+        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: LinkTimeouts.command) else { return .noReply }
         switch FirmwareReply.parse(payload) {
         case .ready: return .ready
         case .notReady(let code): return .notReady(code)

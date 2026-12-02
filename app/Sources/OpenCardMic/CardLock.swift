@@ -197,20 +197,52 @@ enum UnlockOutcome: Equatable {
     case noResponse
 }
 
+/// What the app knows about a device's lock firmware, remembered per serial.
+enum LockKnowledge: Equatable {
+    /// Never answered A3.
+    case unknown
+    /// Has answered A3: it has the lock firmware, so silence is a slow link.
+    case lockCapable
+    /// Answered 24 but not A3.
+    case stock
+}
+
+/// Waits and budgets for the Bluetooth link. Measured on hardware: connect to A3 0.4 to 1.1 s, E1 30 to 90 ms. Radio
+/// conditions can slow that down for a while, so everything is generous; only commands that are *expected* to stay
+/// silent (stop, bind on old firmware, list/fetch tails) keep short waits.
+enum LinkTimeouts {
+    static let connect: Double = 15
+    static let command: Double = 10
+    static let a3LockCapable: Double = 10
+    static let a3Unknown: Double = 5
+    static let a3Stock: Double = 2
+    /// Total time a lock-capable device that stays silent is reconnected and retried before "Can't reach the device".
+    static let silentRetryBudget: TimeInterval = 30
+}
+
+/// The device answered the link but not its commands, for longer than the retry budget.
+struct DeviceUnreachable: Error, LocalizedError {
+    static let message = Copy.Link.unreachable
+    var errorDescription: String? { return DeviceUnreachable.message }
+}
+
+enum LinkRetry {
+    /// Silence (not a lock, not a refusal) is retried by reconnecting until the budget is used up.
+    static func shouldRetry(error: Error, elapsed: TimeInterval, budget: TimeInterval = LinkTimeouts.silentRetryBudget) -> Bool {
+        return error is DeviceUnreachable && elapsed < budget
+    }
+}
+
 struct CardUnlocker {
     let transport: CardLockTransport
     let store: CardKeyStore
-    var replyTimeout: Double = 2
-    /// A3 after a connect or an OTA reboot took 0.4 to 1.1 s on hardware; allow well beyond that, and ask twice before
-    /// a device is called a stock card (or a lock-capable one is called silent).
-    var a3Timeout: Double = 3
-    var a3Attempts = 2
+    var replyTimeout: Double = LinkTimeouts.command
     var makeKey: () -> [UInt8] = CardLock.generateKey
     var log: (String) -> Void = { _ in }
-    /// This device has answered A3 before. For it a silent A3 is a link problem (retry), never "a stock card".
-    var lockCapable = false
-    /// Called the first time (and every time) A3 gets a usable reply.
-    var onLockCapable: () -> Void = {}
+    /// What is remembered about this device. Decides how long A3 is waited for and what silence means.
+    var knowledge: LockKnowledge = .unknown
+    /// Called when A3 answers (lock-capable) or when 24 answers while A3 does not (stock).
+    var onKnowledge: (LockKnowledge) -> Void = { _ in }
     var pollInterval: Double = 0.5
     var pairWindow: Double = 60
     var sleep: (Double) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
@@ -221,23 +253,36 @@ struct CardUnlocker {
     /// the user has to pair again. With `pairing` set (the user tapped "Pair this device") the auth round is
     /// skipped and the pairing procedure runs. Nothing is retried and no key is ever sent outside a pairing.
     func unlock(pairing: Bool = false, progress: ((Int) -> Void)? = nil) async throws -> UnlockOutcome {
-        var a3Reply: [UInt8]?
-        for attempt in 1...max(1, a3Attempts) {
-            a3Reply = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: a3Timeout)
-            if a3Reply.flatMap({ CardLockDiagnostics.parse($0) }) != nil { break }
-            if attempt < a3Attempts { log("A3 got no reply (attempt \(attempt)), asking again") }
+        let a3Wait: Double
+        switch knowledge {
+        case .lockCapable: a3Wait = LinkTimeouts.a3LockCapable
+        case .unknown: a3Wait = LinkTimeouts.a3Unknown
+        case .stock: a3Wait = LinkTimeouts.a3Stock
         }
+        let a3Reply = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: a3Wait)
         guard let a3 = a3Reply, let d = CardLockDiagnostics.parse(a3) else {
-            if lockCapable {
-                log("A3 got no reply from a device that has answered it before: a slow link, not a stock card")
+            switch knowledge {
+            case .lockCapable:
+                // Never "stock", never an error shown for a single slow answer: the caller reconnects and retries.
+                log("A3 got no reply from a device that has answered it before: a slow link")
+                return .noResponse
+            case .stock:
+                log("A3 got no reply from a device known to be plain: legacy handshake")
+                return .unlocked(.notLocked)
+            case .unknown:
+                // Silence alone proves nothing: a stock device answers 24, a locked one drops it.
+                log("A3 got no reply: asking 24 to tell a plain card from a locked one")
+                if try await transport.exchange(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo), reply: CardProtocol.opDeviceInfo,
+                                                timeout: LinkTimeouts.a3Unknown) != nil {
+                    log("24 answered but A3 did not: a plain card without a lock")
+                    onKnowledge(.stock)
+                    return .unlocked(.notLocked)
+                }
+                log("Neither A3 nor 24 answered: no response")
                 return .noResponse
             }
-            // Stock firmware ignores 0xA3. Hand the card straight back to the old handshake (bind, clock, 0x24)
-            // without sending anything else: a stock card with an unset clock answers nothing until it gets E5.
-            log("A3 got no usable reply: treating the card as a plain card without a lock")
-            return .unlocked(.notLocked)
         }
-        onLockCapable()
+        onKnowledge(.lockCapable)
         // E1 is on the allowed list while locked (s6a), so it works as the liveness check either way.
         guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
             return .noResponse

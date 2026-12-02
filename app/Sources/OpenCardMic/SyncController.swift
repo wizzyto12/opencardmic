@@ -96,6 +96,9 @@ final class SyncController: ObservableObject {
     @Published var pairBusy = false
     /// A background check of the lock state (connect, A3, read) is running.
     @Published var probing = false
+    /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
+    @Published var linkProblem: String?
+    var probeTask: Task<Void, Never>?
     /// The pairing sheet, its content and what it was opened for.
     @Published var pairingPresented = false
     @Published var pairingPhase: PairingPhase = .intro
@@ -219,8 +222,8 @@ final class SyncController: ObservableObject {
         s.onLockStatus = { [weak self] serial, status in
             self?.lockReported(serial: serial, status: status)
         }
-        s.onLockCapable = { [weak self] serial in
-            self?.markLockCapable(serial)
+        s.onLockKnowledge = { [weak self] serial, k in
+            self?.rememberLockKnowledge(serial, k)
         }
         s.onDeviceInfo = { [weak self] serial, info in
             self?.deviceInfoRead(serial: serial, info: info)
@@ -892,6 +895,11 @@ final class SyncController: ObservableObject {
         saveReleased()
         cardMissing = false
         if pairBusy && serial == selectedSerial { cancelPairing() }
+        if probing, serial == selectedSerial {
+            probeTask?.cancel()
+            cachedSession?.cancelPendingWaits()
+        }
+        linkProblem = nil
         pairingPresented = false
         log("Released device \(serial)")
         if runMode == .sync && serial == selectedSerial {
@@ -1283,7 +1291,7 @@ final class SyncController: ObservableObject {
         }
         let s = session
         s.targetSerial = card.serial
-        s.lockCapable = cardMeta[card.serial]?.lockCapable == true
+        s.lockKnowledge = lockKnowledge(card.serial)
         let reuse = s.isOpen && s.openPeripheralID == card.peripheralUUID
         s.resetForNewOperation(keepLink: reuse)
         do {
