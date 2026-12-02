@@ -28,6 +28,7 @@ private final class FakeCard: CardLockTransport {
     var nonce: UInt32 = 7
     var sent: [[UInt8]] = []
     var dropProvisionReply = false
+    var noA3 = false
 
     func restart() { locked = true; ramKey = nil }
 
@@ -36,7 +37,9 @@ private final class FakeCard: CardLockTransport {
         let op = frame[0]
         switch op {
         case 0xE1: return [90]
-        case 0xA3: return [UInt8](repeating: 0, count: 19)
+        case 0xA3:
+            if noA3 { return nil }
+            return [2, locked ? 0x01 : 0x00] + [UInt8](repeating: 0, count: 17)
         case 0xA6:
             nonce += 1
             return CardLock.encodeLE32(nonce)
@@ -103,7 +106,7 @@ final class CardLockTests: XCTestCase {
         let card = FakeCard()
         let store = MemoryKeyStore()
         let u = CardUnlocker(transport: card, store: store)
-        // Locked card: the "write succeeds, no notification" probe leaves the answer at needsPairing and never pairs by itself.
+        // Locked card: A3 locked=1 with no key leaves the answer at needsPairing and never pairs by itself.
         let first = try await u.unlock(allowPairing: false)
         XCTAssertEqual(first, .needsPairing)
         XCTAssertNil(store.key)
@@ -132,7 +135,8 @@ final class CardLockTests: XCTestCase {
         XCTAssertEqual(store.saves, 1)
 
         let again = try await u.unlock(allowPairing: false)
-        XCTAssertEqual(again, .unlocked(.authenticated))
+        // A3 now reports locked=0 (the card keeps its RAM key), so no auth round is needed.
+        XCTAssertEqual(again, .unlocked(.notLocked))
     }
 
     func testSequenceOrderBatteryChallengeAuth() async throws {
@@ -142,8 +146,8 @@ final class CardLockTests: XCTestCase {
         let u = CardUnlocker(transport: card, store: MemoryKeyStore(key))
         let r = try await u.unlock(allowPairing: false)
         XCTAssertEqual(r, .unlocked(.authenticated))
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xE1, 0xA6, 0xA7])
-        XCTAssertEqual(Array(card.sent[2].dropFirst()), CardLock.authMAC(key: key, nonce: CardLock.encodeLE32(card.nonce)))
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1, 0xA6, 0xA7])
+        XCTAssertEqual(Array(card.sent[3].dropFirst()), CardLock.authMAC(key: key, nonce: CardLock.encodeLE32(card.nonce)))
     }
 
     func testUnlockedCardWithoutKeyIsLeftAlone() async throws {
@@ -153,6 +157,22 @@ final class CardLockTests: XCTestCase {
         let r = try await CardUnlocker(transport: card, store: store).unlock(allowPairing: true)
         XCTAssertEqual(r, .unlocked(.notLocked))
         XCTAssertNil(store.key)
+    }
+
+    func testSilentA3IsALegacyCardWithoutLock() async throws {
+        let card = FakeCard()
+        card.noA3 = true
+        let store = MemoryKeyStore()
+        let r = try await CardUnlocker(transport: card, store: store).unlock(allowPairing: true)
+        XCTAssertEqual(r, .unlocked(.notLocked))
+        XCTAssertNil(store.key)
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1])
+    }
+
+    func testLockedCardWithoutKeyDoesNotProbeWith0x24() async throws {
+        let card = FakeCard()
+        _ = try await CardUnlocker(transport: card, store: MemoryKeyStore()).unlock(allowPairing: false)
+        XCTAssertFalse(card.sent.contains { $0[0] == 0x24 })
     }
 
     func testProvisionWithoutReplyFailsOnceWithoutRetryLoop() async throws {

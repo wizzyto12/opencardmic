@@ -44,7 +44,9 @@ struct CardLockFailure: Error, LocalizedError, Equatable {
 }
 
 /// A3 diagnostics: exactly 20 bytes, [A3, ver, flags, blocked_run, allowed u32, would_block u32, total u32, dropped u32].
-/// The u32 fields are little-endian, like the A6 nonce.
+/// flags: bit0 = locked, bit1 = provisioned.
+/// The u32 fields are little-endian, like the A6 nonce (verified on hardware: allowed=2 and would_block=2 at boot,
+/// dropped incrementing while locked).
 struct CardLockDiagnostics: Equatable {
     let version: Int
     let locked: Bool
@@ -148,7 +150,7 @@ protocol CardKeyStore {
 }
 
 enum UnlockPath: Equatable {
-    /// The card answered normal commands without a key: no lock firmware, or already unlocked.
+    /// A3 said locked=0, or A3 got no reply (older firmware without the lock): a plain card.
     case notLocked
     /// A6 + A7 accepted.
     case authenticated
@@ -175,18 +177,27 @@ struct CardUnlocker {
     var makeKey: () -> [UInt8] = CardLock.generateKey
     var log: (String) -> Void = { _ in }
 
-    /// connect -> battery (always answers) -> if a key exists: A6, A7 (A5 + same key on [A7, 00]) -> done.
-    /// With no key: a plain query tells "not locked" from "locked"; only when `allowPairing` is set a new key is
-    /// generated, stored and provisioned. Never loops: every branch ends after at most one provisioning attempt.
+    /// subscribe -> A3 (allowed while locked, always exactly 20 bytes, so no timeout guessing) -> battery.
+    /// A3 silent: older firmware without the lock, a plain card; carry on exactly as before.
+    /// A3 locked=0: nothing to do. A3 locked=1: with a stored key A6/A7 (A5 + same key on [A7, 00]); with no key
+    /// "needs pairing", and only when `allowPairing` is set a new key is generated, stored and provisioned.
+    /// Never loops: every branch ends after at most one provisioning attempt.
     func unlock(allowPairing: Bool) async throws -> UnlockOutcome {
+        var lockedFlag = false
+        if let a3 = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: replyTimeout),
+           let d = CardLockDiagnostics.parse(a3) {
+            lockedFlag = d.locked
+        } else {
+            log("A3 got no usable reply: treating the card as a plain card without a lock")
+        }
         guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
             return .noResponse
         }
+        guard lockedFlag else { return .unlocked(.notLocked) }
         if let key = store.loadKey(), key.count == CardLock.keyLength {
             guard let nonceReply = try await transport.exchange(CardLock.encodeChallenge(), reply: CardLock.opChallenge, timeout: replyTimeout),
                   let nonce = CardLock.parseNonce(nonceReply) else {
-                // No challenge answer: either a card without the lock, or a dead link.
-                return try await probeOpen() ? .unlocked(.notLocked) : .noResponse
+                return .noResponse
             }
             let mac = CardLock.authMAC(key: key, nonce: nonce)
             guard let auth = try await transport.exchange(CardLock.encodeAuth(mac: mac), reply: CardLock.opAuth, timeout: replyTimeout),
@@ -197,7 +208,6 @@ struct CardUnlocker {
             log("Card rejected the stored key (it restarted and lost its RAM key); re-provisioning silently")
             return try await provision(key) ? .unlocked(.reprovisioned) : .provisionFailed
         }
-        if try await probeOpen() { return .unlocked(.notLocked) }
         guard allowPairing else { return .needsPairing }
         let key = makeKey()
         guard store.saveKey(key) else {
@@ -214,10 +224,5 @@ struct CardUnlocker {
             return false
         }
         return r == [0x01]
-    }
-
-    /// 0x24 (device info) is dropped while locked and answered otherwise.
-    private func probeOpen() async throws -> Bool {
-        try await transport.exchange([CardProtocol.opDeviceInfo], reply: CardProtocol.opDeviceInfo, timeout: replyTimeout) != nil
     }
 }
