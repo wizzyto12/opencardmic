@@ -3,22 +3,9 @@ import Foundation
 /// User-facing strings of the pairing and update flows, in one place so they are consistent and testable.
 enum Copy {
     enum Pairing {
-        static let pressTitle = "Press the button on your device 5 times"
-        static let pressCaption = "Press quickly, one after another."
-        static let installedTitle = "Update installed"
-        static let installedCaption = "Press the button on your device 5 times to reconnect."
-        static let connecting = "Connecting…"
-        static let successTitle = "Device paired"
-        static func successCaption(_ name: String) -> String { return "\(name) is ready to sync." }
-        static let timedOutTitle = "Pairing timed out"
-        static let timedOutCaption = "Keep the device nearby and try again."
-        static let refusedTitle = "Pairing declined"
-        static let refusedCaption = "The device didn't accept pairing."
         static let pair = "Pair"
-        static let tryAgain = "Try Again"
         static let cancel = "Cancel"
         static let done = "Done"
-        static let close = "Close pairing"
     }
 
     enum Server {

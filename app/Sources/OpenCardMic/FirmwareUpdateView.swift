@@ -146,24 +146,26 @@ struct FirmwareUpdateSheet: View {
 
     // MARK: pairing continuation
 
+    /// The update's pair-again step is the setup sheet's device view: same art, marks, copy and result, inside this surface.
     @ViewBuilder
     private var pairing: some View {
-        switch controller.pairingPhase {
-        case .timedOut:
-            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.timedOutTitle, caption: Copy.Pairing.timedOutCaption,
-                       closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
-                       primary: { controller.pairDevice(context: .firmwareInstalled) })
-        case .refused:
-            ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.refusedTitle, caption: Copy.Pairing.refusedCaption,
-                       closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
-                       primary: { controller.pairDevice(context: .firmwareInstalled) })
-        default:
-            // MERGE: replace with SetupDeviceView (pol-setup 2b8f674) using SetupDeviceCopy.model for the update's pair-again.
-            PairingStage(deviceName: name, phase: controller.pairingPhase, installed: true, color: controller.selectedColor, closeLabel: "Close",
-                         onCancel: {
-                             controller.cancelPairing()
-                             close()
-                         }, onDone: close)
+        if let model = SetupDeviceCopy.model(stage: .pairing, pairing: controller.pairingPhase, deviceName: name) {
+            UpdateFrame(leading: model.canCancel ? Copy.Setup.cancel : nil, onLeading: {
+                controller.cancelPairing()
+                close()
+            }, content: {
+                SetupDeviceView(model: model, color: controller.selectedColor)
+            }, actions: {
+                if let action = model.action {
+                    SetupPrimaryButton(title: action.title) {
+                        switch action {
+                        case .done: close()
+                        default: controller.pairDevice(context: .firmwareInstalled)
+                        }
+                    }
+                    .padding(.top, 24)
+                }
+            })
         }
     }
 }

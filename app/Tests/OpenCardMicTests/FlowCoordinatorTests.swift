@@ -97,42 +97,15 @@ final class SetupFlowTests: XCTestCase {
 
 final class CopyTests: XCTestCase {
     func testSpecStringsAreExact() {
-        XCTAssertEqual(Copy.Pairing.pressTitle, "Press the button on your device 5 times")
-        XCTAssertEqual(Copy.Pairing.installedCaption, "Press the button on your device 5 times to reconnect.")
-        XCTAssertEqual(Copy.Pairing.successCaption("Card"), "Card is ready to sync.")
+        XCTAssertEqual(Copy.Setup.scanQR, "Scan QR Code")
+        XCTAssertEqual(Copy.Setup.confirmTitle, "Upload recordings here?")
+        XCTAssertEqual(Copy.Pairing.pair, "Pair")
         XCTAssertEqual(Copy.Update.updated("99.29.13"), "Updated to v99.29.13")
         XCTAssertEqual(Copy.Limited.footer, "Recordings stay on the device.")
     }
 }
 
 final class SheetMotionTests: XCTestCase {
-    func testPairingMotionMatchesTheSpec() {
-        XCTAssertEqual(PairingMotion.fillDuration, 0.30)
-        XCTAssertEqual(PairingMotion.popScale, 1.10)
-        XCTAssertEqual(PairingMotion.popSpringResponse, 0.65)
-        XCTAssertEqual(PairingMotion.popSpringDamping, 0.90)
-        XCTAssertEqual(PairingMotion.popSpringBlend, 0.12)
-        XCTAssertEqual(PairingMotion.popReleaseDelay, 0.24)
-        XCTAssertEqual(PairingMotion.sweepDuration, 0.45)
-        XCTAssertEqual(PairingMotion.checkmarkDuration, 0.36)
-        XCTAssertEqual(PairingMotion.checkmarkStartScale, 0.96)
-        XCTAssertEqual(PairingMotion.detentDuration, 0.35)
-        XCTAssertEqual(PairingMotion.sweepDelay(index: 3, reduceMotion: false), 0.24, accuracy: 1e-9)
-        XCTAssertEqual(PairingMotion.sweepDelay(index: 3, reduceMotion: true), 0, "no stagger with Reduce Motion")
-    }
-
-    func testTimelineAfterTheFifthPress() {
-        let normal = PairingMotion.timeline(reduceMotion: false)
-        XCTAssertEqual(normal.greenStart, 0.70, accuracy: 1e-9)
-        XCTAssertEqual(PairingMotion.sweepEnd(dots: 5, reduceMotion: false), 0.77, accuracy: 1e-9, "the sweep finishes 0.77 s after it starts")
-        XCTAssertEqual(normal.checkmarkStart, 1.77, accuracy: 0.05, "about 1.8 s after the fifth press (7.30 s in the preview)")
-        let reduced = PairingMotion.timeline(reduceMotion: true)
-        XCTAssertEqual(reduced.greenStart, 0.70, accuracy: 1e-9)
-        XCTAssertEqual(reduced.checkmarkStart, 1.10, accuracy: 0.001, "6.60 s in the preview, 1.10 s after the fifth press")
-        XCTAssertLessThan(reduced.checkmarkStart, normal.checkmarkStart)
-    }
-
-
     func testRevisedCopy() {
         XCTAssertEqual(Copy.Update.keepOpenAndNear, "Keep the app open and your phone near the device.")
         XCTAssertEqual(Copy.Update.screenStaysAwake, "Your screen will stay awake.")
