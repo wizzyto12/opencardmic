@@ -47,6 +47,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var heartbeatSeconds: UInt8?
     /// Capabilities remembered for this device with the firmware version they were read on.
     var cachedCaps: (firmware: String, bits: UInt8)?
+    /// The B4 flag byte of the last B3 reply (6-byte reply), for the same firmware version. Not persisted: read again when needed.
+    private var cachedFlagMask: (firmware: String, mask: UInt8?)?
+    /// A heartbeat that was refused for a pending update (02) or stopped by a fault (04) is armed again at the next
+    /// foreground. Once per link for a fault, so there is never a retry loop.
+    private(set) var heartbeatRearmWanted = false
+    private var faultRearmedThisLink = false
     /// The firmware version last known for this device (from its record), the key the capability cache belongs to.
     var knownFirmware: String?
     /// Serials whose clock was read back with B6 in this app run.
@@ -105,7 +111,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, CardDiagPages.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -368,6 +374,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 try await connectOnce(p, timeout: connectTimeout)
                 try await openSession(p)
                 isOpen = true
+                faultRearmedThisLink = false
                 // After the link is open (the configurators need it) and after the unlock, still under the caller's
                 // operation lease. Haptics first, then the heartbeat; neither throws.
                 await postUnlockConfiguration()
@@ -885,6 +892,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             let caps = DeviceCaps.parse(reply)
             if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
             else { cachedCaps = ("", caps?.bits ?? 0) }
+            cachedFlagMask = (firmware ?? "", caps?.flagMask)
             return caps
         } catch {
             if !isCancellationError(error) { log("Capability query failed: \(error.localizedDescription)") }
@@ -895,25 +903,37 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// B3, once per firmware version per device (silent firmware costs one short wait, then it is remembered).
     private func capabilities(firmware: String?) async -> DeviceCaps? {
         if let c = cachedCaps, let f = firmware, c.firmware == f {
-            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+            let mask = cachedFlagMask.flatMap { $0.firmware == f ? $0.mask : nil }
+            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0, flagMask: mask)
         }
         return await queryCapabilities(firmware: firmware)
+    }
+
+    /// Capabilities for B4: a card that advertises B4 flags (bit 6) but whose flag byte isn't known yet (caps restored from
+    /// the stored record) is asked once, because T1 support is that byte's 0x04 bit.
+    private func heartbeatCapabilities(firmware: String?) async -> DeviceCaps? {
+        let caps = await capabilities(firmware: firmware)
+        if let c = caps, c.heartbeatFlags, c.flagMask == nil { return await queryCapabilities(firmware: firmware) ?? c }
+        return caps
     }
 
     /// Gives a lock-capable device that reports the heartbeat capability its B4 interval (0 switches it off). Never
     /// sent to a stock device; failures are logged and ignored.
     func applyHeartbeat(firmware: String?) async {
         guard let wanted = heartbeatSeconds, isOpen, lockKnowledge == .lockCapable else { return }
-        let caps = await capabilities(firmware: firmware)
+        let caps = await heartbeatCapabilities(firmware: firmware)
+        heartbeatRearmWanted = false
         let configurator = HeartbeatConfigurator(exchange: { [self] frame, replyOp in
             drain(replyOp)
             try await send(frame)
             return try await wait(replyOp, timeout: 3)
         })
-        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, version: firmware.flatMap { FirmwareVersion($0) }, wanted: wanted) {
+        let version = firmware.flatMap { FirmwareVersion($0) }
+        let t1 = HeartbeatPolicy.usesT1(caps: caps, version: version, wanted: wanted)
+        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, version: version, wanted: wanted) {
         case .skipped: break
         case .confirmed(let s):
-            log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
+            log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")\(s != 0 && t1 ? " (T1 hrtimer)" : "")")
             if s != 0 {
                 onHeartbeatDeclined?(false)
                 await readHeartbeatDiagnostics(reason: "after B4")
@@ -921,7 +941,72 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .unavailable:
             log("Heartbeat: the device can't arm it now (b4 00 00); calls won't be detected until it reconnects")
             onHeartbeatDeclined?(true)
+        case .otaPending:
+            log("Heartbeat: the device has a firmware update pending (b4 status 02); trying again at the next foreground")
+            heartbeatRearmWanted = true
+        case .stoppedByFault:
+            log("Heartbeat: the device reports it stopped the heartbeat after a fault (b4 00 04)")
+            heartbeatRearmWanted = !faultRearmedThisLink
+            faultRearmedThisLink = true
+            await readHeartbeatPages(reason: "heartbeat fault")
         case .notConfirmed: log("Heartbeat: B4 \(wanted) was not confirmed")
+        }
+    }
+
+    /// The foreground step for a heartbeat that was refused (02) or found stopped by the card: B4 is sent again, once per
+    /// link for a fault and once per foreground for a pending update.
+    func rearmHeartbeatIfNeeded(firmware: String?) async {
+        guard heartbeatRearmWanted, isOpen, lockKnowledge == .lockCapable else { return }
+        heartbeatRearmWanted = false
+        log("Heartbeat: arming again")
+        await applyHeartbeat(firmware: firmware)
+    }
+
+    /// A B4 query (1 byte), asked only while the app wants a heartbeat. `b4 00 04` means the card stopped it after a fault:
+    /// logged, B8 read for the reason, and one re-arm per link.
+    @discardableResult
+    func checkHeartbeatFault(firmware: String?) async -> Bool {
+        guard let wanted = heartbeatSeconds, wanted != 0, isOpen, lockKnowledge == .lockCapable,
+              HeartbeatPolicy.supported(knowledge: lockKnowledge, capabilityBits: (await capabilities(firmware: firmware))?.bits,
+                                        version: firmware.flatMap { FirmwareVersion($0) }) else { return false }
+        do {
+            drain(HeartbeatProtocol.opInterval)
+            try await send(HeartbeatProtocol.encodeQuery())
+            let payload = try await wait(HeartbeatProtocol.opInterval, timeout: 3)
+            guard let reply = HeartbeatProtocol.Reply.parse(payload), reply.faulted else { return false }
+            log("Heartbeat: the card reports it stopped the heartbeat after a fault (b4 00 04)")
+            await readHeartbeatPages(reason: "heartbeat fault")
+            if !faultRearmedThisLink {
+                faultRearmedThisLink = true
+                heartbeatRearmWanted = true
+                await rearmHeartbeatIfNeeded(firmware: firmware)
+            }
+            return true
+        } catch {
+            if !isCancellationError(error) { log("B4 query failed: \(error.localizedDescription)") }
+            return false
+        }
+    }
+
+    /// B8 pages 0 to 2, each logged on one line. Only a lock-capable card whose B3 reply has bit 7 is asked.
+    func readHeartbeatPages(reason: String) async {
+        guard isOpen, lockKnowledge == .lockCapable else { return }
+        let caps = await capabilities(firmware: knownFirmware)
+        guard CardDiagPages.mayRead(knowledge: lockKnowledge, caps: caps) else { return }
+        for page in CardDiagPages.pages {
+            do {
+                drain(CardDiagPages.op)
+                try await send(CardDiagPages.encode(page: page))
+                let payload = try await wait(CardDiagPages.op, timeout: 3)
+                if let parsed = CardDiagPages.parse(payload) {
+                    log(CardDiagPages.line(parsed, reason: reason))
+                } else {
+                    log("B8 p\(page) (\(reason)): no usable reply")
+                }
+            } catch {
+                if !isCancellationError(error) { log("B8 p\(page) (\(reason)) failed: \(error.localizedDescription)") }
+                return
+            }
         }
     }
 

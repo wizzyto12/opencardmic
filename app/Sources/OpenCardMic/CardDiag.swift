@@ -84,6 +84,145 @@ enum CardDiag {
     }
 }
 
+/// B8 (firmware s9p+, B3 caps bit 7): three 20-byte diagnostic pages, authenticated, `B8 [page]`. Replies are
+/// `b8 ver page ...`; an unknown page answers `b8 ver page ff`. The payload below has the opcode removed, so field `n`
+/// of the card's frame is `payload[n - 1]`. Multi-byte fields are little endian.
+enum CardDiagPages {
+    static let op: UInt8 = 0xB8
+    static let pages: ClosedRange<UInt8> = 0...2
+
+    static func encode(page: UInt8) -> [UInt8] { return [op, page] }
+
+    /// Page 0: uptime, clocks and the state flags.
+    struct Clock: Equatable {
+        var flags: UInt8
+        /// Kernel uptime in ms. It does not advance while the card sleeps.
+        var uptimeMs: UInt32
+        /// 32 MHz sleep-compensated counter (wraps every 134 s).
+        var compensatedTicks: UInt32
+        /// PMU 8 Hz counter (125 ms units), counts through sleep.
+        var pmu8Hz: UInt32
+        var wakeLockPartial: UInt8
+        var wakeLockFull: UInt8
+
+        var armed: Bool { return flags & 0x01 != 0 }
+        var timerRunning: Bool { return flags & 0x02 != 0 }
+        /// Legacy kernel-work mode; clear means T1.
+        var legacyMode: Bool { return flags & 0x04 != 0 }
+        var otaBlocksB4: Bool { return flags & 0x08 != 0 }
+        var fault: Bool { return flags & 0x10 != 0 }
+        var alive: Bool { return flags & 0x20 != 0 }
+    }
+
+    /// Page 1: why the heartbeat stopped and the T1 counters.
+    struct Counters: Equatable {
+        var stopReason: UInt8
+        var arm: UInt16
+        var fire: UInt16
+        var submit: UInt16
+        var worker: UInt16
+        var send: UInt16
+        var rearmFail: UInt16
+        var isrSkip: UInt16
+        var stale: UInt16
+    }
+
+    /// Page 2: fault and OTA state.
+    struct Status: Equatable {
+        var lastError: UInt8
+        var otaPending: Bool
+        var otaFileOpen: Bool
+        var fault: UInt8
+        var stopFail: UInt8
+        var otaPhase: UInt8
+        var isrFail: UInt16
+        var flags: UInt8
+        var generation: UInt8
+    }
+
+    enum Page: Equatable {
+        case clock(Clock)
+        case counters(Counters)
+        case status(Status)
+        /// The card doesn't know this page (`b8 ver page ff`).
+        case unknown(page: UInt8)
+    }
+
+    private static func u16(_ p: [UInt8], _ i: Int) -> UInt16 { return UInt16(p[i]) | (UInt16(p[i + 1]) << 8) }
+    private static func u32(_ p: [UInt8], _ i: Int) -> UInt32 {
+        return UInt32(p[i]) | (UInt32(p[i + 1]) << 8) | (UInt32(p[i + 2]) << 16) | (UInt32(p[i + 3]) << 24)
+    }
+
+    /// Payload without the opcode, 19 bytes for a page, 3 for an unknown page.
+    static func parse(_ payload: [UInt8]?) -> Page? {
+        guard let p = payload, p.count >= 3 else { return nil }
+        let page = p[1]
+        if p.count == 3 && p[2] == 0xFF { return .unknown(page: page) }
+        guard p.count >= 19 else { return nil }
+        switch page {
+        case 0:
+            return .clock(Clock(flags: p[2], uptimeMs: u32(p, 3), compensatedTicks: u32(p, 7), pmu8Hz: u32(p, 11),
+                                wakeLockPartial: p[17], wakeLockFull: p[18]))
+        case 1:
+            return .counters(Counters(stopReason: p[2], arm: u16(p, 3), fire: u16(p, 5), submit: u16(p, 7), worker: u16(p, 9),
+                                      send: u16(p, 11), rearmFail: u16(p, 13), isrSkip: u16(p, 15), stale: u16(p, 17)))
+        case 2:
+            return .status(Status(lastError: p[2], otaPending: p[3] != 0, otaFileOpen: p[4] != 0, fault: p[5], stopFail: p[6],
+                                  otaPhase: p[14], isrFail: u16(p, 15), flags: p[17], generation: p[18]))
+        default:
+            return .unknown(page: page)
+        }
+    }
+
+    /// Only a lock-capable card whose B3 reply has bit 7 is ever asked.
+    static func mayRead(knowledge: LockKnowledge, caps: DeviceCaps?) -> Bool {
+        return knowledge == .lockCapable && caps?.pageDiagnostic == true
+    }
+
+    static func stopReasonName(_ r: UInt8) -> String {
+        switch r {
+        case 0: return "none"
+        case 1: return "worker not alive"
+        case 2: return "re-arm failed"
+        case 3: return "command"
+        case 4: return "update"
+        case 5: return "T1 callback found unusable state"
+        case 6: return "T1 submit failed"
+        case 7: return "T1 callback found the work busy"
+        default: return "?\(r)"
+        }
+    }
+
+    static func otaPhaseName(_ p: UInt8) -> String {
+        switch p {
+        case 0: return "none"
+        case 1: return "staging"
+        case 2: return "final"
+        default: return "?\(p)"
+        }
+    }
+
+    /// One line per page, named fields.
+    static func line(_ page: Page, reason: String) -> String {
+        switch page {
+        case .clock(let c):
+            return "B8 p0 (\(reason)): uptime=\(c.uptimeMs) ms compensated=\(c.compensatedTicks) pmu8Hz=\(c.pmu8Hz) "
+                + "armed=\(c.armed ? "yes" : "no") timer=\(c.timerRunning ? "yes" : "no") mode=\(c.legacyMode ? "legacy" : "T1") "
+                + "otaBlocksB4=\(c.otaBlocksB4 ? "yes" : "no") fault=\(c.fault ? "yes" : "no") alive=\(c.alive ? "yes" : "no") "
+                + "wakeLocks=\(c.wakeLockPartial)/\(c.wakeLockFull)"
+        case .counters(let k):
+            return "B8 p1 (\(reason)): stop=\(k.stopReason) (\(stopReasonName(k.stopReason))) arm=\(k.arm) fire=\(k.fire) "
+                + "submit=\(k.submit) worker=\(k.worker) send=\(k.send) rearmFail=\(k.rearmFail) isrSkip=\(k.isrSkip) stale=\(k.stale)"
+        case .status(let s):
+            return "B8 p2 (\(reason)): lastErr=\(s.lastError) fault=\(s.fault) otaPending=\(s.otaPending ? "yes" : "no") "
+                + "otaFile=\(s.otaFileOpen ? "yes" : "no") otaPhase=\(s.otaPhase) (\(otaPhaseName(s.otaPhase))) "
+                + "isrFail=\(s.isrFail) stopFail=\(s.stopFail) flags=0x\(String(format: "%02X", Int(s.flags))) gen=\(s.generation)"
+        case .unknown(let n):
+            return "B8 p\(n) (\(reason)): the card doesn't know this page"
+        }
+    }
+}
+
 /// The observer snapshot is logged only for a heartbeat wake or while a call exists, and at most once per interval.
 enum SnapshotLogPolicy {
     static let interval: TimeInterval = 10

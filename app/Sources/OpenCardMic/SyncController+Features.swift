@@ -147,8 +147,16 @@ extension SyncController {
     func readCardDiagnostics(reason: String) {
         guard let s = cachedSession, s.isOpen, !accessLimited, diagReadThrottle.allow(at: Date()),
               let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        let firmware = selectedSerial.flatMap { cardMeta[$0]?.firmware }
         Task { [weak self] in
             await s.readHeartbeatDiagnostics(reason: reason)
+            if reason == "foreground" {
+                // The same rate limit covers these: a heartbeat the card stopped (or refused for a pending update) is armed
+                // again once, and B8's three pages are logged unless the fault check already read them.
+                let faulted = await s.checkHeartbeatFault(firmware: firmware)
+                await s.rearmHeartbeatIfNeeded(firmware: firmware)
+                if !faulted { await s.readHeartbeatPages(reason: reason) }
+            }
             self?.deviceLease.release(token)
         }
     }

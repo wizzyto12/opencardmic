@@ -424,9 +424,12 @@ final class CallDetectionTests: XCTestCase {
         let open = try XCTUnwrap(src.range(of: "isOpen = true\n"))
         let call = try XCTUnwrap(src.range(of: "await postUnlockConfiguration()"))
         XCTAssertTrue(open.upperBound <= call.lowerBound, "configure only after isOpen = true")
-        // applyHaptics / applyHeartbeat are called only from postUnlockConfiguration
+        // applyHaptics is called only from postUnlockConfiguration; applyHeartbeat from there and from the one-time
+        // re-arm of a heartbeat the card refused (02) or stopped (04), which runs on an already unlocked, open link
         XCTAssertEqual(src.components(separatedBy: "await applyHaptics(").count - 1, 1)
-        XCTAssertEqual(src.components(separatedBy: "await applyHeartbeat(").count - 1, 1)
+        XCTAssertEqual(src.components(separatedBy: "await applyHeartbeat(").count - 1, 2)
+        let rearm = try XCTUnwrap(src.range(of: "func rearmHeartbeatIfNeeded("))
+        XCTAssertTrue(src[rearm.lowerBound...].contains("guard heartbeatRearmWanted, isOpen, lockKnowledge == .lockCapable"))
         let post = try XCTUnwrap(src.range(of: "func postUnlockConfiguration()"))
         let haptics = try XCTUnwrap(src.range(of: "await applyHaptics("))
         XCTAssertTrue(haptics.lowerBound > post.lowerBound)
@@ -971,7 +974,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "B7", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "B7", "B8", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -2564,5 +2567,163 @@ final class SetupCopyTests: XCTestCase {
     func testHeroArtIs120AndNinetyAtAccessibilitySizes() {
         XCTAssertEqual(ArtMetrics.heroHeight(accessibility: false), 120)
         XCTAssertEqual(ArtMetrics.heroHeight(accessibility: true), 90)
+    }
+}
+
+/// Firmware s9s (v99.29.36): B3 has a 6th byte, B4 takes exact lengths, `B4 <secs> 04` is the T1 hrtimer heartbeat, B8 pages.
+final class HeartbeatT1Tests: XCTestCase {
+    private let t1Version = FirmwareVersion(major: 99, minor: 29, patch: 36)
+    private let capsT1 = DeviceCaps(version: 1, bits: 0xFF, maxVib: 4, maxLedDur: 0x96, flagMask: 0x05)
+
+    func testB3SixByteReplyCarriesTheFlagMask() {
+        let caps = DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x05])
+        XCTAssertEqual(caps?.flagMask, 0x05)
+        XCTAssertEqual(caps?.supportsT1Heartbeat, true)
+        XCTAssertEqual(caps?.pageDiagnostic, true)
+        XCTAssertEqual(caps?.heartbeatFlags, true)
+        let old = DeviceCaps.parse([0x01, 0x3F, 0x04, 0x96])
+        XCTAssertNil(old?.flagMask, "the 5-byte reply of older firmware has no flag byte")
+        XCTAssertEqual(old?.supportsT1Heartbeat, false)
+        XCTAssertEqual(DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x01])?.supportsT1Heartbeat, false, "legacy flag only")
+        XCTAssertEqual(DeviceCaps.parse([0x01, 0x3F, 0x04, 0x96, 0x05])?.supportsT1Heartbeat, false, "bit 6 missing")
+    }
+
+    func testFrameChoicePerCapabilityAndVersion() {
+        XCTAssertTrue(HeartbeatPolicy.usesT1(caps: capsT1, version: t1Version, wanted: 7))
+        XCTAssertTrue(HeartbeatPolicy.usesT1(caps: capsT1, version: FirmwareVersion(major: 99, minor: 29, patch: 40), wanted: 7))
+        XCTAssertFalse(HeartbeatPolicy.usesT1(caps: capsT1, version: FirmwareVersion(major: 99, minor: 29, patch: 35), wanted: 7),
+                       "older than 99.29.36 keeps the legacy frame")
+        XCTAssertFalse(HeartbeatPolicy.usesT1(caps: capsT1, version: nil, wanted: 7))
+        XCTAssertFalse(HeartbeatPolicy.usesT1(caps: DeviceCaps(version: 1, bits: 0x3F, maxVib: 0, maxLedDur: 0), version: t1Version, wanted: 7))
+        XCTAssertFalse(HeartbeatPolicy.usesT1(caps: capsT1, version: t1Version, wanted: 0), "switching off is always the 2-byte form")
+        XCTAssertEqual(HeartbeatProtocol.encodeSet(seconds: 7), [0xB4, 7])
+        XCTAssertEqual(HeartbeatProtocol.encodeSetT1(seconds: 7), [0xB4, 7, 0x04])
+    }
+
+    func testAllowlistPermitsExactlyTheT1ThreeByteForm() throws {
+        XCTAssertNoThrow(try CardProtocol.validate([0xB4]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB4, 0]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB4, 7]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB4, 7, 0x04]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 7, 0x02]), "keep-awake is never sent")
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 7, 0x01]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 7, 0x06]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 7, 0x04, 0x00]), "4 bytes: the card changes nothing")
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 0, 0x04]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 2, 0x04]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB4, 61, 0x04]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB8]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB8, 2]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB8, 3]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB8, 0, 0]))
+    }
+
+    private func run(reply: [UInt8]?, caps: DeviceCaps? = nil, version: FirmwareVersion? = nil, wanted: UInt8 = 7)
+        async -> (HeartbeatConfigurator.Outcome, [[UInt8]]) {
+        final class Box { var sent: [[UInt8]] = [] }
+        let box = Box()
+        let cfg = HeartbeatConfigurator(exchange: { frame, _ in box.sent.append(frame); return reply })
+        let o = await cfg.apply(knowledge: .lockCapable, caps: caps ?? capsT1, version: version ?? t1Version, wanted: wanted)
+        return (o, box.sent)
+    }
+
+    func testT1SetIsConfirmedOnlyByTheEchoedFlag() async {
+        let ok = await run(reply: [7, 0x01, 0x04])
+        XCTAssertEqual(ok.0, .confirmed(7))
+        XCTAssertEqual(ok.1, [[0xB4, 7, 0x04]])
+        let wrongMode = await run(reply: [7, 0x01, 0x01])
+        XCTAssertEqual(wrongMode.0, .notConfirmed, "the card ran the legacy timer, not T1")
+    }
+
+    func testOtaPendingIsATryAgainLaterNotAnError() async {
+        let r = await run(reply: [0, 0x02, 0x04])
+        XCTAssertEqual(r.0, .otaPending)
+        XCTAssertEqual(r.1.count, 1, "no retry loop")
+        let legacy = await run(reply: [0, 0x02], caps: DeviceCaps(version: 1, bits: 0x3F, maxVib: 4, maxLedDur: 0x96), version: FirmwareVersion(major: 99, minor: 29, patch: 30))
+        XCTAssertEqual(legacy.0, .otaPending)
+        XCTAssertEqual(legacy.1, [[0xB4, 7]])
+    }
+
+    func testFaultStatusMeansTheCardStoppedTheHeartbeat() async {
+        let r = await run(reply: [0, 0x04])
+        XCTAssertEqual(r.0, .stoppedByFault)
+        XCTAssertEqual(HeartbeatProtocol.Reply.parse([0, 0x04])?.faulted, true)
+        XCTAssertEqual(HeartbeatProtocol.Reply.parse([7, 0x01, 0x04])?.isOK, true)
+        XCTAssertEqual(HeartbeatProtocol.Reply.parse([0, 0x05, 0x02])?.flagRefused, true)
+        XCTAssertNil(HeartbeatProtocol.Reply.parse([7]))
+    }
+
+    func testARefusedFlagFallsBackToTheLegacyFrameOnce() async {
+        final class Box { var sent: [[UInt8]] = [] }
+        let box = Box()
+        let cfg = HeartbeatConfigurator(exchange: { frame, _ in
+            box.sent.append(frame)
+            return frame.count == 3 ? [0, 0x05, frame[2]] : [frame[1], 0x01]
+        })
+        let o = await cfg.apply(knowledge: .lockCapable, caps: capsT1, version: t1Version, wanted: 7)
+        XCTAssertEqual(o, .confirmed(7))
+        XCTAssertEqual(box.sent, [[0xB4, 7, 0x04], [0xB4, 7]])
+    }
+
+    func testDeclinedStillMeansB4ZeroZeroForBothForms() {
+        XCTAssertTrue(HeartbeatProtocol.unavailable(reply: [0, 0], requested: 7))
+        XCTAssertTrue(HeartbeatProtocol.unavailable(reply: [0, 0, 0x04], requested: 7, flags: 0x04))
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: [0, 0, 0x04], requested: 7), "a 2-byte request never gets a flags byte")
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: [0, 0x04, 0x04], requested: 7))
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: [0, 0], requested: 0))
+    }
+
+    // MARK: B8
+
+    private func page(_ n: UInt8, _ bytes: [UInt8]) -> [UInt8] {
+        var p: [UInt8] = [2, n] + bytes
+        while p.count < 19 { p.append(0) }
+        return p
+    }
+
+    func testB8PageZeroParsesUptimeClocksAndFlags() {
+        let uptime: [UInt8] = [0x10, 0x27, 0, 0]            // 10000 ms
+        let ticks: [UInt8] = [0x00, 0x00, 0x01, 0x00]       // 65536
+        let pmu: [UInt8] = [0x2A, 0, 0, 0]
+        let p = page(0, [0x61] + uptime + ticks + pmu + [0, 0, 3, 1])
+        guard case .clock(let c)? = CardDiagPages.parse(p) else { return XCTFail() }
+        XCTAssertEqual(c.uptimeMs, 10000)
+        XCTAssertEqual(c.compensatedTicks, 65536)
+        XCTAssertEqual(c.pmu8Hz, 42)
+        XCTAssertTrue(c.armed)
+        XCTAssertFalse(c.legacyMode, "mode T1")
+        XCTAssertTrue(c.alive)
+        XCTAssertEqual(c.wakeLockPartial, 3)
+        XCTAssertEqual(c.wakeLockFull, 1)
+        XCTAssertTrue(CardDiagPages.line(.clock(c), reason: "foreground").contains("mode=T1"))
+    }
+
+    func testB8PageOneCountersAndStopReason() {
+        let p = page(1, [7, 5, 0, 4, 0, 4, 0, 4, 0, 4, 0, 1, 0, 2, 0, 3, 0])
+        guard case .counters(let k)? = CardDiagPages.parse(p) else { return XCTFail() }
+        XCTAssertEqual(k.stopReason, 7)
+        XCTAssertEqual([k.arm, k.fire, k.submit, k.worker, k.send, k.rearmFail, k.isrSkip, k.stale], [5, 4, 4, 4, 4, 1, 2, 3])
+        XCTAssertTrue(CardDiagPages.line(.counters(k), reason: "x").contains("T1 callback found the work busy"))
+    }
+
+    func testB8PageTwoFaultOtaAndGeneration() {
+        let p = page(2, [9, 0, 1, 4, 0] + [UInt8](repeating: 0, count: 7) + [0, 2, 1, 0, 0x04, 6])
+        // layout: lastErr pending file fault stopFail, 7 wake-lock counts, ota phase isrFail(2) flags gen
+        guard case .status(let s)? = CardDiagPages.parse(p) else { return XCTFail() }
+        XCTAssertEqual(s.lastError, 9)
+        XCTAssertFalse(s.otaPending)
+        XCTAssertTrue(s.otaFileOpen)
+        XCTAssertEqual(s.fault, 4)
+        XCTAssertEqual(s.otaPhase, 0)
+    }
+
+    func testB8UnknownPageAndShortReplies() {
+        XCTAssertEqual(CardDiagPages.parse([2, 3, 0xFF]), .unknown(page: 3))
+        XCTAssertNil(CardDiagPages.parse([2, 0, 1]))
+        XCTAssertNil(CardDiagPages.parse(nil))
+        XCTAssertTrue(CardDiagPages.mayRead(knowledge: .lockCapable, caps: capsT1))
+        XCTAssertFalse(CardDiagPages.mayRead(knowledge: .stock, caps: capsT1))
+        XCTAssertFalse(CardDiagPages.mayRead(knowledge: .lockCapable, caps: DeviceCaps(version: 1, bits: 0x3F, maxVib: 0, maxLedDur: 0)))
+        XCTAssertEqual(CardDiagPages.encode(page: 2), [0xB8, 2])
     }
 }

@@ -41,6 +41,8 @@ struct DeviceCaps: Equatable {
     var bits: UInt8
     var maxVib: UInt8
     var maxLedDur: UInt8
+    /// B3 payload byte 5 (firmware s9q and later, a 6-byte reply): the B4 flag bits the card accepts. nil on shorter replies.
+    var flagMask: UInt8? = nil
 
     var haptics: Bool { return bits & 0x01 != 0 }
     var vibrate: Bool { return bits & 0x02 != 0 }
@@ -50,11 +52,17 @@ struct DeviceCaps: Equatable {
     var localClock: Bool { return bits & 0x10 != 0 }
     /// Bit 5 (s9o+): the B7 diagnostic exists. Not used yet; unknown bits never change behaviour.
     var diagnostic: Bool { return bits & 0x20 != 0 }
+    /// Bit 6 (s9p+): B4 takes a flags byte. Bit 7: the B8 diagnostic pages exist.
+    var heartbeatFlags: Bool { return bits & 0x40 != 0 }
+    var pageDiagnostic: Bool { return bits & 0x80 != 0 }
+    /// The card accepts `B4 <secs> 04` (T1 hrtimer): bit 6 and the 0x04 bit of the accepted-flags byte.
+    var supportsT1Heartbeat: Bool { return heartbeatFlags && (flagMask ?? 0) & HeartbeatProtocol.flagT1 != 0 }
 
     /// Payload without the opcode.
     static func parse(_ payload: [UInt8]?) -> DeviceCaps? {
         guard let p = payload, p.count >= 2 else { return nil }
-        return DeviceCaps(version: p[0], bits: p[1], maxVib: p.count > 2 ? p[2] : 0, maxLedDur: p.count > 3 ? p[3] : 0)
+        return DeviceCaps(version: p[0], bits: p[1], maxVib: p.count > 2 ? p[2] : 0, maxLedDur: p.count > 3 ? p[3] : 0,
+                          flagMask: p.count > 4 ? p[4] : nil)
     }
 }
 
@@ -87,19 +95,48 @@ struct HeartbeatTracker {
 enum HeartbeatProtocol {
     static let opHeartbeat: UInt8 = 0xB5
     static let opInterval: UInt8 = 0xB4
+    /// B4 flag bit: the vendor T1 hrtimer, which keeps beating while the card sleeps on battery.
+    static let flagT1: UInt8 = 0x04
+    /// Keep-awake. Refused by the card and never sent by the app.
+    static let flagKeepAwake: UInt8 = 0x02
+    /// Lengths are exact on the card: 1 byte = query, 2 = legacy set, 3 = set with flags, 4 or more = invalid.
     static func encodeSet(seconds: UInt8) -> [UInt8] { return [opInterval, seconds] }
+    static func encodeSetT1(seconds: UInt8) -> [UInt8] { return [opInterval, seconds, flagT1] }
     static func encodeQuery() -> [UInt8] { return [opInterval] }
+
+    /// Reply `B4 period status [flags]` (payload without the opcode).
+    struct Reply: Equatable {
+        var period: UInt8
+        var status: UInt8
+        var flags: UInt8?
+
+        static func parse(_ payload: [UInt8]?) -> Reply? {
+            guard let p = payload, p.count >= 2 else { return nil }
+            return Reply(period: p[0], status: p[1], flags: p.count > 2 ? p[2] : nil)
+        }
+
+        var isOK: Bool { return status == 0x01 }
+        /// 02: a firmware update is pending or open; the card takes no heartbeat now. Try again later.
+        var otaPending: Bool { return status == 0x02 }
+        /// 04: the card stopped the heartbeat after a fault (`b4 00 04`); B8 holds the reason.
+        var faulted: Bool { return status == 0x04 }
+        /// 05: the flag bits aren't supported; nothing was changed.
+        var flagRefused: Bool { return status == 0x05 }
+    }
 
     /// Reply `B4 secs status` (payload without the opcode); status 01 ok, 00 refused.
     /// `b4 00 00` to a non-zero request: the card can't arm the heartbeat now (s9n+: after an unclean restart, until a
     /// later connection). Only this exact reply counts; anything else stays "not confirmed".
-    static func unavailable(reply: [UInt8]?, requested: UInt8) -> Bool {
-        return requested != 0 && reply == [0x00, 0x00]
+    static func unavailable(reply: [UInt8]?, requested: UInt8, flags: UInt8? = nil) -> Bool {
+        guard requested != 0, let r = Reply.parse(reply) else { return false }
+        return r.period == 0 && r.status == 0x00 && (flags != nil || reply?.count == 2)
     }
 
-    static func confirmed(reply: [UInt8]?, seconds: UInt8) -> Bool {
-        guard let r = reply, r.count >= 2 else { return false }
-        return r[0] == seconds && r[1] == 0x01
+    /// `flags`: the flags byte that was sent, if any; the 3-byte reply must echo it.
+    static func confirmed(reply: [UInt8]?, seconds: UInt8, flags: UInt8? = nil) -> Bool {
+        guard let r = Reply.parse(reply) else { return false }
+        if let f = flags, r.flags != f { return false }
+        return r.period == seconds && r.isOK
     }
 }
 
@@ -125,6 +162,16 @@ enum HeartbeatPolicy {
         return v >= minFirmware
     }
 
+    /// First firmware that runs the T1 hrtimer heartbeat in the form the app sends (s9s).
+    static let minT1Firmware = FirmwareVersion(major: 99, minor: 29, patch: 36)
+
+    /// `B4 <secs> 04` only for a card that advertises T1 (B3 bit 6 and flag byte 0x04) on firmware 99.29.36 or later;
+    /// everything else, including every older firmware, gets the 2-byte legacy form. Switching off is always legacy.
+    static func usesT1(caps: DeviceCaps?, version: FirmwareVersion?, wanted: UInt8) -> Bool {
+        guard wanted != 0, caps?.supportsT1Heartbeat == true, let v = version else { return false }
+        return v >= minT1Firmware
+    }
+
     /// Whether any B4 may be sent at all (also B4 00: it is unnecessary on firmware that can't run the heartbeat).
     static func mayConfigure(knowledge: LockKnowledge, caps: DeviceCaps?, version: FirmwareVersion?) -> Bool {
         return supported(knowledge: knowledge, capabilityBits: caps?.bits, version: version)
@@ -147,6 +194,10 @@ struct HeartbeatConfigurator {
         case notConfirmed
         /// `b4 00 00`: the card declines the heartbeat. A notice only, no fallback and no retry.
         case unavailable
+        /// Status 02: a firmware update is pending. Not an error; asked again at the next foreground or connect.
+        case otaPending
+        /// Status 04: the card had stopped the heartbeat after a fault (`b4 00 04`).
+        case stoppedByFault
     }
 
     /// A lost reply (silence) is asked again once; an explicit refusal (`status 00`) is not repeated.
@@ -154,13 +205,38 @@ struct HeartbeatConfigurator {
 
     func apply(knowledge: LockKnowledge, caps: DeviceCaps?, version: FirmwareVersion?, wanted: UInt8) async -> Outcome {
         guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps, version: version) else { return .skipped }
-        for _ in 0..<max(1, attempts) {
-            if let reply = (try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)) ?? nil {
-                if HeartbeatProtocol.unavailable(reply: reply, requested: wanted) { return .unavailable }
-                return HeartbeatProtocol.confirmed(reply: reply, seconds: wanted) ? .confirmed(wanted) : .notConfirmed
+        if HeartbeatPolicy.usesT1(caps: caps, version: version, wanted: wanted) {
+            let outcome = await send(HeartbeatProtocol.encodeSetT1(seconds: wanted), wanted: wanted, flags: HeartbeatProtocol.flagT1)
+            if case .flagRefusedFallback = outcome {
+                return await send(HeartbeatProtocol.encodeSet(seconds: wanted), wanted: wanted, flags: nil).result
+            }
+            return outcome.result
+        }
+        return await send(HeartbeatProtocol.encodeSet(seconds: wanted), wanted: wanted, flags: nil).result
+    }
+
+    private enum Step {
+        case done(Outcome)
+        case flagRefusedFallback
+        var result: Outcome {
+            switch self {
+            case .done(let o): return o
+            case .flagRefusedFallback: return .notConfirmed
             }
         }
-        return .notConfirmed
+    }
+
+    private func send(_ frame: [UInt8], wanted: UInt8, flags: UInt8?) async -> Step {
+        for _ in 0..<max(1, attempts) {
+            guard let payload = (try? await exchange(frame, HeartbeatProtocol.opInterval)) ?? nil else { continue }
+            if HeartbeatProtocol.unavailable(reply: payload, requested: wanted, flags: flags) { return .done(.unavailable) }
+            guard let reply = HeartbeatProtocol.Reply.parse(payload) else { return .done(.notConfirmed) }
+            if reply.otaPending { return .done(.otaPending) }
+            if reply.faulted { return .done(.stoppedByFault) }
+            if reply.flagRefused { return flags != nil ? .flagRefusedFallback : .done(.notConfirmed) }
+            return .done(HeartbeatProtocol.confirmed(reply: payload, seconds: wanted, flags: flags) ? .confirmed(wanted) : .notConfirmed)
+        }
+        return .done(.notConfirmed)
     }
 }
 
