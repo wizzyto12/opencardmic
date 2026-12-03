@@ -108,6 +108,10 @@ class StoreTests(unittest.TestCase):
 
 
 class EndpointTests(Base):
+    def setUp(self):
+        super().setUp()
+        phonelogs._hits.clear()
+
     def post(self, body, headers=None, token=UPLOAD_TOKEN):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         h = {"Content-Length": str(len(body)), "Content-Encoding": "gzip",

@@ -34,6 +34,7 @@ jobs:
           set -euo pipefail
           cd app
           xcodegen generate
+          echo "CFBundleVersion for this build: ${{ github.run_number }}"
 
       - name: Build unsigned Release for device
         run: |
@@ -49,6 +50,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             build 2>&1 | tee build.log
 
       - name: Package ipa
@@ -60,6 +62,8 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/OpenCardMic.app Payload/
           zip -qry OpenCardMic.ipa Payload
           ls -la OpenCardMic.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" Payload/OpenCardMic.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/OpenCardMic.app/Info.plist)" = "${{ github.run_number }}"
 
       - name: Upload ipa
         uses: actions/upload-artifact@v4

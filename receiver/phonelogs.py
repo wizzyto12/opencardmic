@@ -8,12 +8,15 @@ from __future__ import annotations
 import gzip
 import os
 import re
+import threading
 import time
 import zlib
 from datetime import datetime, timedelta, timezone
 
-MAX_COMPRESSED = 256 * 1024
-MAX_TEXT = 2 * 1024 * 1024
+MAX_COMPRESSED = 1024 * 1024
+MAX_TEXT = 8 * 1024 * 1024
+PER_INSTALL_PER_MINUTE = 20
+GLOBAL_PER_MINUTE = 60
 DAY_CAP = 5 * 1024 * 1024
 RETENTION_DAYS = 30
 
@@ -28,6 +31,27 @@ _SECRET_PATTERNS = [
     re.compile(r"(?i)([?&](?:token|key|access_key|access-token)=)[^&\s\"']+"),
     re.compile(r"(?i)(\"?(?:token|access_key|secret)\"?\s*[:=]\s*\"?)[A-Za-z0-9._~+/=-]{8,}"),
 ]
+
+
+_write_lock = threading.Lock()
+_rate_lock = threading.Lock()
+_hits = {}
+
+
+def rate_limited(install, now=None):
+    """True when this install (or everyone together) has sent too many uploads in the last minute."""
+    now = time.monotonic() if now is None else now
+    with _rate_lock:
+        for key in list(_hits):
+            _hits[key] = [t for t in _hits[key] if now - t < 60]
+            if not _hits[key]:
+                del _hits[key]
+        mine = _hits.setdefault(install, [])
+        total = sum(len(v) for v in _hits.values())
+        if len(mine) >= PER_INSTALL_PER_MINUTE or total >= GLOBAL_PER_MINUTE:
+            return True
+        mine.append(now)
+        return False
 
 
 class LogError(Exception):
@@ -92,21 +116,22 @@ def store(data_dir, install, app_version, serials, text, secrets=(), now=None):
     lines = [l for l in lines if l != ""]
     header = f"# upload {now.strftime('%Y-%m-%dT%H:%M:%SZ')} app={version} serials={','.join(serial_list) or '-'} lines={len(lines)}"
     blob = (header + "\n" + "\n".join(lines) + "\n").encode("utf-8")
-    used = os.path.getsize(path) if os.path.exists(path) else 0
-    room = DAY_CAP - used
-    if room <= 0 or _is_capped(path, used):
-        return 0, True
-    capped = len(blob) > room
-    if capped:
-        blob = blob[:max(0, room - len(CAP_MARKER))]
-        cut = blob.rfind(b"\n")
-        blob = (blob[:cut + 1] if cut >= 0 else b"") + CAP_MARKER
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, blob)
-    finally:
-        os.close(fd)
-    return len(blob), capped
+    with _write_lock:
+        used = os.path.getsize(path) if os.path.exists(path) else 0
+        room = DAY_CAP - used
+        if room <= 0 or _is_capped(path, used):
+            return 0, True
+        capped = len(blob) > room
+        if capped:
+            blob = blob[:max(0, room - len(CAP_MARKER))]
+            cut = blob.rfind(b"\n")
+            blob = (blob[:cut + 1] if cut >= 0 else b"") + CAP_MARKER
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, blob)
+        finally:
+            os.close(fd)
+        return len(blob), capped
 
 
 def prune(data_dir, days=RETENTION_DAYS, now=None):

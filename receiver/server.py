@@ -40,6 +40,7 @@ import catalog as catalog_mod
 import firmware as firmware_mod
 import live as live_mod
 import phonelogs as phonelogs_mod
+import sidestore as sidestore_mod
 
 VERSION = "1.0.0"
 API = 1
@@ -1021,6 +1022,13 @@ def recorded_at_local(stem):
     return f"{stem[0:4]}-{stem[4:6]}-{stem[6:8]}T{stem[9:11]}:{stem[11:13]}:{stem[13:15]}"
 
 
+def shown_path(path):
+    """A request path as it may appear in the server's own log: the SideStore secret never does."""
+    if path.startswith("/sidestore/"):
+        return "/sidestore/<secret>/" + path.rsplit("/", 1)[-1][:40]
+    return path
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "opencardmic"
@@ -1052,8 +1060,9 @@ class Handler(BaseHTTPRequestHandler):
         self._status = code
 
     def _done(self, name, size, t0):
+        shown = shown_path(urlsplit(self.path).path)
         log.info("%s %s name=%s size=%s -> %s in %.2fs", self.command,
-                 urlsplit(self.path).path, name, size, getattr(self, "_status", "?"),
+                 shown, name, size, getattr(self, "_status", "?"),
                  time.monotonic() - t0)
 
     def _drain(self, remaining):
@@ -1102,16 +1111,43 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
             self._status = "client-error"
             self.close_connection = True
-            log.warning("client error on GET %s: %s", path, e)
+            log.warning("client error on GET %s: %s", shown_path(path), e)
         except Exception:
-            log.exception("GET %s failed", path)
+            log.exception("GET %s failed", shown_path(path))
             try:
                 self._send(500, {"error": "internal error"}, close=True)
             except Exception:
                 self.close_connection = True
         self._done("-", "-", t0)
 
+    def _sidestore(self, path, head):
+        """Unauthenticated, only below the secret path. Wrong secret, unknown file and any other shape answer alike."""
+        m = sidestore_mod.ROUTE.match(path)
+        if m is None or not sidestore_mod.secret_matches(Config.dir, m.group(1)):
+            return self._send(404, {"error": "not found"})
+        kind = m.group(2)
+        if kind == "source.json":
+            doc = sidestore_mod.source_document(Config.dir, Config.public_url)
+            return self._send_raw(200, "application/json", json.dumps(doc, indent=1).encode(), False,
+                                  {"X-Content-Type-Options": "nosniff"})
+        file_path = sidestore_mod.resolve_file(Config.dir, kind, m.group(3))
+        if file_path is None:
+            return self._send(404, {"error": "not found"})
+        try:
+            fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return self._send(404, {"error": "not found"})
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return self._send(404, {"error": "not found"})
+            ctype = "image/png" if kind == "icon.png" else "application/octet-stream"
+            self._serve_ranged(f, st.st_size, ctype, f'"{st.st_size}-{int(st.st_mtime)}"', "private, max-age=300",
+                               "inline" if kind == "icon.png" else f'attachment; filename="{kind}"', head)
+
     def _get(self, t0, parts, path, head=False):
+        if path.startswith("/sidestore/"):
+            return self._sidestore(path, head)
         if path == "/v1/ping":
             self._send(200, {"ok": True, "app": "opencardmic", "api": API})
         elif path == "/setup":
@@ -1705,6 +1741,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if "gzip" not in (self.headers.get("Content-Encoding") or "").lower():
                 raise phonelogs_mod.LogError(415, "Content-Encoding: gzip required")
+            install_id = (self.headers.get("X-OCM-Install") or "").strip()
+            if not phonelogs_mod.INSTALL_RE.match(install_id):
+                raise phonelogs_mod.LogError(400, "bad install id")
+            if phonelogs_mod.rate_limited(install_id):
+                raise phonelogs_mod.LogError(429, "too many uploads")
             text = phonelogs_mod.decompress(raw)
             serials = [x.strip() for x in (self.headers.get("X-OCM-Serials") or "").split(",") if x.strip()]
             stored, capped = phonelogs_mod.store(Config.dir, (self.headers.get("X-OCM-Install") or "").strip(),
@@ -1988,9 +2029,9 @@ def configure(directory, token, name="OpenCardMic", ogg=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer", "firmware", "logs"], default="serve",
+    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer", "firmware", "logs", "app"], default="serve",
                     help="serve (default), qr: print the pairing QR code and exit, or "
-                         "consumer add|rotate|revoke|list, firmware add|list|remove, or logs list|show")
+                         "consumer add|rotate|revoke|list, firmware add|list|remove, logs list|show, or app add|list|secret")
     ap.add_argument("args", nargs="*", help="arguments of the consumer command")
     ap.add_argument("--host", default=os.environ.get("OCM_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("OCM_PORT", "8791")))
@@ -2016,6 +2057,9 @@ def main():
                     default=float(os.environ.get("OCM_LIVE_RETENTION_DAYS", live_mod.L.retention_days)),
                     help="days the live spool and saved Ogg are kept after a session ends; 0 keeps them forever "
                          "(env OCM_LIVE_RETENTION_DAYS, default 7)")
+    ap.add_argument("--ipa", help="app add: path of the IPA to publish")
+    ap.add_argument("--notes", help="app add: what's new in this build")
+    ap.add_argument("--icon", help="app add: PNG used as the app icon in the SideStore source")
     ap.add_argument("--id", help="firmware add: release id")
     ap.add_argument("--model", help="firmware add: device model")
     ap.add_argument("--serial-prefix", action="append", default=[], help="firmware add: serial prefix (repeatable)")
@@ -2032,6 +2076,9 @@ def main():
         os.makedirs(a.dir, exist_ok=True)
         cat = catalog_mod.Catalog(os.path.abspath(a.dir))
         sys.exit(consumer_cli(cat, a.args, scopes=[x for x in a.scopes.split(",") if x] if a.scopes else None))
+    if a.command == "app":
+        sys.exit(sidestore_mod.app_cli(os.path.abspath(a.dir), a.args, {"ipa": a.ipa, "notes": a.notes, "icon": a.icon},
+                                       sys.stdout, sys.stderr, public_url=a.public_url or ""))
     if a.command == "logs":
         sys.exit(phonelogs_mod.logs_cli(os.path.abspath(a.dir), a.args, sys.stdout, sys.stderr))
     if a.command == "firmware":
