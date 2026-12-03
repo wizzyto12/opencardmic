@@ -126,10 +126,17 @@ struct HeartbeatConfigurator {
         case notConfirmed
     }
 
+    /// A lost reply (silence) is asked again once; an explicit refusal (`status 00`) is not repeated.
+    var attempts = 2
+
     func apply(knowledge: LockKnowledge, caps: DeviceCaps?, wanted: UInt8) async -> Outcome {
         guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps) else { return .skipped }
-        let reply = try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)
-        return HeartbeatProtocol.confirmed(reply: reply ?? nil, seconds: wanted) ? .confirmed(wanted) : .notConfirmed
+        for _ in 0..<max(1, attempts) {
+            if let reply = (try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)) ?? nil {
+                return HeartbeatProtocol.confirmed(reply: reply, seconds: wanted) ? .confirmed(wanted) : .notConfirmed
+            }
+        }
+        return .notConfirmed
     }
 }
 

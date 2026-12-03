@@ -197,6 +197,39 @@ enum UnlockOutcome: Equatable {
     case noResponse
 }
 
+/// Newer firmware sends each reply as one notification and drops it when its buffer pool is momentarily empty (no retry
+/// on the device). A missing reply is therefore not an answer: an idempotent request is asked again, a bounded number of
+/// times, with the wait split over the attempts so the total stays what it was. Never use this for a request that must
+/// not be repeated (A7 for the same nonce, E6, start/stop recording, delete).
+enum ReplyRetry {
+    static let attempts = 3
+
+    /// Equal slices of `total`, at least `minimum` long.
+    static func slices(total: Double, attempts: Int = ReplyRetry.attempts, minimum: Double = 1.2) -> [Double] {
+        let n = max(1, attempts)
+        return Array(repeating: max(minimum, total / Double(n)), count: n)
+    }
+
+    /// Calls `exchange(wait)` until a reply arrives; nil only when every attempt stayed silent. `retried` says whether
+    /// the reply came after at least one resend.
+    static func firstReply(waits: [Double],
+                           _ exchange: (Double) async throws -> [UInt8]?) async rethrows -> (reply: [UInt8]?, retried: Bool) {
+        for (i, w) in waits.enumerated() {
+            if let r = try await exchange(w) { return (r, i > 0) }
+        }
+        return (nil, waits.count > 1)
+    }
+}
+
+extension CardLockTransport {
+    /// An idempotent request, resent when its reply is lost.
+    func exchangeRetrying(_ frame: [UInt8], reply: UInt8, total: Double, attempts: Int = ReplyRetry.attempts) async throws -> (reply: [UInt8]?, retried: Bool) {
+        return try await ReplyRetry.firstReply(waits: ReplyRetry.slices(total: total, attempts: attempts)) {
+            try await self.exchange(frame, reply: reply, timeout: $0)
+        }
+    }
+}
+
 /// What the app knows about a device's lock firmware, remembered per serial.
 enum LockKnowledge: Equatable {
     /// Never answered A3.
@@ -261,12 +294,12 @@ struct CardUnlocker {
         case .unknown: a3Wait = LinkTimeouts.a3Unknown
         case .stock: a3Wait = LinkTimeouts.a3Stock
         }
-        let a3Reply = try await transport.exchange(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, timeout: a3Wait)
+        let a3Reply = try await transport.exchangeRetrying(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, total: a3Wait).reply
         guard let a3 = a3Reply, let d = CardLockDiagnostics.parse(a3) else {
             switch knowledge {
             case .lockCapable:
-                // Never "stock", never an error shown for a single slow answer: the caller reconnects and retries.
-                log("A3 got no reply from a device that has answered it before: a slow link")
+                // Never "stock", never an error shown for lost replies: the caller reconnects and retries.
+                log("A3 got no reply from a device that has answered it before: a slow link or lost replies")
                 return .noResponse
             case .stock:
                 log("A3 got no reply from a device known to be plain: legacy handshake")
@@ -279,8 +312,9 @@ struct CardUnlocker {
                 _ = try await transport.exchange(CardProtocol.encodeBind(), reply: CardProtocol.opBind, timeout: LinkTimeouts.noReplyWait)
                 _ = try await transport.exchange(CardProtocol.encodeRtc(CardProtocol.deviceRtcEpoch(now: now(), timeZone: .current)),
                                                  reply: CardProtocol.opRtc, timeout: LinkTimeouts.noReplyWait)
-                if try await transport.exchange(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo), reply: CardProtocol.opDeviceInfo,
-                                                timeout: LinkTimeouts.a3Unknown) != nil {
+                let probe = try await transport.exchangeRetrying(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo),
+                                                                 reply: CardProtocol.opDeviceInfo, total: LinkTimeouts.a3Unknown)
+                if probe.reply != nil {
                     log("24 answered but A3 did not: a plain card without a lock")
                     onKnowledge(.stock)
                     return .unlocked(.notLocked)
@@ -291,26 +325,45 @@ struct CardUnlocker {
         }
         onKnowledge(.lockCapable)
         // E1 is on the allowed list while locked (s6a), so it works as the liveness check either way.
-        guard try await transport.exchange([CardProtocol.opBattery], reply: CardProtocol.opBattery, timeout: replyTimeout) != nil else {
+        guard try await transport.exchangeRetrying([CardProtocol.opBattery], reply: CardProtocol.opBattery, total: replyTimeout).reply != nil else {
             return .noResponse
         }
         if !d.locked { return .unlocked(.notLocked) }
         if !pairing {
             guard let key = store.loadKey(), key.count == CardLock.keyLength else { return .needsPairing }
-            guard let nonceReply = try await transport.exchange(CardLock.encodeChallenge(), reply: CardLock.opChallenge, timeout: replyTimeout),
-                  let nonce = CardLock.parseNonce(nonceReply) else {
-                return .noResponse
+            return try await authenticate(key: key)
+        }
+        return try await pair(progress: progress)
+    }
+
+    /// A6 then A7 with the stored key. A nonce can be used once: when the A7 reply is lost the round starts again at A6
+    /// (a new nonce), A7 is never sent twice for the same nonce. A refused A7 (`A7 00`) means "pair again" only when the
+    /// round was clean; after a resent A6 the nonce the MAC was made from may not be the one the device holds, so that
+    /// round is repeated instead of sending the user to pairing.
+    private func authenticate(key: [UInt8]) async throws -> UnlockOutcome {
+        let rounds = 3
+        for round in 1...rounds {
+            let challenge = try await transport.exchangeRetrying(CardLock.encodeChallenge(), reply: CardLock.opChallenge, total: replyTimeout)
+            guard let nonceReply = challenge.reply, let nonce = CardLock.parseNonce(nonceReply) else {
+                log("A6 got no reply (round \(round))")
+                continue
             }
             let mac = CardLock.authMAC(key: key, nonce: nonce)
             guard let auth = try await transport.exchange(CardLock.encodeAuth(mac: mac), reply: CardLock.opAuth, timeout: replyTimeout),
                   auth.count == 1 else {
-                return .noResponse
+                log("A7 got no reply (round \(round)): starting again at A6 with a new nonce")
+                continue
             }
             if auth[0] == 0x01 { return .unlocked(.authenticated) }
+            if challenge.retried && round < rounds {
+                log("A7 refused after a resent A6: the nonce may not match, starting again")
+                continue
+            }
             log("Device rejected the stored key (it restarted); pairing is needed")
             return .needsPairing
         }
-        return try await pair(progress: progress)
+        // Lost replies are a link problem, never "locked" or "pairing needed".
+        return .noResponse
     }
 
     /// Polls A8 until the pairing window is open, then sends A5 with a NEW random key (stored first, so a lost
@@ -318,7 +371,7 @@ struct CardUnlocker {
     private func pair(progress: ((Int) -> Void)?) async throws -> UnlockOutcome {
         let deadline = now().addingTimeInterval(pairWindow)
         while true {
-            guard let reply = try await transport.exchange(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, timeout: replyTimeout),
+            guard let reply = try await transport.exchangeRetrying(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, total: replyTimeout).reply,
                   let st = CardPairingState.parse(reply) else {
                 return .noResponse
             }
@@ -332,11 +385,18 @@ struct CardUnlocker {
             log("Couldn't save the new key to the Keychain; not sending it to the device")
             return .pairRejected
         }
-        guard let r = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout),
-              r == [0x01] else {
-            return .pairRejected
+        let provision = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout)
+        if let r = provision { return r == [0x01] ? .unlocked(.paired) : .pairRejected }
+        // The reply was lost. The key may have been stored on the device: ask A3, which reports this connection's state.
+        log("A5 got no reply: checking with A3 whether the device took the key")
+        let check = try await transport.exchangeRetrying(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, total: replyTimeout).reply
+        guard let a3 = check, let d = CardLockDiagnostics.parse(a3) else { return .noResponse }
+        if !d.locked { return .unlocked(.paired) }
+        // Still locked: the device did not take it. Once more, inside the same window.
+        if let r = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout) {
+            return r == [0x01] ? .unlocked(.paired) : .pairRejected
         }
-        return .unlocked(.paired)
+        return .noResponse
     }
 }
 

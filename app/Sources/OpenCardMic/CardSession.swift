@@ -602,9 +602,14 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             freshHandshakeInfo = nil
             if Date().timeIntervalSince(at) < 3 { return info }
         }
-        drain(CardProtocol.opDeviceInfo)
-        try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
-        guard let payload = try await wait(CardProtocol.opDeviceInfo, timeout: LinkTimeouts.command) else {
+        // A read, safe to repeat: a lost reply is asked for again within the same total wait.
+        let waits = ReplyRetry.slices(total: LinkTimeouts.command)
+        let got = try await ReplyRetry.firstReply(waits: waits) { [self] w in
+            drain(CardProtocol.opDeviceInfo)
+            try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
+            return try await wait(CardProtocol.opDeviceInfo, timeout: w)
+        }
+        guard let payload = got.reply else {
             throw SyncFailure("No response to 24 (device info)")
         }
         guard let info = CardProtocol.parseDeviceInfo(payload) else {
@@ -634,10 +639,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .no:
             return
         case .askCapability:
-            drain(CardProtocol.opCapability)
             do {
-                try await send([CardProtocol.opCapability])
-                let reply = try await wait(CardProtocol.opCapability, timeout: LinkTimeouts.noReplyWait * 6)
+                let reply = try await ReplyRetry.firstReply(waits: [1.2, 1.2]) { [self] w in
+                    drain(CardProtocol.opCapability)
+                    try await send([CardProtocol.opCapability])
+                    return try await wait(CardProtocol.opCapability, timeout: w)
+                }.reply
                 guard Haptics.supportsHaptics(capabilityReply: reply) else {
                     log("Haptics: the device doesn't report the capability")
                     return
@@ -650,11 +657,14 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .send:
             break
         }
-        drain(CardProtocol.opHaptics)
         do {
-            try await send([CardProtocol.opHaptics, mask])
-            let reply = try await wait(CardProtocol.opHaptics, timeout: 3)
-            log("Haptics mask \(mask): \(Haptics.accepted(reply: reply, mask: mask) ? "accepted" : "not confirmed")")
+            // Silence is a lost reply: once more. An explicit `status 00` is not repeated.
+            let got = try await ReplyRetry.firstReply(waits: [2.5, 2.5]) { [self] w in
+                drain(CardProtocol.opHaptics)
+                try await send([CardProtocol.opHaptics, mask])
+                return try await wait(CardProtocol.opHaptics, timeout: w)
+            }
+            log("Haptics mask \(mask): \(Haptics.accepted(reply: got.reply, mask: mask) ? "accepted" : "not confirmed")")
         } catch {
             if !isCancellationError(error) { log("Haptics: B0 failed: \(error.localizedDescription)") }
         }
@@ -696,10 +706,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             let wait = ClockCheck.waitAfterClock - Date().timeIntervalSince(at)
             if wait > 0 { try? await pause(wait) }
         }
-        drain(CardProtocol.opRtcRead)
         do {
-            try await send([CardProtocol.opRtcRead])
-            guard let epoch = CardProtocol.parseRtc(try await wait(CardProtocol.opRtcRead, timeout: 3)) else {
+            let reply = try await ReplyRetry.firstReply(waits: [2, 2]) { [self] w in
+                drain(CardProtocol.opRtcRead)
+                try await send([CardProtocol.opRtcRead])
+                return try await wait(CardProtocol.opRtcRead, timeout: w)
+            }.reply
+            guard let epoch = CardProtocol.parseRtc(reply) else {
                 log("Clock check: no B6 reply")
                 return
             }
@@ -716,10 +729,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     /// B3 read (always asks the device) and remembered for the firmware version it belongs to.
     private func queryCapabilities(firmware: String?) async -> DeviceCaps? {
-        drain(CardProtocol.opCapability)
         do {
-            try await send([CardProtocol.opCapability])
-            let reply = try await wait(CardProtocol.opCapability, timeout: LinkTimeouts.noReplyWait * 6)
+            let reply = try await ReplyRetry.firstReply(waits: [1.2, 1.2]) { [self] w in
+                drain(CardProtocol.opCapability)
+                try await send([CardProtocol.opCapability])
+                return try await wait(CardProtocol.opCapability, timeout: w)
+            }.reply
             let caps = DeviceCaps.parse(reply)
             if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
             else { cachedCaps = ("", caps?.bits ?? 0) }
@@ -942,18 +957,25 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     }
 
     /// Firmware-scope request/reply for the pre-install switch-offs (E4 / F3).
+    /// Every frame sent through here is idempotent (queries and switch-offs), so a lost reply is asked for again.
     func firmwareExchange(_ frame: [UInt8], reply: UInt8, timeout: Double = 3) async throws -> [UInt8]? {
-        drain(reply)
-        try await send(frame, scope: .firmware)
-        return try await wait(reply, timeout: timeout)
+        return try await ReplyRetry.firstReply(waits: Array(repeating: timeout, count: ReplyRetry.attempts)) { [self] w in
+            drain(reply)
+            try await send(frame, scope: .firmware)
+            return try await wait(reply, timeout: w)
+        }.reply
     }
 
     /// `F6 <sel> <md5>`. The device deletes any staged file and answers `F6 01` when it can take the package.
     func otaPrepare(target: OtaTarget, md5: [UInt8]) async throws -> OtaPrepareResult {
         let frame = try CardProtocol.encodeOtaPrepare(target: target, md5: md5)
-        drain(CardProtocol.opOtaPrepare)
-        try await send(frame, scope: .firmware)
-        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: LinkTimeouts.command) else { return .noReply }
+        // F6 01 deletes any staged file first, so asking again when the reply was lost is safe (no data has been sent yet).
+        let got = try await ReplyRetry.firstReply(waits: ReplyRetry.slices(total: LinkTimeouts.command)) { [self] w in
+            drain(CardProtocol.opOtaPrepare)
+            try await send(frame, scope: .firmware)
+            return try await wait(CardProtocol.opOtaPrepare, timeout: w)
+        }
+        guard let payload = got.reply else { return .noReply }
         switch FirmwareReply.parse(payload) {
         case .ready: return .ready
         case .notReady(let code): return .notReady(code)
@@ -1015,13 +1037,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         log("Firmware transfer done: \(sent) B in \(Int(elapsed * 1000)) ms (\(String(format: "%.1f", Double(sent) / 1024 / elapsed)) KiB/s)")
     }
 
-    /// `F6 02`: true when the device's MD5 of the staged file matches (`F6 02`), false on `F6 03`.
-    func otaFinalize() async throws -> Bool {
+    /// `F6 02`: true when the device's MD5 of the staged file matches (`F6 02`), false on `F6 03`, nil when no reply came.
+    /// F6 02 is sent once: the OTA notes do not say a second F6 02 on a closed file is harmless. The installer treats a
+    /// missing reply like a mismatch and sends the whole part again (F6 01 first, which is safe).
+    func otaFinalize() async throws -> Bool? {
         drain(CardProtocol.opOtaPrepare)
         try await send(CardProtocol.encodeOtaFinalize(), scope: .firmware)
-        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 60) else {
-            throw SyncFailure("No reply from the device")
-        }
+        guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 60) else { return nil }
         switch FirmwareReply.parse(payload) {
         case .verified: return true
         case .mismatch: return false

@@ -75,9 +75,11 @@ actor FirmwareInstaller {
                                                       cancelable: false))
                 await say("\(part.target.rawValue): sent, verifying")
                 let matches = try await hooks.session.otaFinalize()
-                await say("\(part.target.rawValue): device checksum \(matches ? "matches (F6 02)" : "mismatch (F6 03)")")
-                if matches { break }
-                if attempt >= 2 { throw SyncFailure("The device rejected the file") }
+                await say("\(part.target.rawValue): device checksum \(matches.map { $0 ? "matches (F6 02)" : "mismatch (F6 03)" } ?? "reply lost")")
+                if matches == true { break }
+                // A lost reply is handled like a mismatch: the part is prepared and sent again once. E6 is never sent
+                // on anything but a verified F6 02.
+                if attempt >= 2 { throw SyncFailure(matches == nil ? "No reply from the device" : "The device rejected the file") }
             }
 
             await hooks.persist(.restarting, index + 1)

@@ -534,6 +534,47 @@ final class CallDetectionTests: XCTestCase {
         XCTAssertThrowsError(try CardProtocol.validate([0xF3, 0x00], scope: .read))
     }
 
+    // MARK: dropped replies in the configurators
+
+    func testB4IsAskedAgainWhenTheReplyIsLostButNotWhenRefused() async {
+        final class Dev { var sent = 0; var dropFirst = true; var refuse = false }
+        let d = Dev()
+        let cfg = HeartbeatConfigurator(exchange: { frame, _ in
+            d.sent += 1
+            if d.dropFirst { d.dropFirst = false; return nil }
+            return d.refuse ? [0x05, 0x00] : [frame[1], 0x01]
+        })
+        let caps = DeviceCaps.parse([1, 0x1f, 4, 0x96])
+        let ok = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        XCTAssertEqual(ok, .confirmed(7))
+        XCTAssertEqual(d.sent, 2, "one lost reply, one resend")
+        d.sent = 0; d.refuse = true
+        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        XCTAssertEqual(refused, .notConfirmed)
+        XCTAssertEqual(d.sent, 1, "an explicit refusal is not repeated")
+        d.sent = 0; d.refuse = false
+        let silent = HeartbeatConfigurator(exchange: { _, _ in d.sent += 1; return nil })
+        let none = await silent.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        XCTAssertEqual(none, .notConfirmed)
+        XCTAssertEqual(d.sent, 2, "bounded")
+    }
+
+    func testTheApplyTriggerIsNeverRetriedAndAMissingFinalizeReplySendsNoE6() throws {
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]
+        guard let dir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CardSession.swift").path) }) else { throw XCTSkip("source not found") }
+        let session = try String(contentsOf: dir.appendingPathComponent("CardSession.swift"), encoding: .utf8)
+        let a = try XCTUnwrap(session.range(of: "func otaTrigger("))
+        let body = String(session[a.lowerBound...].prefix(700))
+        XCTAssertFalse(body.contains("firstReply"), "E6 is sent once")
+        XCTAssertEqual(session.components(separatedBy: "encodeOtaTrigger").count - 1, 1, "one send site for E6")
+        let fa = try XCTUnwrap(session.range(of: "func otaFinalize()"))
+        XCTAssertFalse(String(session[fa.lowerBound...].prefix(500)).contains("firstReply"), "F6 02 is sent once")
+        let installer = try String(contentsOf: dir.appendingPathComponent("FirmwareInstaller.swift"), encoding: .utf8)
+        XCTAssertTrue(installer.contains("if matches == true { break }"), "E6 only follows a verified F6 02")
+        XCTAssertEqual(session.components(separatedBy: "ReplyRetry.firstReply").count - 1 >= 6, true)
+    }
+
     func testKeepAliveOnlyForTheAudioMethodAndCopy() {
         var s = CallRecordingSettings()
         s.enabled = true

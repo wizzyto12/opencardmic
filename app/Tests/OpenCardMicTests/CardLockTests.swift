@@ -260,7 +260,7 @@ final class CardLockTests: XCTestCase {
         let r = try await unlocker(card, store).unlock()
         XCTAssertEqual(r, .unlocked(.notLocked))
         XCTAssertNil(store.key)
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24], "A3, bind and clock, then 24")
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA3, 0xA3, 0x0B, 0xE5, 0x24], "A3 asked three times, then bind and clock, then 24")
     }
 
     func testTotallySilentCardIsNoResponseNotLockedAndNotStock() async throws {
@@ -327,7 +327,7 @@ final class CardLockTests: XCTestCase {
         card.locked = false
         let result = try await handshake(card, MemoryKeyStore()).run()
         guard case .ready = result else { return XCTFail("\(result)") }
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24, 0x0B, 0xE5, 0x24])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA3, 0xA3, 0x0B, 0xE5, 0x24, 0x0B, 0xE5, 0x24])
     }
 
     func testNeedsPairingAfterFirmwareRestartIsNotAFailure() {
@@ -495,7 +495,7 @@ final class CardLockTests: XCTestCase {
         capable.knowledge = .lockCapable
         let silent = try await capable.unlock()
         XCTAssertEqual(silent, .noResponse)
-        XCTAssertEqual(slow.sent.map { $0[0] }, [0xA3], "no 24 probe, nothing else is sent")
+        XCTAssertEqual(slow.sent.map { $0[0] }, [0xA3, 0xA3, 0xA3], "A3 is asked again for a lost reply; no 24 probe, nothing else is sent")
     }
 
     func testUnknownDeviceIsStockOnlyWhen24AnswersButA3DoesNot() async throws {
@@ -539,8 +539,8 @@ final class CardLockTests: XCTestCase {
         let r = try await u.unlock()
         XCTAssertEqual(r, .unlocked(.notLocked), "recognised as a plain card, not 'can't reach'")
         XCTAssertEqual(learned, [.stock])
-        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0x0B, 0xE5, 0x24], "bind and clock come before the 24 probe")
-        XCTAssertEqual(card.sent[1], [0x0B, 0x01])
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xA3, 0xA3, 0x0B, 0xE5, 0x24], "bind and clock come before the 24 probe")
+        XCTAssertEqual(card.sent[3], [0x0B, 0x01])
     }
 
     func testLockedDeviceDropsBindAndClockHarmlessly() async throws {
@@ -565,7 +565,7 @@ final class CardLockTests: XCTestCase {
         u2.knowledge = .stock
         let r2 = try await u2.unlock()
         XCTAssertEqual(r2, .unlocked(.notLocked))
-        XCTAssertEqual(plain.sent.map { $0[0] }, [0xA3], "known plain card: no 24 probe")
+        XCTAssertEqual(plain.sent.map { $0[0] }, [0xA3, 0xA3, 0xA3], "known plain card: no 24 probe")
     }
 
     func testWaitsAreGenerousAndOtaCeilingsUnchanged() async throws {
@@ -575,12 +575,14 @@ final class CardLockTests: XCTestCase {
         u.pollInterval = 0; u.sleep = { _ in }
         u.knowledge = .lockCapable
         _ = try await u.unlock()
-        XCTAssertEqual(probe.timeouts, [10])
+        XCTAssertEqual(probe.timeouts.count, 1)
+        XCTAssertEqual(ReplyRetry.slices(total: LinkTimeouts.a3LockCapable).reduce(0, +), 10, accuracy: 0.01, "the total stays 10 s, split over the attempts")
         let unknown = SlowA3(FakeCard(), answerOn: 1)
         var u2 = CardUnlocker(transport: unknown, store: MemoryKeyStore())
         u2.pollInterval = 0; u2.sleep = { _ in }
         _ = try await u2.unlock()
-        XCTAssertEqual(unknown.timeouts, [5])
+        XCTAssertEqual(unknown.timeouts.count, 1)
+        XCTAssertEqual(ReplyRetry.slices(total: LinkTimeouts.a3Unknown).reduce(0, +), 5, accuracy: 0.01)
         XCTAssertEqual(CardUnlocker(transport: card, store: MemoryKeyStore()).replyTimeout, 10)
         XCTAssertGreaterThanOrEqual(LinkTimeouts.connect, 15)
         XCTAssertEqual(FirmwareApplyPolicy.window, 90)
@@ -707,3 +709,128 @@ fileprivate final class SlowA3: CardLockTransport {
     }
 }
 
+
+// MARK: - lost replies (firmware s9c+ sends each reply once and drops it when its buffer pool is empty)
+
+/// Wraps the fake card and drops chosen replies after the card has acted on the request (the device did it, the
+/// notification was lost).
+fileprivate final class LossyCard: CardLockTransport {
+    let inner: FakeCard
+    /// opcode -> how many of its replies are lost, in order of arrival
+    var drops: [UInt8: Int] = [:]
+    var attempts: [UInt8: Int] = [:]
+    init(_ inner: FakeCard) { self.inner = inner }
+    func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+        let r = try await inner.exchange(frame, reply: reply, timeout: timeout)
+        attempts[frame[0], default: 0] += 1
+        if let n = drops[frame[0]], n > 0 {
+            drops[frame[0]] = n - 1
+            return nil
+        }
+        return r
+    }
+}
+
+final class LostReplyTests: XCTestCase {
+    private let key = (0..<32).map { UInt8($0 + 1) }
+
+    private func lossyUnlocker(_ lossy: LossyCard, key: [UInt8]?, knowledge: LockKnowledge = .lockCapable) -> CardUnlocker {
+        let store = MemoryKeyStore()
+        if let key = key { store.key = key }
+        var u = CardUnlocker(transport: lossy, store: store)
+        u.pollInterval = 0
+        u.sleep = { _ in }
+        u.knowledge = knowledge
+        return u
+    }
+
+    func testALostA3ReplyIsAskedAgainNotTreatedAsStockOrLocked() async throws {
+        let card = FakeCard(); card.locked = false
+        let lossy = LossyCard(card)
+        lossy.drops[0xA3] = 2
+        var learned: [LockKnowledge] = []
+        var u = lossyUnlocker(lossy, key: nil)
+        u.onKnowledge = { learned.append($0) }
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .unlocked(.notLocked))
+        XCTAssertEqual(lossy.attempts[0xA3], 3, "two lost replies, the third one arrives")
+        XCTAssertEqual(learned, [.lockCapable], "never classified as stock")
+    }
+
+    func testAllA3RepliesLostOnALockCapableDeviceIsNoResponse() async throws {
+        let card = FakeCard()
+        let lossy = LossyCard(card)
+        lossy.drops[0xA3] = 99
+        let r = try await lossyUnlocker(lossy, key: key).unlock()
+        XCTAssertEqual(r, .noResponse, "a link problem: not 'locked', not 'pairing needed'")
+    }
+
+    func testLostA7ReplyRestartsAtA6WithANewNonceAndNeverResendsTheSameA7() async throws {
+        let card = FakeCard()
+        card.ramKey = key
+        let lossy = LossyCard(card)
+        lossy.drops[0xA7] = 1
+        let r = try await lossyUnlocker(lossy, key: key).unlock()
+        XCTAssertEqual(r, .unlocked(.authenticated))
+        let ops = card.sent.map { $0[0] }.filter { [0xA6, 0xA7].contains($0) }
+        XCTAssertEqual(ops, [0xA6, 0xA7, 0xA6, 0xA7], "the second A7 follows a new A6")
+        let a7s = card.sent.filter { $0[0] == 0xA7 }
+        XCTAssertNotEqual(a7s[0], a7s[1], "a different nonce gives a different MAC: the same A7 is never sent twice")
+    }
+
+    func testA7LostEveryTimeIsNoResponseNotPairing() async throws {
+        let card = FakeCard(); card.ramKey = key
+        let lossy = LossyCard(card)
+        lossy.drops[0xA7] = 99
+        let r = try await lossyUnlocker(lossy, key: key).unlock()
+        XCTAssertEqual(r, .noResponse)
+        XCTAssertEqual(lossy.attempts[0xA7], 3, "bounded")
+    }
+
+    func testLostA6ReplyIsAskedAgainWithoutBurningAnA7() async throws {
+        let card = FakeCard(); card.ramKey = key
+        let lossy = LossyCard(card)
+        lossy.drops[0xA6] = 1
+        let r = try await lossyUnlocker(lossy, key: key).unlock()
+        XCTAssertEqual(r, .unlocked(.authenticated))
+        XCTAssertEqual(card.sent.filter { $0[0] == 0xA7 }.count, 1)
+    }
+
+    func testRefusedA7AfterAResentA6IsRetriedBeforeSendingTheUserToPairing() async throws {
+        let card = FakeCard(); card.ramKey = key
+        let lossy = LossyCard(card)
+        lossy.drops[0xA6] = 1     // the first A6 reply is lost, so the device holds a nonce the app never saw
+        // the device is rejecting because the card's nonce is not the one the MAC was made from
+        let r = try await lossyUnlocker(lossy, key: key).unlock()
+        XCTAssertEqual(r, .unlocked(.authenticated), "the resent A6 returns the current nonce, so the first A7 passes")
+        // and a genuinely wrong key still ends in pairing after a clean round
+        let wrong = FakeCard(); wrong.ramKey = (0..<32).map { UInt8($0 + 9) }
+        let r2 = try await lossyUnlocker(LossyCard(wrong), key: key).unlock()
+        XCTAssertEqual(r2, .needsPairing)
+    }
+
+    func testLostProvisionReplyIsCheckedWithA3NotReportedAsRejected() async throws {
+        let card = FakeCard(); card.windowOpen = true
+        let lossy = LossyCard(card)
+        lossy.drops[0xA5] = 1
+        var u = lossyUnlocker(lossy, key: nil)
+        u.makeKey = { (0..<32).map { UInt8($0 + 3) } }
+        let r = try await u.unlock(pairing: true)
+        XCTAssertEqual(r, .unlocked(.paired), "the device took the key: A3 shows it unlocked")
+    }
+
+    func testReplyRetryHelpersAreBounded() async throws {
+        XCTAssertEqual(ReplyRetry.slices(total: 10).count, ReplyRetry.attempts)
+        XCTAssertEqual(ReplyRetry.slices(total: 10).reduce(0, +), 10, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(ReplyRetry.slices(total: 1).min()!, 1.2, "never a uselessly short slice")
+        var calls = 0
+        let got = try await ReplyRetry.firstReply(waits: [1, 1, 1]) { _ in calls += 1; return calls == 2 ? [9] : nil }
+        XCTAssertEqual(got.reply, [9])
+        XCTAssertTrue(got.retried)
+        XCTAssertEqual(calls, 2)
+        calls = 0
+        let none = try await ReplyRetry.firstReply(waits: [1, 1, 1]) { _ in calls += 1; return nil }
+        XCTAssertNil(none.reply)
+        XCTAssertEqual(calls, 3)
+    }
+}
