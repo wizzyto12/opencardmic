@@ -209,7 +209,7 @@ final class SyncController: ObservableObject {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     private var rate = TransferRate()
-    private var lastRowPercent = -1
+    private var progressThrottle = ProgressThrottle()
     private var rowIndex: [String: Int] = [:]
 
     let storage: StorageWorker
@@ -1559,7 +1559,7 @@ final class SyncController: ObservableObject {
             updateRow(id, .downloading(0))
             rate.reset()
             rate.add(bytes: 0, at: Date().timeIntervalSinceReferenceDate)
-            lastRowPercent = -1
+            progressThrottle.reset()
             transferModel.value = TransferProgress(fileName: f.name,
                                                    receivedBytes: 0,
                                                    totalBytes: total,
@@ -1616,8 +1616,12 @@ final class SyncController: ObservableObject {
         return true
     }
 
+    /// Download progress goes to the small `transferModel` only (at most 10 times a second). The recordings list and the
+    /// published `rows` are not touched: the row shows the live percentage from the model.
     private func publishProgress(id: RecordingID, received: Int, total: Int, index: Int, count: Int) {
-        rate.add(bytes: received, at: Date().timeIntervalSinceReferenceDate)
+        let now = Date()
+        rate.add(bytes: received, at: now.timeIntervalSinceReferenceDate)
+        guard progressThrottle.allow(at: now, final: received >= total) else { return }
         transferModel.value = TransferProgress(fileName: id.name,
                                                receivedBytes: received,
                                                totalBytes: total,
@@ -1625,11 +1629,6 @@ final class SyncController: ObservableObject {
                                                etaSeconds: rate.eta(remaining: total - received),
                                                fileIndex: index,
                                                fileCount: count)
-        let pct = Fmt.percent(Double(received) / Double(max(1, total)))
-        if pct != lastRowPercent {
-            lastRowPercent = pct
-            updateRow(id, .downloading(min(1, Double(received) / Double(max(1, total)))))
-        }
     }
 
     // MARK: upload queue

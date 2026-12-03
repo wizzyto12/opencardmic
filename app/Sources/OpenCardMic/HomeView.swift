@@ -126,7 +126,8 @@ struct HomeView: View {
                                  player: player,
                                  config: controller.serverConfig,
                                  deviceCheckedAt: checkedAt,
-                                 freshness: freshness)
+                                 freshness: freshness,
+                                 progress: controller.transferModel)
                     .onAppear {
                         guard let index = rows.firstIndex(where: { $0.id == row.id }),
                               HomeLogic.shouldLoadMore(index: index, count: rows.count, status) else { return }
@@ -645,6 +646,7 @@ struct RecordingRowView: View {
     var config: ServerConfig?
     var deviceCheckedAt: Date?
     var freshness: ServerListFreshness
+    var progress: TransferModel? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var phase: RowPlayback { return player.state.phase(for: row.id) }
@@ -733,14 +735,14 @@ struct RecordingRowView: View {
                 Text(metaText)
                     .font(.caption)
                     .foregroundColor(.secondary)
-                TransferSuffix(transfer: row.transfer)
+                TransferSuffix(transfer: row.transfer, name: row.name, model: progress)
                     .padding(.leading, row.transfer.isActive ? 7 : 0)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(metaText)
                     .font(.caption)
                     .foregroundColor(.secondary)
-                TransferSuffix(transfer: row.transfer)
+                TransferSuffix(transfer: row.transfer, name: row.name, model: progress)
             }
         }
     }
@@ -831,15 +833,21 @@ struct LocationsGroup: View {
 
 struct TransferSuffix: View {
     var transfer: Transfer
+    var name: String = ""
+    var model: TransferModel? = nil
 
     var body: some View {
         switch transfer {
         case .downloading(let progress):
             HStack(spacing: 4) {
                 arrow("arrow.down.circle")
-                Text("\(Fmt.percent(progress))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(.secondary)
+                if let model = model {
+                    LivePercent(model: model, name: name, fallback: progress)
+                } else {
+                    Text("\(Fmt.percent(progress))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
             }
             .accessibilityHidden(true)
         case .uploading:
@@ -854,6 +862,21 @@ struct TransferSuffix: View {
         Image(systemName: name)
             .font(.callout)
             .foregroundColor(.accentColor)
+    }
+}
+
+/// The percentage of the file being downloaded, read from the small transfer model so that only this text re-renders as
+/// the bytes arrive (the recordings list itself is not rebuilt for progress).
+struct LivePercent: View {
+    @ObservedObject var model: TransferModel
+    var name: String
+    var fallback: Double
+
+    var body: some View {
+        let fraction = TransferProgressText.fraction(model.value, for: name, fallback: fallback)
+        Text("\(Fmt.percent(fraction))%")
+            .font(.caption.monospacedDigit())
+            .foregroundColor(.secondary)
     }
 }
 

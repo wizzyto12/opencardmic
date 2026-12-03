@@ -391,7 +391,7 @@ extension HomeLogic {
         switch row.transfer {
         case .none: break
         case .queuedDownload: parts.append("Waiting to download from device this sync.")
-        case .downloading(let p): parts.append("Downloading from device, \(Fmt.percent(p)) percent.")
+        case .downloading: parts.append("Downloading from device.")
         case .queuedUpload: parts.append("Waiting to upload to server.")
         case .uploading: parts.append("Uploading to server.")
         }

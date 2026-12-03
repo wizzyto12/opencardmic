@@ -258,3 +258,11 @@ struct TransferRate {
         return Double(max(0, remaining)) / bps
     }
 }
+
+enum TransferProgressText {
+    /// The fraction to show for the file `name`: the live transfer when it is that file, otherwise the stored fallback.
+    static func fraction(_ transfer: TransferProgress?, for name: String, fallback: Double) -> Double {
+        guard let t = transfer, t.fileName == name else { return fallback }
+        return t.fraction
+    }
+}

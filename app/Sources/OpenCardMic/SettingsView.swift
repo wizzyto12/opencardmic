@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 enum SettingsRoute: Hashable {
     case device(String)
@@ -8,9 +9,86 @@ enum SettingsRoute: Hashable {
     case firmware
 }
 
+/// Everything the Settings root list shows. Compared as a whole so that sync, list and progress publishes of the
+/// controller (many per second during a download) do not re-render the Form.
+struct SettingsFacts: Equatable {
+    var running: Bool
+    var addPhaseActive: Bool
+    var autoPausedByStop: Bool
+    var autoSync: Bool
+    var serverStatus: ServerStatus
+    var serverConfig: ServerConfig?
+    var selectedSerial: String?
+    var pairedCards: [PairedCard]
+    var released: Set<String>
+    var cardMeta: [String: CardMeta]
+    var firmwareBusy: Bool
+    var runMode: RunMode?
+    var hapticsRowVisible: Bool
+    var hapticsEnabled: Bool
+    var showHeartbeatNotice: Bool
+    var shareLogs: Bool
+    var lowBatteryAlerts: Bool
+    var liveAudioEnabled: Bool
+    var cleanup: String
+    var callSettings: String
+
+    @MainActor
+    init(_ c: SyncController) {
+        running = c.running
+        addPhaseActive = c.addPhase != nil
+        autoPausedByStop = c.autoPausedByStop
+        autoSync = c.autoSync
+        serverStatus = c.serverStatus
+        serverConfig = c.serverConfig
+        selectedSerial = c.selectedSerial
+        pairedCards = c.pairedCards
+        released = c.releasedSerials
+        cardMeta = c.cardMeta
+        firmwareBusy = c.firmwareBusy
+        runMode = c.runMode
+        hapticsRowVisible = c.hapticsRowVisible
+        hapticsEnabled = c.hapticsEnabled
+        showHeartbeatNotice = c.showHeartbeatNotice
+        shareLogs = c.shareLogs
+        lowBatteryAlerts = c.lowBatteryAlerts
+        liveAudioEnabled = c.liveAudioEnabled
+        cleanup = "\(c.cleanup)"
+        callSettings = "\(c.callSettings)"
+    }
+}
+
+/// Forwards a controller change to the Settings list only when one of `SettingsFacts` actually changed.
+@MainActor
+final class SettingsGate: ObservableObject {
+    private var last: SettingsFacts
+    private var token: AnyCancellable?
+
+    init(_ controller: SyncController) {
+        last = SettingsFacts(controller)
+        token = controller.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak controller] _ in
+                guard let self = self, let controller = controller else { return }
+                let now = SettingsFacts(controller)
+                if now != self.last {
+                    self.last = now
+                    self.objectWillChange.send()
+                }
+            }
+    }
+}
+
 struct SettingsView: View {
-    @ObservedObject var controller: SyncController
+    let controller: SyncController
+    @StateObject private var gate: SettingsGate
     var onAddDevice: () -> Void
+
+    init(controller: SyncController, onAddDevice: @escaping () -> Void) {
+        self.controller = controller
+        self.onAddDevice = onAddDevice
+        _gate = StateObject(wrappedValue: SettingsGate(controller))
+    }
 
     @Environment(\.dismiss) private var dismiss
     @State private var path: [SettingsRoute] = []

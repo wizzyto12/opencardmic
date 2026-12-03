@@ -58,6 +58,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
     /// The app state for diagnostic lines ("active", "background"...), supplied by the controller.
     var appStateName: () -> String = { "?" }
+    var appIsActive: () -> Bool = { false }
     /// The identifier of the stored (selected) device, for state restoration.
     var storedPeripheralID: () -> UUID? = { nil }
     /// The app is not active: a connect stays pending without a timeout and nothing is scanned.
@@ -1385,13 +1386,21 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         // Frame first: a heartbeat does its own work (missed-beat count, reconcile) without the generic throttle; every
         // other update only then counts as a plain wake.
         handledHeartbeat = false
-        defer { if !handledHeartbeat { onAnyUpdate?() } }
+        let key = characteristic.uuid.uuidString.uppercased()
+        let kind = WakeRouting.kind(forCharacteristic: key, feedback: CardProtocol.char(2), fileData: CardProtocol.char(6),
+                                    liveAudio: CardProtocol.char(4))
+        defer {
+            // Bulk file data and live audio are not wakes while the app is active or a transfer keeps it busy.
+            if !handledHeartbeat,
+               WakeRouting.signalsWake(kind, appActive: appIsActive(), transferRunning: fileSink != nil) {
+                onAnyUpdate?()
+            }
+        }
         if let error = error {
             log("Notification error: \(error.localizedDescription)")
             return
         }
         guard let value = characteristic.value else { return }
-        let key = characteristic.uuid.uuidString.uppercased()
         if key == CardProtocol.char(6) {
             fileSink?(value)
         } else if key == CardProtocol.char(4) {

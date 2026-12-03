@@ -28,6 +28,7 @@ final class WakeDiagnostics {
     /// Any wake of the app by the device (a heartbeat frame or another characteristic update).
     func wake(source: String) {
         let app = UIApplication.shared
+        guard app.applicationState != .active else { return }
         let now = Date()
         let remaining = app.backgroundTimeRemaining
         if let previous = tracker.wake(at: now, source: source, state: Self.stateName(app.applicationState),

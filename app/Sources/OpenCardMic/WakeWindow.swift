@@ -45,11 +45,15 @@ struct WakeWindow: Equatable {
     }
 
     /// One compact line per wake.
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
     func summary() -> String {
-        let clock = DateFormatter()
-        clock.dateFormat = "HH:mm:ss"
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        return "Wake window: \(clock.string(from: startedAt)) via \(source) (\(state)), awake \(String(format: "%.1f", awakeSeconds)) s, "
+        return "Wake window: \(WakeWindow.clock.string(from: startedAt)) via \(source) (\(state)), awake \(String(format: "%.1f", awakeSeconds)) s, "
             + "ticks \(ticks), wakes \(wakes), remaining \(WakeWindow.fmt(firstRemaining)) -> \(WakeWindow.fmt(lastRemaining)), "
             + "call events \(callEvents)\(extended ? ", extended" : "")"
     }
@@ -61,6 +65,8 @@ struct WakeTracker {
 
     /// A wake. Returns the summary of the previous window when it had ended (the app was suspended in between).
     mutating func wake(at now: Date, source: String, state: String, remaining: Double?, extended: Bool) -> String? {
+        // While the app is in the foreground it is awake anyway: no ticker runs, so no window is opened or advanced.
+        guard state != "active" else { return nil }
         if var w = window, !w.isOver(at: now) {
             w.wakes += 1
             window = w
@@ -88,4 +94,41 @@ struct WakeTracker {
         defer { window = nil }
         return window?.summary()
     }
+}
+
+/// Which notifications count as a "wake" of the app. Bulk file data (6e400006) and live audio (6e400004) arrive at
+/// ~100 callbacks a second during a download; they only matter as a wake when the app is in the background and nothing
+/// else is keeping it awake. Feedback frames (6e400002, incl. the B5 heartbeat) always do.
+enum WakeRouting {
+    enum Kind: Equatable { case feedback, fileData, liveAudio, other }
+
+    static func kind(forCharacteristic uuid: String, feedback: String, fileData: String, liveAudio: String) -> Kind {
+        let key = uuid.uppercased()
+        if key == feedback.uppercased() { return .feedback }
+        if key == fileData.uppercased() { return .fileData }
+        if key == liveAudio.uppercased() { return .liveAudio }
+        return .other
+    }
+
+    static func signalsWake(_ kind: Kind, appActive: Bool, transferRunning: Bool) -> Bool {
+        switch kind {
+        case .feedback, .other: return true
+        case .fileData, .liveAudio: return !appActive && !transferRunning
+        }
+    }
+}
+
+/// Download progress reaches the UI at most this often (the final byte always does).
+struct ProgressThrottle {
+    static let interval: TimeInterval = 0.1
+    private var last: Date?
+
+    mutating func allow(at now: Date, final: Bool) -> Bool {
+        if final { last = now; return true }
+        if let l = last, now >= l, now.timeIntervalSince(l) < ProgressThrottle.interval { return false }
+        last = now
+        return true
+    }
+
+    mutating func reset() { last = nil }
 }

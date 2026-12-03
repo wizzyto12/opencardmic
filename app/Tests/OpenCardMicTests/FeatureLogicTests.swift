@@ -1405,7 +1405,7 @@ final class WakeWindowTests: XCTestCase {
 
     func testExtendedAndUnlimitedRemainingAreShown() {
         var tr = WakeTracker()
-        _ = tr.wake(at: t, source: "B5", state: "active", remaining: .greatestFiniteMagnitude, extended: true)
+        _ = tr.wake(at: t, source: "B5", state: "background", remaining: .greatestFiniteMagnitude, extended: true)
         let line = tr.closeWindow()!
         XCTAssertTrue(line.contains("unlimited"), line)
         XCTAssertTrue(line.contains("extended"), line)
@@ -2164,5 +2164,86 @@ final class LogShipperGenerationTests: XCTestCase {
         let result = await task.value
         XCTAssertEqual(result, "Stopped")
         XCTAssertEqual(shipper.runningTaskCount, 0)
+    }
+}
+
+final class SyncStutterTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testDownloadProgressIsThrottledToTenPerSecondAndTheLastByteAlwaysPasses() {
+        var th = ProgressThrottle()
+        var passed = 0
+        for i in 0..<400 {   // 400 callbacks in 4 s (100 per second)
+            let now = t0.addingTimeInterval(Double(i) * 0.01)
+            if th.allow(at: now, final: false) { passed += 1 }
+        }
+        XCTAssertLessThanOrEqual(passed, 41)
+        XCTAssertGreaterThanOrEqual(passed, 39)
+        XCTAssertTrue(th.allow(at: t0.addingTimeInterval(4.001), final: true), "the final update is never dropped")
+        th.reset()
+        XCTAssertTrue(th.allow(at: t0, final: false), "a new file starts right away")
+        XCTAssertFalse(th.allow(at: t0.addingTimeInterval(0.05), final: false))
+        XCTAssertTrue(th.allow(at: t0.addingTimeInterval(0.1), final: false))
+        XCTAssertTrue(th.allow(at: t0.addingTimeInterval(-5), final: false), "a clock set back never freezes it")
+    }
+
+    func testBulkDataIsNotAWakeWhileActiveOrTransferring() {
+        typealias R = WakeRouting
+        let k = R.kind
+        XCTAssertEqual(k("6E400006-B5A3-F393-E0A9-E50E24DCCA9E", "6e400002-b5a3-f393-e0a9-e50e24dcca9e", "6E400006-B5A3-F393-E0A9-E50E24DCCA9E", "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"), .fileData)
+        XCTAssertEqual(k("6e400004-b5a3-f393-e0a9-e50e24dcca9e", "6E400002-B5A3-F393-E0A9-E50E24DCCA9E", "6E400006-B5A3-F393-E0A9-E50E24DCCA9E", "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"), .liveAudio)
+        XCTAssertEqual(k("6E400002-B5A3-F393-E0A9-E50E24DCCA9E", "6E400002-B5A3-F393-E0A9-E50E24DCCA9E", "6E400006-B5A3-F393-E0A9-E50E24DCCA9E", "6E400004-B5A3-F393-E0A9-E50E24DCCA9E"), .feedback)
+        for kind in [R.Kind.fileData, .liveAudio] {
+            XCTAssertFalse(R.signalsWake(kind, appActive: true, transferRunning: false), "\(kind) foreground")
+            XCTAssertFalse(R.signalsWake(kind, appActive: false, transferRunning: true), "\(kind) during a transfer")
+            XCTAssertTrue(R.signalsWake(kind, appActive: false, transferRunning: false), "\(kind) genuine background wake")
+        }
+        for kind in [R.Kind.feedback, .other] {
+            XCTAssertTrue(R.signalsWake(kind, appActive: true, transferRunning: true), "heartbeat and feedback always count")
+        }
+    }
+
+    func testContinuousActiveTrafficOpensNoWindowAndWritesNoSummaries() {
+        var tracker = WakeTracker()
+        var lines: [String] = []
+        for i in 0..<5000 {
+            if let s = tracker.wake(at: t0.addingTimeInterval(Double(i) * 0.01), source: "ble", state: "active", remaining: 1e9, extended: false) {
+                lines.append(s)
+            }
+        }
+        XCTAssertTrue(lines.isEmpty)
+        XCTAssertNil(tracker.window, "no window while the app is active")
+        XCTAssertNil(tracker.closeWindow())
+    }
+
+    func testBackgroundWakesStillMakeWindowsAndForegroundClosesThem() {
+        var tracker = WakeTracker()
+        XCTAssertNil(tracker.wake(at: t0, source: "B5", state: "background", remaining: 9, extended: false))
+        tracker.tick(at: t0.addingTimeInterval(1), remaining: 8)
+        XCTAssertNil(tracker.wake(at: t0.addingTimeInterval(2), source: "ble", state: "background", remaining: 7, extended: false))
+        XCTAssertEqual(tracker.window?.wakes, 2)
+        let line = tracker.closeWindow()
+        XCTAssertNotNil(line)
+        XCTAssertTrue(line?.contains("via B5") == true)
+        XCTAssertNil(tracker.window)
+        // an app that went active in between: a later active wake does not reopen anything
+        XCTAssertNil(tracker.wake(at: t0.addingTimeInterval(60), source: "ble", state: "active", remaining: 9, extended: false))
+        XCTAssertNil(tracker.window)
+    }
+
+    func testTheSnapshotThrottleCheckIsCheapAndComesFirst() {
+        XCTAssertTrue(SnapshotLogPolicy.due(last: nil, now: t0))
+        XCTAssertFalse(SnapshotLogPolicy.due(last: t0, now: t0.addingTimeInterval(9.9)))
+        XCTAssertTrue(SnapshotLogPolicy.due(last: t0, now: t0.addingTimeInterval(10)))
+        XCTAssertTrue(SnapshotLogPolicy.due(last: t0, now: t0.addingTimeInterval(-1)))
+        XCTAssertEqual(SnapshotLogPolicy.shouldLog(heartbeat: true, callsEmpty: true, last: nil, now: t0),
+                       SnapshotLogPolicy.due(last: nil, now: t0))
+    }
+
+    func testRowPercentComesFromTheLiveTransferOnlyForThatFile() {
+        let live = TransferProgress(fileName: "a.asr", receivedBytes: 50, totalBytes: 200, bytesPerSecond: 1, etaSeconds: nil, fileIndex: 1, fileCount: 2)
+        XCTAssertEqual(TransferProgressText.fraction(live, for: "a.asr", fallback: 0), 0.25)
+        XCTAssertEqual(TransferProgressText.fraction(live, for: "b.asr", fallback: 0), 0, "another file keeps its own value")
+        XCTAssertEqual(TransferProgressText.fraction(nil, for: "a.asr", fallback: 0.4), 0.4)
     }
 }

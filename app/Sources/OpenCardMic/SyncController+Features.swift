@@ -106,6 +106,7 @@ extension SyncController {
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
         s.liveWanted = liveAudioEnabled && LiveAudio.available
         s.appStateName = { WakeDiagnostics.currentStateName }
+        s.appIsActive = { UIApplication.shared.applicationState == .active }
         s.backgroundConnect = { [weak self] in self?.appPhase == .background }
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware
@@ -397,11 +398,15 @@ extension SyncController {
         if !active { backgroundBeats.notification() }
         // The observer's calls: for a heartbeat wake or while a call exists, at most once per 10 s (a file download wakes
         // the app on every notification).
+        // The throttle and the cheap "is a call counted at all" check come first; the CallKit snapshot is only built when
+        // a line may actually be written.
         let nowForSnapshot = Date()
-        let snapshot = callMonitor.snapshotLines
-        if SnapshotLogPolicy.shouldLog(heartbeat: heartbeat, callsEmpty: snapshot.isEmpty, last: lastSnapshotLine, now: nowForSnapshot) {
-            lastSnapshotLine = nowForSnapshot
-            log(WakeLines.callSnapshot(snapshot, state: WakeDiagnostics.currentStateName))
+        if (heartbeat || callMonitor.activeCallCount > 0), SnapshotLogPolicy.due(last: lastSnapshotLine, now: nowForSnapshot) {
+            let snapshot = callMonitor.snapshotLines
+            if SnapshotLogPolicy.shouldLog(heartbeat: heartbeat, callsEmpty: snapshot.isEmpty, last: lastSnapshotLine, now: nowForSnapshot) {
+                lastSnapshotLine = nowForSnapshot
+                log(WakeLines.callSnapshot(snapshot, state: WakeDiagnostics.currentStateName))
+            }
         }
         wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
         guard callSettings.enabled else { return }

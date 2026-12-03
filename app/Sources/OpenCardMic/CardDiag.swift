@@ -90,6 +90,11 @@ enum SnapshotLogPolicy {
 
     static func shouldLog(heartbeat: Bool, callsEmpty: Bool, last: Date?, now: Date) -> Bool {
         guard heartbeat || !callsEmpty else { return false }
+        return due(last: last, now: now)
+    }
+
+    /// The cheap check that runs before the (expensive) CallKit snapshot is taken.
+    static func due(last: Date?, now: Date) -> Bool {
         guard let last = last else { return true }
         return now < last || now.timeIntervalSince(last) >= interval
     }

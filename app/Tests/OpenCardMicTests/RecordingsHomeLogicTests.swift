@@ -112,7 +112,7 @@ final class RecordingsHomeLogicTests: XCTestCase {
         XCTAssertEqual(label(row(device: true, transfer: .queuedDownload)),
                        metadata + "On device. Waiting to download from device this sync. Playback unavailable.")
         XCTAssertEqual(label(row(transfer: .downloading(0.429)), phase: .playing),
-                       metadata + "Location not confirmed. Downloading from device, 42 percent. Playback unavailable.")
+                       metadata + "Location not confirmed. Downloading from device. Playback unavailable.")
     }
 
     func testAccessiblePlaybackAndSavedServerFallbackUseExactClauses() {
