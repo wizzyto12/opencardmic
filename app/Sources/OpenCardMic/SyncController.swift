@@ -280,6 +280,7 @@ final class SyncController: ObservableObject {
         s.onDeviceInfo = { [weak self] serial, info in
             self?.deviceInfoRead(serial: serial, info: info)
         }
+        s.storedPeripheralID = { [weak self] in self?.selectedCard?.peripheralUUID }
         s.onRestore = { [weak self] in
             self?.refreshFeatures()
         }

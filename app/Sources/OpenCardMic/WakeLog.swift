@@ -98,3 +98,48 @@ enum WakeLines {
 
     static func scene(from: String, to: String) -> String { return "Scene phase: \(from) -> \(to)" }
 }
+
+/// How a remembered device is reconnected: while the app is active the connect times out and a scan may follow; in the
+/// background a connect to the known peripheral stays pending without a timeout and nothing is scanned.
+enum BackgroundLinkPolicy {
+    /// A pending connect has no timeout of its own in CoreBluetooth; this is "effectively never" for the app-level wait.
+    static let pendingConnect: Double = 7 * 24 * 3600
+    static let foregroundConnect: Double = 60
+
+    static func connectTimeout(background: Bool) -> Double {
+        return background ? pendingConnect : foregroundConnect
+    }
+
+    /// A scan (every 3rd failed attempt while active) is never started in the background: the card advertises no
+    /// service filter we could rely on, so an unfiltered background scan would be ignored by iOS anyway.
+    static func allowScan(wanted: Bool, background: Bool) -> Bool {
+        return wanted && !background
+    }
+}
+
+enum RestorePolicy {
+    /// The restored peripheral that is the stored device, if iOS handed it back.
+    static func choose(restored: [UUID], stored: UUID?) -> UUID? {
+        guard let stored = stored else { return nil }
+        return restored.contains(stored) ? stored : nil
+    }
+}
+
+enum NotifyLines {
+    static func state(uuid: String, notifying: Bool, error: String?, appState: String) -> String {
+        return "Notify state \(uuid): isNotifying=\(notifying ? "yes" : "no") error=\(error ?? "none") state=\(appState)"
+    }
+
+    static func restored(id: String, peripheralState: String, services: Int, appState: String) -> String {
+        return "Restored peripheral \(id.prefix(8)): \(peripheralState), \(services) service(s), state=\(appState)"
+    }
+
+    static func pendingConnect(id: String, background: Bool, appState: String) -> String {
+        return background ? "Pending connect to \(id.prefix(8)) (no timeout, state=\(appState))"
+                          : "Connecting to \(id.prefix(8)) (state=\(appState))"
+    }
+
+    static func connected(appState: String, current: Bool) -> String {
+        return "Connect callback: state=\(appState) current=\(current ? "yes" : "no")"
+    }
+}

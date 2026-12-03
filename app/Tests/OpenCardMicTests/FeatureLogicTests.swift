@@ -1761,3 +1761,34 @@ final class NativeCopyTests: XCTestCase {
         XCTAssertEqual(HomeLogic.releasedLine, "Other apps can use the device until you reconnect.")
     }
 }
+
+
+final class BackgroundReconnectTests: XCTestCase {
+    func testABackgroundConnectHasNoTimeoutAndNeverScans() {
+        XCTAssertEqual(BackgroundLinkPolicy.connectTimeout(background: false), 60, "foreground keeps its timeout")
+        XCTAssertGreaterThanOrEqual(BackgroundLinkPolicy.connectTimeout(background: true), 7 * 24 * 3600)
+        XCTAssertTrue(BackgroundLinkPolicy.allowScan(wanted: true, background: false))
+        XCTAssertFalse(BackgroundLinkPolicy.allowScan(wanted: true, background: true), "no scan in the background")
+        XCTAssertFalse(BackgroundLinkPolicy.allowScan(wanted: false, background: false))
+    }
+
+    func testRestorationPicksTheStoredDeviceOnly() {
+        let a = UUID(), b = UUID()
+        XCTAssertEqual(RestorePolicy.choose(restored: [a, b], stored: b), b)
+        XCTAssertNil(RestorePolicy.choose(restored: [a], stored: b))
+        XCTAssertNil(RestorePolicy.choose(restored: [a], stored: nil))
+        XCTAssertNil(RestorePolicy.choose(restored: [], stored: a))
+    }
+
+    func testLogLinesCarryTheAppState() {
+        XCTAssertEqual(NotifyLines.state(uuid: "6E400002", notifying: false, error: nil, appState: "background"),
+                       "Notify state 6E400002: isNotifying=no error=none state=background")
+        XCTAssertEqual(NotifyLines.restored(id: "ABCDEF12-0000", peripheralState: "2", services: 1, appState: "background"),
+                       "Restored peripheral ABCDEF12: 2, 1 service(s), state=background")
+        XCTAssertEqual(NotifyLines.pendingConnect(id: "ABCDEF12-0000", background: true, appState: "background"),
+                       "Pending connect to ABCDEF12 (no timeout, state=background)")
+        XCTAssertEqual(NotifyLines.pendingConnect(id: "ABCDEF12-0000", background: false, appState: "active"),
+                       "Connecting to ABCDEF12 (state=active)")
+        XCTAssertEqual(NotifyLines.connected(appState: "background", current: true), "Connect callback: state=background current=yes")
+    }
+}

@@ -106,6 +106,7 @@ extension SyncController {
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
         s.liveWanted = liveAudioEnabled && LiveAudio.available
         s.appStateName = { WakeDiagnostics.currentStateName }
+        s.backgroundConnect = { [weak self] in self?.appPhase == .background }
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware
         heartbeatTracker.reset()
@@ -576,7 +577,9 @@ extension SyncController {
                 continue
             }
             do {
-                try await openLink(card, connectTimeout: 60, scan: failures > 0 && failures % 3 == 0)
+                let background = appPhase == .background
+                try await openLink(card, connectTimeout: BackgroundLinkPolicy.connectTimeout(background: background),
+                                   scan: BackgroundLinkPolicy.allowScan(wanted: failures > 0 && failures % 3 == 0, background: background))
                 failures = 0
                 log("Device connected and kept open")
                 evaluateCallSoon()
@@ -661,6 +664,10 @@ extension SyncController {
             } catch {
                 log("Saved device identifier not usable; searching: \(error.localizedDescription)")
             }
+        }
+        if !selected && appPhase == .background {
+            log("Device not known to Bluetooth yet; not scanning in the background (state=\(WakeDiagnostics.currentStateName))")
+            throw SyncFailure("The device isn't known to Bluetooth yet")
         }
         if !selected {
             var kind = CardMatch.noMatch

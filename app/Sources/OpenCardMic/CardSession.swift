@@ -58,6 +58,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
     /// The app state for diagnostic lines ("active", "background"...), supplied by the controller.
     var appStateName: () -> String = { "?" }
+    /// The identifier of the stored (selected) device, for state restoration.
+    var storedPeripheralID: () -> UUID? = { nil }
+    /// The app is not active: a connect stays pending without a timeout and nothing is scanned.
+    var backgroundConnect: () -> Bool = { false }
+    private var restoredAdopt = false
     private var rejectedThrottle = LogThrottle(interval: 30)
     /// true: the card declined the heartbeat (`b4 00 00`); false: it accepted a non-zero interval.
     var onHeartbeatDeclined: (@MainActor (Bool) -> Void)?
@@ -145,6 +150,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         var found = discovered[id]
         if found == nil, let c = central {
             found = c.retrievePeripherals(withIdentifiers: [id]).first
+            if found == nil {
+                found = c.retrieveConnectedPeripherals(withServices: [CBUUID(string: CardProtocol.serviceUUID)])
+                    .first { $0.identifier == id }
+                if found != nil { log("Device found among the connected peripherals") }
+            }
         }
         guard let p = found else {
             throw SyncFailure("The device isn't known to Bluetooth yet")
@@ -401,12 +411,15 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private func connectOnce(_ p: CBPeripheral, timeout: Double) async throws {
         disconnected = false
         isOpen = false
+        restoredAdopt = false
         chars = [:]
         queues = [:]
-        try await step("connect", "connecting", timeout: timeout) {
+        let background = backgroundConnect()
+        log(NotifyLines.pendingConnect(id: p.identifier.uuidString, background: background, appState: appStateName()))
+        try await step("connect", "connecting", timeout: background ? max(timeout, BackgroundLinkPolicy.pendingConnect) : timeout) {
             self.central?.connect(p, options: nil)
         }
-        log("Connected")
+        log("Connected (state=\(appStateName()))")
     }
 
     private func openSession(_ p: CBPeripheral) async throws {
@@ -1214,9 +1227,51 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         let list = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
-        for p in list { discovered[p.identifier] = p }
+        for p in list {
+            discovered[p.identifier] = p
+            log(NotifyLines.restored(id: p.identifier.uuidString, peripheralState: "\(p.state.rawValue)",
+                                     services: p.services?.count ?? 0, appState: appStateName()))
+        }
         log("Bluetooth state restored, peripherals: \(list.count)")
+        if let id = RestorePolicy.choose(restored: list.map { $0.identifier }, stored: storedPeripheralID()),
+           let p = list.first(where: { $0.identifier == id }) {
+            adoptRestored(p)
+        }
         onRestore?()
+    }
+
+    /// The restored stored device becomes the current peripheral at once, so its callbacks are not rejected; when it is
+    /// still connected its characteristics and the 6e400002 subscription are checked (and restored if needed).
+    private func adoptRestored(_ p: CBPeripheral) {
+        peripheral = p
+        p.delegate = self
+        disconnected = p.state != .connected
+        log("Restored device is the current peripheral (state=\(appStateName()), connected=\(p.state == .connected ? "yes" : "no"))")
+        guard p.state == .connected else { return }
+        restoredAdopt = true
+        let svcUUID = CBUUID(string: CardProtocol.serviceUUID)
+        if let svc = p.services?.first(where: { $0.uuid == svcUUID }) {
+            if svc.characteristics == nil {
+                p.discoverCharacteristics(nil, for: svc)
+            } else {
+                for ch in svc.characteristics ?? [] { chars[ch.uuid.uuidString.uppercased()] = ch }
+                checkNotifying(p)
+            }
+        } else {
+            p.discoverServices([svcUUID])
+        }
+    }
+
+    private func checkNotifying(_ p: CBPeripheral) {
+        restoredAdopt = false
+        for n in [2, 6] {
+            guard let ch = chars[CardProtocol.char(n)] else { continue }
+            log(NotifyLines.state(uuid: ch.uuid.uuidString, notifying: ch.isNotifying, error: nil, appState: appStateName()))
+            if !ch.isNotifying {
+                log("Re-subscribing 000\(n)")
+                p.setNotifyValue(true, for: ch)
+            }
+        }
     }
 
     private func isCurrent(_ p: CBPeripheral) -> Bool {
@@ -1224,6 +1279,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        log(NotifyLines.connected(appState: appStateName(), current: isCurrent(peripheral)))
         guard isCurrent(peripheral) else { return }
         stepWaiter.complete(tag: "connect", .success(()))
     }
@@ -1259,6 +1315,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard isCurrent(peripheral) else { return }
         stepWaiter.complete(tag: "services", error.map { .failure($0) } ?? .success(()))
+        if restoredAdopt, error == nil,
+           let svc = peripheral.services?.first(where: { $0.uuid == CBUUID(string: CardProtocol.serviceUUID) }) {
+            peripheral.discoverCharacteristics(nil, for: svc)
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -1271,6 +1331,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             }
         }
         stepWaiter.complete(tag: "characteristics", error.map { .failure($0) } ?? .success(()))
+        if restoredAdopt, error == nil { checkNotifying(peripheral) }
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -1278,6 +1339,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                     error: Error?) {
         guard isCurrent(peripheral) else { return }
         let key = characteristic.uuid.uuidString.uppercased()
+        log(NotifyLines.state(uuid: key, notifying: characteristic.isNotifying, error: error?.localizedDescription, appState: appStateName()))
         stepWaiter.complete(tag: "subscribe:\(key)", error.map { .failure($0) } ?? .success(()))
     }
 
