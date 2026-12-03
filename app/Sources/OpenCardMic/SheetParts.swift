@@ -127,13 +127,13 @@ struct PairingMarks: View {
     }
 
     private func draw(_ context: GraphicsContext, now: Date) {
-        let success = successAt.map { now.timeIntervalSince($0) } ?? -1
+        let success = PairingMarksMath.successElapsed(succeeded: succeeded, since: successAt, now: now)
         let m = PairingMarksMath.morph(elapsed: success, reduceMotion: reduceMotion)
         let ink = PairingMarkColors.ink(dark: scheme == .dark)
         let greenColor = PairingMarkColors.green(dark: scheme == .dark)
         let outlineColor = PairingMarkColors.outline(dark: scheme == .dark)
         for i in 0..<PairingFlow.requiredPresses {
-            let pressed = pressTimes[i].map { now.timeIntervalSince($0) } ?? -1
+            let pressed = PairingMarksMath.pressElapsed(index: i, presses: presses, since: pressTimes[i], now: now)
             let fill = PairingMarksMath.fill(elapsed: pressed, reduceMotion: reduceMotion)
             let green = PairingMarksMath.green(index: i, elapsed: success, reduceMotion: reduceMotion)
             let scale = PairingMarksMath.scale(elapsed: pressed, reduceMotion: reduceMotion)

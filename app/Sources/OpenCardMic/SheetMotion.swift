@@ -100,6 +100,19 @@ enum PairingMarksMath {
         return reduceMotion ? reducedTotal : morphStart + morphSeconds
     }
 
+    /// Seconds since the success, or -1 (no check, no green) whenever the current phase is not a success: the marks are
+    /// derived from the phase every frame, so a latched time can never draw a check next to failure copy.
+    static func successElapsed(succeeded: Bool, since: Date?, now: Date) -> Double {
+        guard succeeded, let since = since else { return -1 }
+        return now.timeIntervalSince(since)
+    }
+
+    /// Seconds since mark `index` was pressed, or -1 when the current count does not include it.
+    static func pressElapsed(index: Int, presses: Int, since: Date?, now: Date) -> Double {
+        guard index < min(max(presses, 0), xs.count), let since = since else { return -1 }
+        return now.timeIntervalSince(since)
+    }
+
     /// New press times for a reported count: only marks that are new get a time; a repeated or lower count keeps what is
     /// there (a lower count after a device-side restart of the attempt clears the later marks).
     static func updatedPressTimes(_ times: [Date?], presses: Int, now: Date) -> [Date?] {

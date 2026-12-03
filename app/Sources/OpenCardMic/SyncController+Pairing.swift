@@ -99,6 +99,7 @@ extension SyncController {
     /// Records the consent for one attempt on the selected device and serves it. Only this controller starts a pairing;
     /// a view appearing never does.
     func requestPairing(source: PairingSource, context: PairingContext? = nil) {
+        if UIFixture.active { return }
         guard let serial = selectedSerial else { return }
         let ctx = context ?? (awaitingFirmwarePairing ? .firmwareInstalled : .normal)
         pairingContext = ctx
@@ -110,6 +111,7 @@ extension SyncController {
     /// Starts the pending request when nothing else owns the link. An add, a lock check or a sync that found the lock hand
     /// over to it when they end; any other reason it cannot run shows a retry state instead of a sheet that waits on nothing.
     func servePairingRequest() {
+        if UIFixture.active { return }
         guard pairingRequests.pending != nil else { return }
         if addTask != nil || probing || control.running { return }
         if pairBusy {
@@ -139,6 +141,7 @@ extension SyncController {
     }
 
     private func startPairingAttempt(_ request: PairingRequest, card: PairedCard) {
+        if UIFixture.active { return }
         let ctx = request.context
         pairToken += 1
         let token = pairToken

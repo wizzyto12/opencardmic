@@ -2488,6 +2488,22 @@ final class SetupCopyTests: XCTestCase {
         XCTAssertEqual(m?.presses, 0)
     }
 
+    func testTheCheckAndFillsNeverOutliveTheirPhase() {
+        let now = Date()
+        let latched = now.addingTimeInterval(-2)
+        XCTAssertEqual(PairingMarksMath.successElapsed(succeeded: true, since: latched, now: now), 2, accuracy: 0.001)
+        XCTAssertEqual(PairingMarksMath.successElapsed(succeeded: false, since: latched, now: now), -1,
+                       "a stale latched time draws no check while the copy is a failure")
+        XCTAssertEqual(PairingMarksMath.successElapsed(succeeded: true, since: nil, now: now), -1)
+        XCTAssertEqual(PairingMarksMath.pressElapsed(index: 3, presses: 2, since: latched, now: now), -1)
+        XCTAssertEqual(PairingMarksMath.pressElapsed(index: 1, presses: 2, since: latched, now: now), 2, accuracy: 0.001)
+        for phase in [PairingPhase.timedOut, .refused, .busy] {
+            let m = model(.pairing, phase)
+            XCTAssertEqual(m?.succeeded, false)
+            XCTAssertEqual(m?.presses, 0)
+        }
+    }
+
     func testDotsAreFilledEllipsesNotZeroLengthStrokes() {
         XCTAssertTrue(PairingMarksMath.isDot(morph: 0))
         XCTAssertFalse(PairingMarksMath.isDot(morph: 0.2))
