@@ -23,6 +23,7 @@ struct RecoveryTile<Actions: View>: View {
         HomeCard {
             if showsIdentity, controller.selectedCard != nil {
                 DeviceIdentityView(info: DeviceIdentityInfo(controller: controller), showsMetrics: showsMetrics)
+                    .padding(.bottom, 5)
                 CardStatusLine(icon: statusIcon, text: title, detail: line)
             } else {
                 HStack(alignment: .center, spacing: 14) {
@@ -91,6 +92,20 @@ struct AddingTile: View {
     }
 }
 
+/// The banner's action: plain pale-blue text with a full 44 pt hit area, not a filled control.
+struct BannerLinkStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.medium))
+            .foregroundColor(BoardColor.link)
+            .padding(.horizontal, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(!enabled ? 0.5 : (configuration.isPressed ? 0.6 : 1))
+    }
+}
+
 /// One compact contextual status with its action. It sits below the device and never outranks it.
 struct ServerBanner: View {
     var kind: BannerKind
@@ -106,10 +121,11 @@ struct ServerBanner: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 4)
+        .frame(minHeight: 48)
         .background(HomeSurface.card)
-        .clipShape(RoundedRectangle(cornerRadius: HomeSurface.radius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
     }
 
     @ViewBuilder
@@ -119,7 +135,7 @@ struct ServerBanner: View {
             Label("Connect Server", systemImage: "qrcode")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Connect") { openSetup() }
-                .buttonStyle(.bordered)
+                .buttonStyle(BannerLinkStyle())
                 .accessibilityLabel("Connect Server")
                 .accessibilityHint("Opens server setup")
         case .wrongKey:
@@ -127,19 +143,19 @@ struct ServerBanner: View {
                 .foregroundColor(.red)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Change Server") { openSetup() }
-                .buttonStyle(.bordered)
+                .buttonStyle(BannerLinkStyle())
                 .accessibilityHint("Opens server setup")
         case .waiting(let count):
             Label(HomeLogic.waitingText(count), systemImage: "externaldrive")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Retry") { controller.retryUploads() }
-                .buttonStyle(.bordered)
+                .buttonStyle(BannerLinkStyle())
                 .disabled(retryDisabled)
         case .unavailable:
             Label("Server unavailable", systemImage: "externaldrive")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Retry") { controller.recheckServer() }
-                .buttonStyle(.bordered)
+                .buttonStyle(BannerLinkStyle())
                 .disabled(retryDisabled)
         case .checking:
             ProgressView()

@@ -76,10 +76,14 @@ final class SetupFlowTests: XCTestCase {
         XCTAssertEqual(stage(.serverOnly) { $0.pairingActive = true }, .pairing)
     }
 
-    func testLargeSheetOnlyForTheKeyboard() {
-        XCTAssertTrue(SetupStage.manualServer.needsLargeSheet)
+    func testLargeSheetOnlyForTheKeyboardOrAccessibilityText() {
+        XCTAssertTrue(SetupFlow.needsLargeSheet(stage: .manualServer, keyboardUp: true, accessibility: false))
+        XCTAssertFalse(SetupFlow.needsLargeSheet(stage: .manualServer, keyboardUp: false, accessibility: false),
+                       "no keyboard: the manual step hugs its content, no blank area")
+        XCTAssertTrue(SetupFlow.needsLargeSheet(stage: .manualServer, keyboardUp: false, accessibility: true))
         for s in [SetupStage.chooseServer, .scanServer, .confirmServer, .serverDone, .searching, .found, .pairing, .deviceDone] {
-            XCTAssertFalse(s.needsLargeSheet)
+            XCTAssertFalse(SetupFlow.needsLargeSheet(stage: s, keyboardUp: true, accessibility: false))
+            XCTAssertFalse(SetupFlow.needsLargeSheet(stage: s, keyboardUp: false, accessibility: true))
         }
     }
 

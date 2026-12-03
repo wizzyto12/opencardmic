@@ -9,6 +9,24 @@ enum SheetDetentRule {
     static func height(measured: CGFloat, fallback: CGFloat) -> CGFloat {
         return measured >= 100 ? measured : fallback
     }
+
+    /// The board's shell: every update phase sits on at least this surface (plus the native bottom inset, added once).
+    static let updateMinimum: CGFloat = 490
+
+    /// A stable detent: never below `minimum + bottomInset`, grows only for content that really needs more, and never
+    /// shrinks back between phases of one flow (`previous` is the last height the flow used).
+    static func stable(measured: CGFloat, previous: CGFloat, minimum: CGFloat, bottomInset: CGFloat) -> CGFloat {
+        let floor = minimum + bottomInset
+        let content = measured >= 100 ? measured : 0
+        return max(floor, content, previous)
+    }
+}
+
+/// Decorative card art sizes: the hero art is 120 pt, 90 pt at the accessibility Dynamic Type sizes, never scaled with text.
+enum ArtMetrics {
+    static let hero: CGFloat = 120
+    static let heroAccessibility: CGFloat = 90
+    static func heroHeight(accessibility: Bool) -> CGFloat { return accessibility ? heroAccessibility : hero }
 }
 
 /// Geometry and timing of the five pairing marks. Everything is a pure function of elapsed time since a real event (a

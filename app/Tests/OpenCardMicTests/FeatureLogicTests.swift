@@ -2471,4 +2471,24 @@ final class SetupCopyTests: XCTestCase {
         XCTAssertEqual(SetupSheetHeight.detent(measured: 300), 490)
         XCTAssertEqual(SetupSheetHeight.detent(measured: 608), 608)
     }
+
+    func testSheetHeightAddsTheBottomInsetOnceToTheMinimum() {
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 0, bottomInset: 34), 524)
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 300, bottomInset: 34), 524)
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 608, bottomInset: 34), 608, "the measurement already holds its inset")
+    }
+
+    func testUpdateSheetIsOneStableSurface() {
+        let m = SheetDetentRule.updateMinimum
+        XCTAssertEqual(m, 490)
+        XCTAssertEqual(SheetDetentRule.stable(measured: 0, previous: 0, minimum: m, bottomInset: 34), 524)
+        XCTAssertEqual(SheetDetentRule.stable(measured: 400, previous: 0, minimum: m, bottomInset: 34), 524, "short phases do not shrink the surface")
+        XCTAssertEqual(SheetDetentRule.stable(measured: 600, previous: 524, minimum: m, bottomInset: 34), 600, "grows for real content")
+        XCTAssertEqual(SheetDetentRule.stable(measured: 450, previous: 600, minimum: m, bottomInset: 34), 600, "and does not shrink back between phases")
+    }
+
+    func testHeroArtIs120AndNinetyAtAccessibilitySizes() {
+        XCTAssertEqual(ArtMetrics.heroHeight(accessibility: false), 120)
+        XCTAssertEqual(ArtMetrics.heroHeight(accessibility: true), 90)
+    }
 }

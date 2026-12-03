@@ -18,8 +18,8 @@ struct HomeView: View {
                 if controller.accessLimited {
                     LimitedHomeView(controller: controller)
                 } else {
-                    primaryContent
                     bannerSection
+                    primaryContent
                     recordingsSection
                 }
             }
@@ -28,6 +28,7 @@ struct HomeView: View {
             .padding(.bottom, HomeSurface.pagePadding)
         }
         .background(HomeSurface.page.ignoresSafeArea())
+        .tint(BoardColor.link)
         .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil && !controller.accessLimited) {
             controller.checkFirmware(.explicit)
             await controller.refreshServerListAndWait()
@@ -41,6 +42,7 @@ struct HomeView: View {
                                        pending: controller.pendingUploadCount,
                                        running: controller.running) {
             ServerBanner(kind: kind, controller: controller, openSetup: openSetup)
+                .padding(.bottom, -4)
         }
     }
 
@@ -186,7 +188,7 @@ struct RecordingSeparator: View {
     var inset: Double = RecordingRowMetrics.separatorInset
 
     var body: some View {
-        Divider()
+        Hairline()
             .padding(.leading, CGFloat(inset))
             .padding(.trailing, CGFloat(RecordingRowMetrics.trailingPadding))
     }
@@ -219,6 +221,7 @@ struct ServerNoteRow: View {
             if note.retry {
                 Button("Retry", action: retry)
                     .buttonStyle(.borderless)
+                    .frame(minHeight: 44)
                     .accessibilityLabel("Retry loading server recordings")
             }
         }
@@ -256,8 +259,9 @@ struct ListFooterRow: View {
 
     private func loading(_ text: String) -> some View {
         HStack(spacing: 10) {
-            ProgressView()
+            ProgressView().controlSize(.small).tint(.secondary)
             Text(text)
+                .font(.footnote)
                 .foregroundColor(.secondary)
         }
         .accessibilityElement(children: .combine)
@@ -411,6 +415,7 @@ struct HeroView: View {
     var body: some View {
         HomeCard {
             DeviceIdentityView(info: DeviceIdentityInfo(controller: controller))
+                .padding(.bottom, 5)
             if let t = model.value {
                 DownloadProgressView(transfer: t)
             } else if controller.running {
@@ -438,7 +443,7 @@ struct HeroView: View {
                 .accessibilityLabel(controller.stopState == .stopping ? "Stopping" : "Stop sync")
         } else {
             Button(Copy.Home.syncNow) { controller.syncNow() }
-                .cardAction(prominent: true)
+                .cardAction()
                 .disabled(controller.running || !controller.canSync)
         }
     }
@@ -504,9 +509,13 @@ struct HeroView: View {
 
     private var headlineBlock: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(headline.text)
-                .font(.subheadline)
-                .fixedSize(horizontal: false, vertical: true)
+            if headline == .upToDate {
+                CardStatusLine(icon: .symbol("checkmark.circle", BoardColor.success), text: headline.text)
+            } else {
+                Text(headline.text)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if controller.stopState != .stopped, let date = controller.lastSync {
                 TimelineView(.periodic(from: Date(), by: 60)) { context in
                     Text(lastSyncText(date, now: context.date))
@@ -587,7 +596,8 @@ struct DownloadProgressView: View {
                 }
                 .font(.subheadline)
                 .accessibilityHidden(true)
-                ProgressView(value: transfer.fraction)
+                BoardProgressBar(value: transfer.fraction)
+                    .accessibilityElement()
                     .accessibilityLabel(Copy.Home.downloading)
                     .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
                     .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
@@ -850,13 +860,13 @@ struct TransferSuffix: View {
         switch transfer {
         case .downloading(let progress):
             HStack(spacing: 4) {
-                arrow("arrow.down.circle")
+                arrow("arrow.down")
                 if let model = model {
                     LivePercent(model: model, name: name, fallback: progress)
                 } else {
                     Text("\(Fmt.percent(progress))%")
                         .font(.caption.monospacedDigit())
-                        .foregroundColor(.secondary)
+                        .foregroundColor(BoardColor.link)
                 }
             }
             .accessibilityHidden(true)
@@ -870,8 +880,8 @@ struct TransferSuffix: View {
 
     private func arrow(_ name: String) -> some View {
         Image(systemName: name)
-            .font(.caption)
-            .foregroundColor(.accentColor)
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(BoardColor.link)
     }
 }
 
@@ -886,7 +896,7 @@ struct LivePercent: View {
         let fraction = TransferProgressText.fraction(model.value, for: name, fallback: fallback)
         Text("\(Fmt.percent(fraction))%")
             .font(.caption.monospacedDigit())
-            .foregroundColor(.secondary)
+            .foregroundColor(BoardColor.link)
     }
 }
 

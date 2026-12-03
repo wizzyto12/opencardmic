@@ -29,6 +29,7 @@ struct FirmwareUpdateSheet: View {
 
     var body: some View {
         content
+            .tint(BoardColor.link)
             .modifier(SheetOnlyStyle(active: host == .sheet, dismissable: !isRunning))
             .modifier(PushedFirmwareChrome(active: host == .pushed, locked: isRunning))
             .onAppear { controller.firmwareScreenOpened() }
@@ -107,38 +108,38 @@ struct FirmwareUpdateSheet: View {
         switch stage {
         case .ready, .blocked:
             Button(Copy.Update.install) { controller.startFirmwareUpdate() }
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
                 .disabled(!(slot?.installEnabled ?? false) || controller.firmwareBusy)
         case .checking:
             Button(Copy.Update.install) {}
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
                 .disabled(true)
         case .downloading, .installing:
             if let progress = progress, progress.cancelable {
                 Button(Copy.Pairing.cancel) { controller.cancelFirmwareUpdate() }
-                    .cardAction()
+                    .buttonStyle(SheetPrimaryStyle())
             } else {
                 Button(Copy.Update.installingButton) {}
-                    .cardAction(prominent: true)
+                    .buttonStyle(SheetPrimaryStyle())
                     .disabled(true)
             }
         case .restarting:
             Button(Copy.Update.restartingButton) {}
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
                 .disabled(true)
         case .verifying:
             Button(Copy.Update.checkingButton) {}
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
                 .disabled(true)
         case .done:
             Button(Copy.Pairing.done, action: close)
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
         case .failed:
             Button(Copy.Update.tryAgain) { controller.startFirmwareUpdate() }
-                .cardAction(prominent: true)
+                .buttonStyle(SheetPrimaryStyle())
         case .upToDate:
             Button(Copy.Pairing.done, action: close)
-                .cardAction()
+                .buttonStyle(SheetSecondaryStyle(fill: true))
         case .pairAgain:
             EmptyView()
         }
@@ -154,7 +155,9 @@ struct FirmwareUpdateSheet: View {
                 controller.cancelPairing()
                 close()
             }, content: {
-                SetupDeviceView(model: model, color: controller.selectedColor)
+                // The compact device row stays; only the instruction, marks and status are shared with the setup sheet.
+                UpdateDeviceRow(name: name, color: controller.selectedColor, versionLine: versionLine)
+                SetupDeviceView(model: model, color: controller.selectedColor, showsIdentity: false)
             }, actions: {
                 if let action = model.action {
                     SetupPrimaryButton(title: action.title) {
@@ -163,7 +166,6 @@ struct FirmwareUpdateSheet: View {
                         default: controller.pairDevice(context: .firmwareInstalled)
                         }
                     }
-                    .padding(.top, 24)
                 }
             })
         }

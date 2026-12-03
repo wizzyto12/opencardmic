@@ -18,7 +18,7 @@ struct ForgetDeviceDialog: ViewModifier {
             }
             Button("Cancel", role: .cancel) {}
         } message: { card in
-            Text("\(card.name)\nSN \(card.serial)")
+            Text("\(card.name)\nSN \(card.serial)\n\(Copy.Limited.footer)")
         }
     }
 }

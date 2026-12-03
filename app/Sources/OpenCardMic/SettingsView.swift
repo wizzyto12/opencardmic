@@ -7,6 +7,10 @@ enum SettingsRoute: Hashable {
     case server
     case detection
     case firmware
+    /// Logs and diagnostic sharing, one level below the root.
+    case diagnostics
+    /// The manual card colour override, one level below Device Info.
+    case cardColor(String)
 }
 
 /// Everything the Settings root list shows. Compared as a whole so that sync, list and progress publishes of the
@@ -126,6 +130,10 @@ struct SettingsView: View {
                     ServerDetailView(controller: controller, onChangeServer: onServerSetup, onRemoved: { path.removeAll() })
                 case .logs:
                     LogsView(controller: controller)
+                case .diagnostics:
+                    DiagnosticsView(controller: controller)
+                case .cardColor(let serial):
+                    CardColorView(controller: controller, serial: serial)
                 case .firmware:
                     FirmwareUpdateSheet(controller: controller, close: {
                         if path.last == .firmware { path.removeLast() }
@@ -135,6 +143,10 @@ struct SettingsView: View {
             }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
         }
+        // The native Form look stays; only the tint is the board's pale blue so links and values pass 4.5:1 on the grouped
+        // rows (the system blue measured 3.82:1). Switches keep their system green.
+        .tint(BoardColor.link)
+        .toggleStyle(SwitchToggleStyle(tint: .green))
         .environment(\.settingsSheetDismiss, { dismiss() })
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -326,6 +338,17 @@ struct SettingsView: View {
 
     // MARK: diagnostics
 
+    private var diagnosticsSection: some View {
+        Section {
+            NavigationLink("Diagnostics", value: SettingsRoute.diagnostics)
+        }
+    }
+}
+
+/// Logs and sharing diagnostic logs, one level below the Settings root.
+struct DiagnosticsView: View {
+    @ObservedObject var controller: SyncController
+
     private var versionText: String? {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String
@@ -338,19 +361,45 @@ struct SettingsView: View {
         }
     }
 
-    private var diagnosticsSection: some View {
-        Section {
-            NavigationLink("Logs", value: SettingsRoute.logs)
-            Toggle(Copy.Diagnostics.shareToggle, isOn: Binding(get: { controller.shareLogs },
-                                                                set: { controller.setShareLogs($0) }))
-        } header: {
-            Text("Diagnostics")
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(Copy.Diagnostics.shareFooter)
-                if let text = versionText { Text(text) }
+    var body: some View {
+        Form {
+            Section {
+                NavigationLink("Logs", value: SettingsRoute.logs)
+                Toggle(Copy.Diagnostics.shareToggle, isOn: Binding(get: { controller.shareLogs },
+                                                                    set: { controller.setShareLogs($0) }))
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Copy.Diagnostics.shareFooter)
+                    if let text = versionText { Text(text) }
+                }
             }
         }
+        .navigationTitle("Diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsDetailDone()
+    }
+}
+
+/// The manual card colour override: Automatic (the detected colour, or neutral) or one of the finishes.
+struct CardColorView: View {
+    @ObservedObject var controller: SyncController
+    var serial: String
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Color", selection: Binding(get: { controller.cardColors.chosen[serial] },
+                                                   set: { controller.setCardColorChoice(serial: serial, color: $0) })) {
+                    Text(CardColorLabel.automatic(detected: controller.cardColors.detected[serial])).tag(CardColor?.none)
+                    ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+        }
+        .navigationTitle("Color")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsDetailDone()
     }
 }
 
@@ -410,10 +459,16 @@ struct ServerDetailView: View {
                     .accessibilityElement(children: .combine)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 0, trailing: 16))
-                    DisclosureGroup(Copy.Server.fullAddress) {
+                    DisclosureGroup {
                         Text(cfg.url)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        Text(Copy.Server.fullAddress)
+                            .boardFont(13, relativeTo: .footnote)
+                            .foregroundColor(BoardColor.link)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
@@ -428,6 +483,7 @@ struct ServerDetailView: View {
                 }
                 Section {
                     Button("Remove Server", role: .destructive) { showRemove = true }
+                        .foregroundColor(BoardColor.destructive)
                         .disabled(controller.running)
                 } footer: {
                     Text("Your recordings stay on the server.")
@@ -535,13 +591,13 @@ struct DeviceInfoView: View {
     private func storageRows(_ snap: StorageSnapshot) -> some View {
         let low = snap.info.isLow
         let used = min(1, max(0, 1 - snap.info.freeFraction))
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 12) {
             Text(Fmt.storageFreeText(snap.info))
                 .foregroundColor(low ? .orange : .primary)
-            ProgressView(value: used)
-                .tint(low ? .orange : .accentColor)
+            BoardProgressBar(value: used, fill: low ? .orange : BoardColor.link)
                 .accessibilityHidden(true)
         }
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info))")
     }
@@ -619,6 +675,11 @@ struct DeviceInfoView: View {
         return FirmwareVersion(f)?.description ?? f
     }
 
+    private func colorValue(_ serial: String) -> String {
+        if let chosen = controller.cardColors.chosen[serial] { return chosen.title }
+        return CardColorLabel.automatic(detected: controller.cardColors.detected[serial])
+    }
+
     private func headingSubtitle(_ card: PairedCard) -> String {
         if controller.isReleased(card.serial) { return "Released" }
         if card.serial == controller.selectedSerial, controller.accessLimited { return "Pairing needed" }
@@ -648,10 +709,8 @@ struct DeviceInfoView: View {
                         BatteryReadout(battery: battery, indicator: indicator)
                     }
                 }
-                Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
-                                                   set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
-                    Text(CardColorLabel.automatic(detected: controller.cardColors.detected[card.serial])).tag(CardColor?.none)
-                    ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
+                NavigationLink(value: SettingsRoute.cardColor(card.serial)) {
+                    LabeledContent("Color", value: colorValue(card.serial))
                 }
             }
             firmwareSection(card, meta: meta)
@@ -669,6 +728,7 @@ struct DeviceInfoView: View {
                 Button("Forget This Device", role: .destructive) {
                     forgetTarget = card
                 }
+                .foregroundColor(BoardColor.destructive)
                 .disabled(!controller.canForget(card.serial))
             }
         }
@@ -709,9 +769,11 @@ struct LogsView: View {
                 ForEach(store.entries) { entry in
                     Text(entry.text)
                         .font(.caption.monospaced())
-                        .foregroundColor(.secondary)
+                        .foregroundColor(BoardColor.secondaryText)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 1, leading: 15, bottom: 1, trailing: 15))
                         .id(entry.id)
                         .onAppear { if entry.id == store.entries.last?.id { atBottom = true } }
                         .onDisappear { if entry.id == store.entries.last?.id { atBottom = false } }
@@ -797,6 +859,7 @@ struct DetectionView: View {
                     ForEach(CallDetectionMethod.allCases, id: \.self) { method in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(method.title)
+                                .foregroundColor(available(method) ? .primary : .secondary)
                             Text(reason(method) ?? method.footer)
                                 .font(.footnote)
                                 .foregroundColor(.secondary)

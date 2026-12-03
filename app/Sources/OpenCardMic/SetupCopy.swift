@@ -130,4 +130,9 @@ enum SetupSheetHeight {
     static func detent(measured: CGFloat) -> CGFloat {
         return max(minimum, measured >= 100 ? measured : minimum)
     }
+
+    /// The same rule with the native bottom inset added once on top of the minimum shell.
+    static func detent(measured: CGFloat, bottomInset: CGFloat) -> CGFloat {
+        return max(minimum + bottomInset, measured >= 100 ? measured : 0)
+    }
 }

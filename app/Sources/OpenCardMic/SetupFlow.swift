@@ -22,13 +22,6 @@ enum SetupStage: Equatable {
     case pairing
     case deviceDone
 
-    /// Stages that need the whole sheet (the keyboard); the rest hug their content, at least the board's 490 pt.
-    var needsLargeSheet: Bool {
-        switch self {
-        case .manualServer: return true
-        default: return false
-        }
-    }
 }
 
 struct SetupInputs: Equatable {
@@ -46,6 +39,13 @@ struct SetupInputs: Equatable {
 }
 
 enum SetupFlow {
+    /// Whether the sheet must be the whole screen: the manual step while the keyboard is up, or any step at an accessibility
+    /// text size. Every other state hugs its content (at least the board's 490 pt).
+    static func needsLargeSheet(stage: SetupStage, keyboardUp: Bool, accessibility: Bool) -> Bool {
+        if accessibility { return stage == .manualServer }
+        return stage == .manualServer && keyboardUp
+    }
+
     /// One function decides what the sheet shows, from what really happened; nothing is timed.
     static func stage(_ i: SetupInputs) -> SetupStage {
         if i.pairingActive { return .pairing }

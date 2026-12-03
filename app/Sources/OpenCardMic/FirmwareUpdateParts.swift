@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Pieces of the Device Update surface, sized from the approved board (390 pt wide phone, CSS px = pt).
 enum UpdateStyle {
-    /// Horizontal padding of the sheet body (.sheet-body 24).
-    static let sideInset: CGFloat = 24
+    /// Horizontal padding of the sheet body (20 at the phone width the board is drawn for).
+    static let sideInset: CGFloat = SheetMetrics.sideInset
     /// Callout surface (#303035 on the sheet).
     static let calloutRadius: CGFloat = 14
     /// The green check of the done state (.success-icon 60).
@@ -32,7 +32,7 @@ extension View {
 }
 
 /// The sheet's frame: the system navigation bar with "Device Update" and an optional leading button, one scroll owner,
-/// content left-aligned on a 24 pt inset. Pushed into Settings it is the scroll content under that stack's bar.
+/// content left-aligned on a 20 pt inset. Pushed into Settings it is the scroll content under that stack's bar.
 struct UpdateFrame<Content: View, Actions: View>: View {
     var leading: String?
     var onLeading: () -> Void
@@ -46,9 +46,7 @@ struct UpdateFrame<Content: View, Actions: View>: View {
                 .background(Color(uiColor: .systemGroupedBackground))
         } else {
             NavigationStack {
-                GeometryReader { proxy in
-                    scroll(extra: proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom)
-                }
+                scroll(extra: SheetInsets.navigationBar + SheetInsets.bottom)
                 .navigationTitle(Copy.Update.screenTitle)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -84,9 +82,12 @@ struct UpdateDeviceRow: View {
     var name: String
     var color: CardColor?
     var versionLine: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
+    /// The row is 44 pt tall from the art alone, so a missing (untrusted) version line never changes its height. At
+    /// accessibility sizes the art sits on the first line of the text.
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
+        HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 16) {
             CardArt(color: color, height: 44, tilted: true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).boardFont(16, .bold, relativeTo: .callout)
@@ -97,6 +98,7 @@ struct UpdateDeviceRow: View {
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+        .frame(minHeight: 44)
         .padding(.top, 20)
         .padding(.bottom, 22)
         .accessibilityElement(children: .combine)
@@ -111,13 +113,14 @@ struct UpdateHeading: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .boardFont(24, .bold, relativeTo: .title2)
+                .boardFont(24, .semibold, relativeTo: .title2)
+                .tracking(-0.8)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let caption = caption {
                 Text(caption)
                     .boardFont(14, relativeTo: .subheadline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(BoardColor.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -125,7 +128,8 @@ struct UpdateHeading: View {
     }
 }
 
-/// Determinate bar (native ProgressView) with the stage name and the percentage under it (.update-phase).
+/// The 5 pt pale-blue bar with the stage name and the percentage under it (.update-phase). Progress that cannot be
+/// measured gets the moving indeterminate bar and the stage name only: never a made-up percentage.
 struct UpdateProgressBlock: View {
     var label: String
     var fraction: Double?
@@ -134,7 +138,8 @@ struct UpdateProgressBlock: View {
         VStack(spacing: 9) {
             if let fraction = fraction {
                 let value = min(1, max(0, fraction.isFinite ? fraction : 0))
-                ProgressView(value: value)
+                BoardProgressBar(value: value)
+                    .accessibilityElement()
                     .accessibilityLabel(label)
                     .accessibilityValue("\(Int((value * 100).rounded(.down))) percent")
                 HStack {
@@ -143,17 +148,18 @@ struct UpdateProgressBlock: View {
                     Text("\(Int((value * 100).rounded(.down)))%").monospacedDigit()
                 }
                 .boardFont(12, relativeTo: .caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(BoardColor.secondaryText)
                 .accessibilityHidden(true)
             } else {
-                // No measured progress: a full bar would read as "done".
-                ProgressView().progressViewStyle(.linear).accessibilityLabel(label)
+                IndeterminateBar()
+                    .accessibilityElement()
+                    .accessibilityLabel(label)
                 HStack {
                     Text(label)
                     Spacer(minLength: 0)
                 }
                 .boardFont(12, relativeTo: .caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(BoardColor.secondaryText)
                 .accessibilityHidden(true)
             }
         }
@@ -169,12 +175,13 @@ struct UpdateCallout: View {
     var body: some View {
         Text(text)
             .boardFont(13, relativeTo: .footnote)
-            .foregroundColor(.secondary)
+            .foregroundColor(BoardColor.secondaryText)
+            .lineSpacing(3.5)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 13)
             .padding(.horizontal, 15)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(uiColor: .systemGray5))
+            .background(BoardColor.callout)
             .clipShape(RoundedRectangle(cornerRadius: UpdateStyle.calloutRadius, style: .continuous))
             .padding(.top, 17)
     }
@@ -185,7 +192,7 @@ struct UpdateDoneMark: View {
     var body: some View {
         Image(systemName: "checkmark.circle")
             .font(.system(size: UpdateStyle.checkSize, weight: .regular))
-            .foregroundColor(.green)
+            .foregroundColor(BoardColor.success)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 18)
             .accessibilityHidden(true)

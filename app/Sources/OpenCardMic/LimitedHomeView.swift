@@ -12,40 +12,50 @@ struct LimitedHomeView: View {
         VStack(alignment: .leading, spacing: HomeSurface.spacing) {
             HomeCard {
                 identity
+                    .padding(.bottom, 5)
                 CardStatusLine(icon: .symbol("lock", .secondary), text: Copy.Limited.title)
                     .accessibilityAddTraits(.isHeader)
                 Button(Copy.Pairing.pair) { controller.presentPairing() }
                     .cardAction(prominent: true)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(spacing: 0) {
-                    Button(Copy.Limited.release) {
-                        if let serial = controller.selectedSerial { controller.releaseCard(serial) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 48)
-                    Divider().padding(.leading, 16)
-                    Button(Copy.Limited.forget, role: .destructive) {
-                        forgetTarget = controller.selectedCard
-                    }
-                    .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 48)
+            // Two separate rows, 10 pt apart, 24 pt below the card (16 + 8).
+            VStack(spacing: 10) {
+                Button(Copy.Limited.release) {
+                    if let serial = controller.selectedSerial { controller.releaseCard(serial) }
                 }
-                .background(HomeSurface.card)
-                .clipShape(RoundedRectangle(cornerRadius: HomeSurface.radius, style: .continuous))
-                Text(Copy.Limited.footer)
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 16)
+                .buttonStyle(LimitedRowStyle(color: .primary))
+                Button(Copy.Limited.forget, role: .destructive) {
+                    forgetTarget = controller.selectedCard
+                }
+                .buttonStyle(LimitedRowStyle(color: BoardColor.destructive))
+                .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
             }
+            .padding(.top, 8)
         }
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
     }
 
     private var identity: some View {
         DeviceIdentityView(info: DeviceIdentityInfo(controller: controller), showsMetrics: true, showsStorage: false)
+    }
+}
+
+/// A recovery row of the locked Home: its own 15 pt rounded surface, at least 48 pt tall, text in the given colour.
+struct LimitedRowStyle: ButtonStyle {
+    var color: Color
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body)
+            .foregroundColor(color)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+            .background(HomeSurface.card)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .opacity(!enabled ? 0.5 : (configuration.isPressed ? 0.7 : 1))
+            .contentShape(Rectangle())
     }
 }

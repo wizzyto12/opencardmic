@@ -93,7 +93,7 @@ struct HomeStatesPreviews: PreviewProvider {
                         Text("All recordings are synced").font(.subheadline)
                         Text("Synced 2 min ago").font(.footnote).foregroundColor(.secondary)
                     }
-                    Button(Copy.Home.syncNow) {}.cardAction(prominent: true)
+                    Button(Copy.Home.syncNow) {}.cardAction()
                 }
             }
             .previewDisplayName("Idle")
@@ -114,7 +114,7 @@ struct HomeStatesPreviews: PreviewProvider {
                         Text("All recordings are synced").font(.subheadline)
                         Text("Synced just now").font(.footnote).foregroundColor(.secondary)
                     }
-                    Button(Copy.Home.syncNow) {}.cardAction(prominent: true)
+                    Button(Copy.Home.syncNow) {}.cardAction()
                 }
             }
             .previewDisplayName("Charging")
@@ -153,7 +153,7 @@ struct HomeStatesPreviews: PreviewProvider {
                         Text("All recordings are synced").font(.subheadline)
                         Text("Synced 2 min ago").font(.footnote).foregroundColor(.secondary)
                     }
-                    Button(Copy.Home.syncNow) {}.cardAction(prominent: true)
+                    Button(Copy.Home.syncNow) {}.cardAction()
                     UpdateNoticeRow(notice: FirmwareNotice(text: "Update available", required: false), open: {})
                 }
             }

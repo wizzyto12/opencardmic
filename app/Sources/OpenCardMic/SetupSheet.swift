@@ -17,6 +17,8 @@ struct SetupSheet: View {
     @State private var cardsAtOpen = 0
     @State private var measured: CGFloat = 0
     @State private var showFullAddress = false
+    @State private var keyboardUp = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var inputs: SetupInputs {
         return SetupInputs(entry: entry, route: route, hasProposal: controller.proposedSetup != nil,
@@ -30,8 +32,11 @@ struct SetupSheet: View {
 
     var body: some View {
         stageView
+            .tint(BoardColor.link)
             .environment(\.sheetHeightSink, { (h: CGFloat) in measured = h })
-            .presentationDetents(stage.needsLargeSheet ? [.large] : [.height(SetupSheetHeight.detent(measured: measured)), .large])
+            .presentationDetents(detents)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
             .presentationDragIndicator(dismissable ? .visible : .hidden)
             .interactiveDismissDisabled(!dismissable)
             .onAppear {
@@ -57,6 +62,16 @@ struct SetupSheet: View {
                 startPairingIfNeeded()
             }
             .onChange(of: controller.pairingPhase) { announce(pairing: $0) }
+    }
+
+    /// One content-sized detent (at least the board's 490 pt plus the bottom inset, added once). The whole sheet only when the
+    /// keyboard is up on the manual step or the text is at an accessibility size; never an extra blank area otherwise.
+    private var detents: Set<PresentationDetent> {
+        let fit = PresentationDetent.height(SetupSheetHeight.detent(measured: measured, bottomInset: SheetInsets.bottom))
+        if SetupFlow.needsLargeSheet(stage: stage, keyboardUp: keyboardUp, accessibility: typeSize.isAccessibilitySize) {
+            return [.large]
+        }
+        return typeSize.isAccessibilitySize ? [fit, .large] : [fit]
     }
 
     /// Dismissal is blocked while connecting to a device and while a server proposal waits for its explicit Connect or Cancel.
@@ -141,7 +156,7 @@ struct SetupSheet: View {
         SetupFrame(title: title, onCancel: dismissAll, backVisible: true, onBack: backToChoice, content: {
             VStack(spacing: 0) {
                 scanner
-                    .padding(.top, 14)
+                    .padding(.top, 30)
                     .padding(.bottom, 18)
                 SetupTitle(text: Copy.Setup.scanTitle)
                 SetupCaption(text: Copy.Setup.scanCaption)
@@ -154,6 +169,7 @@ struct SetupSheet: View {
                     route = .manual
                 }
                 .font(.body.weight(.medium))
+                .padding(.horizontal, 14)
                 .frame(minHeight: 44)
                 Spacer(minLength: 0)
             }
@@ -221,7 +237,7 @@ struct SetupSheet: View {
     }
 
     private func fieldLabel(_ text: String) -> some View {
-        Text(text).font(.footnote).foregroundColor(.secondary)
+        Text(text).font(.footnote).foregroundColor(BoardColor.secondaryText)
     }
 
     @ViewBuilder
@@ -245,7 +261,11 @@ struct SetupSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 4)
                     } label: {
-                        Text(Copy.Setup.fullAddress).font(.footnote).foregroundColor(.accentColor)
+                        Text(Copy.Setup.fullAddress)
+                            .font(.footnote)
+                            .foregroundColor(BoardColor.link)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .padding(.top, 14)
                     SetupCaption(text: Copy.Setup.confirmCaption).padding(.top, 6)
@@ -283,7 +303,7 @@ struct SetupSheet: View {
         if let error = controller.setupError {
             Label(error, systemImage: "exclamationmark.circle")
                 .font(.subheadline)
-                .foregroundColor(.red)
+                .foregroundColor(BoardColor.destructive)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

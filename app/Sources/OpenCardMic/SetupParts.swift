@@ -11,8 +11,9 @@ enum SetupMetrics {
     static let symbolRadius: CGFloat = 18
     static let artHeight: CGFloat = 120
     static let marksWidth: CGFloat = 240
+    /// Applies only at normal text sizes; at accessibility sizes the instruction takes the sheet's full width.
     static let instructionMaxWidth: CGFloat = 260
-    static let actionsMinHeight: CGFloat = 50
+    static let actionsMinHeight: CGFloat = SheetMetrics.actionMinHeight
 }
 
 /// The setup sheet's frame: system navigation bar with Cancel on the left, the title, and Back on the right when the step
@@ -28,20 +29,18 @@ struct SetupFrame<Content: View, Actions: View>: View {
 
     var body: some View {
         NavigationStack {
-            GeometryReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        content()
-                        actions()
-                    }
-                    .padding(.horizontal, SetupMetrics.sidePadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                    .reportsSheetHeight(extra: proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom)
+            ScrollView {
+                VStack(spacing: 0) {
+                    content()
+                    actions()
                 }
-                .bounceOnlyWhenNeeded()
+                .padding(.horizontal, SetupMetrics.sidePadding)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity)
+                .reportsSheetHeight(extra: SheetInsets.navigationBar + SheetInsets.bottom)
             }
+            .bounceOnlyWhenNeeded()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -69,45 +68,14 @@ extension SetupFrame where Actions == EmptyView {
     }
 }
 
-/// Full-width blue button: 15 pt radius, semibold, 13 pt vertical padding (board `.primary-button`).
-struct SetupPrimaryStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.body.weight(.semibold))
-            .foregroundColor(.white)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity, minHeight: SetupMetrics.actionsMinHeight)
-            .padding(.horizontal, 16)
-            .background(HomeSurface.primary)
-            .clipShape(RoundedRectangle(cornerRadius: SetupMetrics.buttonRadius, style: .continuous))
-            .opacity(!enabled ? 0.5 : (configuration.isPressed ? 0.85 : 1))
-            .contentShape(Rectangle())
-    }
-}
-
-/// Text button in the tint colour: medium weight, 15 pt radius (board `.secondary-button`).
-struct SetupSecondaryStyle: ButtonStyle {
-    var fill = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.body.weight(.medium))
-            .foregroundColor(.accentColor)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .padding(.horizontal, 14)
-            .background(fill ? HomeSurface.button : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: SetupMetrics.buttonRadius, style: .continuous))
-            .opacity(configuration.isPressed ? 0.6 : 1)
-            .contentShape(Rectangle())
-    }
-}
+/// The setup sheet's buttons are the shared sheet styles (`SheetPrimaryStyle`, `SheetSecondaryStyle`), also used by the
+/// update sheet.
 
 struct SetupPrimaryButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { Text(title) }.buttonStyle(SetupPrimaryStyle())
+        Button(action: action) { Text(title) }.buttonStyle(SheetPrimaryStyle())
     }
 }
 
@@ -115,7 +83,7 @@ struct SetupSecondaryButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { Text(title) }.buttonStyle(SetupSecondaryStyle())
+        Button(action: action) { Text(title) }.buttonStyle(SheetSecondaryStyle())
     }
 }
 
@@ -146,7 +114,7 @@ struct SetupCaption: View {
     var body: some View {
         Text(text)
             .font(.system(size: size))
-            .foregroundColor(.secondary)
+            .foregroundColor(BoardColor.secondaryText)
             .lineSpacing(size * 0.5 - 4)
             .multilineTextAlignment(centered ? .center : .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -163,7 +131,7 @@ struct SetupServerSymbol: View {
             .font(.system(size: size * 0.4))
             .foregroundColor(.primary)
             .frame(width: size, height: size)
-            .background(Color(uiColor: .systemGray5))
+            .background(BoardColor.tile)
             .clipShape(RoundedRectangle(cornerRadius: SetupMetrics.symbolRadius, style: .continuous))
             .padding(.top, 12)
             .padding(.bottom, 24)
@@ -177,7 +145,7 @@ struct SetupSuccessIcon: View {
     var body: some View {
         Image(systemName: "checkmark.circle")
             .font(.system(size: 60, weight: .regular))
-            .foregroundColor(PairingMarkColors.green(dark: true))
+            .foregroundColor(BoardColor.success)
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity)
             .accessibilityHidden(true)
@@ -190,9 +158,10 @@ struct SetupFieldStyle: ViewModifier {
         content
             .padding(.horizontal, 12)
             .frame(minHeight: 48)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .foregroundColor(.primary)
+            .background(BoardColor.fieldFill)
             .overlay(RoundedRectangle(cornerRadius: SetupMetrics.fieldRadius, style: .continuous)
-                        .strokeBorder(Color(uiColor: .separator), lineWidth: 1))
+                        .strokeBorder(BoardColor.fieldBorder, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: SetupMetrics.fieldRadius, style: .continuous))
     }
 }
@@ -207,16 +176,23 @@ extension View {
 struct SetupDeviceView: View {
     var model: SetupDeviceModel
     var color: CardColor?
+    /// False in the update flow, which keeps its compact device row above and shares only the instruction and the marks.
+    var showsIdentity = true
     @ScaledMetric(relativeTo: .body) private var nameSize: CGFloat = 16.8
     @ScaledMetric(relativeTo: .footnote) private var statusSize: CGFloat = 13.4
-    @ScaledMetric(relativeTo: .body) private var artHeight: CGFloat = SetupMetrics.artHeight
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// The illustration never scales with text: 120 pt, 90 pt at accessibility sizes.
+    private var artHeight: CGFloat { return ArtMetrics.heroHeight(accessibility: typeSize.isAccessibilitySize) }
 
     var body: some View {
         VStack(spacing: 0) {
-            CardArt(color: color, height: artHeight, tilted: true)
-                .padding(.top, 8)
-                .padding(.bottom, 20)
-            if let name = model.name {
+            if showsIdentity {
+                CardArt(color: color, height: artHeight, tilted: true, tilt: -7)
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
+            }
+            if showsIdentity, let name = model.name {
                 Text(name)
                     .font(.system(size: nameSize, weight: .semibold))
                     .tracking(-0.25)
@@ -224,7 +200,7 @@ struct SetupDeviceView: View {
                     .padding(.bottom, 14)
             }
             SetupTitle(text: model.title, centered: true)
-                .frame(maxWidth: SetupMetrics.instructionMaxWidth, minHeight: 58)
+                .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : SetupMetrics.instructionMaxWidth, minHeight: 58)
             SetupCaption(text: model.caption, centered: true)
                 .frame(minHeight: 22)
             PairingMarks(presses: model.presses, succeeded: model.succeeded)
@@ -233,7 +209,7 @@ struct SetupDeviceView: View {
                 .padding(.bottom, 2)
             Text(model.status)
                 .font(.system(size: statusSize))
-                .foregroundColor(.secondary)
+                .foregroundColor(BoardColor.secondaryText)
                 .multilineTextAlignment(.center)
                 .frame(minHeight: 22)
                 .accessibilityAddTraits(.updatesFrequently)
