@@ -56,64 +56,115 @@ extension SyncController {
             pairingPresented = true
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 400_000_000)
-                guard let me = self, me.accessLimited, !me.pairBusy else { return }
-                me.pairDevice(context: .firmwareInstalled)
+                guard let me = self, me.accessLimited, !me.pairBusy, me.pairingPresented else { return }
+                me.requestPairing(source: .firmwareInstalled, context: .firmwareInstalled)
             }
         } else {
             pairingContext = .normal
             pairingPhase = .intro
             pairingPresented = true
+            requestPairing(source: .lockDetected, context: .normal)
         }
     }
 
-    /// Home's "Pair": reopens the sheet. After a firmware install the attempt starts at once (nothing to introduce).
+    /// Home's "Pair": reopens the sheet and starts the attempt (the tap is the consent). After a firmware install the
+    /// attempt starts at once (nothing to introduce).
     func presentPairing() {
         guard accessLimited else { return }
         if pairBusy {
             pairingPresented = true
             return
         }
-        if awaitingFirmwarePairing {
-            pairingContext = .firmwareInstalled
-            pairingPresented = true
-            pairDevice(context: .firmwareInstalled)
-        } else {
-            pairingContext = .normal
-            pairingPhase = .intro
-            pairingPresented = true
-        }
+        let context: PairingContext = awaitingFirmwarePairing ? .firmwareInstalled : .normal
+        pairingContext = context
+        pairingPhase = .intro
+        pairingPresented = true
+        requestPairing(source: .userPair, context: context)
     }
 
-    /// Close, drag away or Done. An active attempt is cancelled first.
+    /// Close, drag away or Done. An active attempt is cancelled first, and the request goes with it: this runs before the
+    /// sheet is removed, so nothing can reopen it for a request that is already served.
     func pairingSheetDismissed() {
+        pairingRequests.clear()
         if pairBusy { cancelPairing() }
         pairingPresented = false
         pairingPhase = .intro
     }
 
-    /// "Pair this device": the only place a key is ever generated. Opens one connection with pairing allowed; the
-    /// unlock step waits for the five presses, then stores a new key and sends it with A5.
-    func pairDevice(context: PairingContext? = nil) {
-        guard !pairBusy, !diagnosticBusy, !control.running, !firmwareBusy, addTask == nil,
-              let card = selectedCard, !selectedReleased else {
-            log("Pairing unavailable: needs an idle app and a device that isn't released")
-            return
-        }
-        guard let leaseToken = deviceLease.tryAcquire(.pair) else {
-            log("Pairing unavailable: the device link is in use")
-            return
-        }
-        pairLease = leaseToken
+    /// "Pair this device" / "Try Again": the user asked for it.
+    func pairDevice(context: PairingContext? = nil, source: PairingSource = .userPair) {
+        requestPairing(source: source, context: context)
+    }
+
+    /// Records the consent for one attempt on the selected device and serves it. Only this controller starts a pairing;
+    /// a view appearing never does.
+    func requestPairing(source: PairingSource, context: PairingContext? = nil) {
+        guard let serial = selectedSerial else { return }
         let ctx = context ?? (awaitingFirmwarePairing ? .firmwareInstalled : .normal)
         pairingContext = ctx
+        let request = pairingRequests.open(serial: serial, source: source, context: ctx)
+        log("Pairing requested: source \(source.rawValue), request \(request.id)")
+        servePairingRequest()
+    }
+
+    /// Starts the pending request when nothing else owns the link. An add, a lock check or a sync that found the lock hand
+    /// over to it when they end; any other reason it cannot run shows a retry state instead of a sheet that waits on nothing.
+    func servePairingRequest() {
+        guard pairingRequests.pending != nil else { return }
+        if addTask != nil || probing || control.running { return }
+        if pairBusy {
+            pairingRequests.clear()
+            log("Pairing request ignored: an attempt is already running")
+            return
+        }
+        let request: PairingRequest
+        switch pairingRequests.consume(selectedSerial: selectedSerial, lock: cardLock) {
+        case .none:
+            return
+        case .wrongDevice(let r):
+            log("Pairing request \(r.id) dropped: it was for another device")
+            return
+        case .stale(let r):
+            log("Pairing request \(r.id) dropped: the device is already unlocked")
+            return
+        case .start(let r):
+            request = r
+        }
+        guard !diagnosticBusy, !firmwareBusy, let card = selectedCard, !selectedReleased else {
+            log("Pairing unavailable (request \(request.id)): needs an idle app and a device that isn't released")
+            if pairingPresented { pairingPhase = .busy }
+            return
+        }
+        startPairingAttempt(request, card: card)
+    }
+
+    private func startPairingAttempt(_ request: PairingRequest, card: PairedCard) {
+        let ctx = request.context
         pairToken += 1
         let token = pairToken
         pairBusy = true
         pairingPhase = PairingFlow.phase(forPresses: nil)
+        log("Pairing attempt \(request.id) starts (source \(request.source.rawValue))")
         let previous = pairTask
         pairTask = Task { [weak self] in
             await previous?.value
             guard let self = self, token == self.pairToken else { return }
+            let acquired = await self.deviceLease.acquire(.pair, timeout: 20, waitForSame: true, onPreempt: { [weak self] _ in
+                self?.cancelPairing()
+            })
+            guard token == self.pairToken else {
+                self.deviceLease.release(acquired)
+                return
+            }
+            guard let lease = acquired else {
+                self.log("Pairing attempt \(request.id) unavailable: the device link is in use")
+                self.pairBusy = false
+                self.pairTask = nil
+                self.pairingPhase = .busy
+                self.startPersistentLoop()
+                return
+            }
+            self.pairLease = lease
             await self.pausePersistentLoop()
             guard token == self.pairToken else { return }
             let s = self.session
@@ -121,22 +172,31 @@ extension SyncController {
             var failed = false
             do {
                 try Task.checkCancellation()
-                if s.isOpen { await s.disconnect() }
+                if request.source == .lockDetected && self.cardLock == .unlocked {
+                    self.log("Pairing attempt \(request.id) dropped before disconnecting: the device is already unlocked")
+                    self.pairBusy = false
+                    self.pairTask = nil
+                    self.releasePairLease()
+                    self.pairingPhase = .intro
+                    self.startPersistentLoop()
+                    return
+                }
+                if s.isOpen { await s.disconnect(reason: "pairing attempt \(request.id) starts on a fresh link") }
                 // Pairing is a parameter of this one connection, never state left on a session that may be replaced.
-                try await self.openLink(card, connectTimeout: 20, scan: false, allowPairing: true, onPairProgress: { [weak self] n in
+                try await self.openLink(card, connectTimeout: 20, scan: false, allowPairing: true, onPairProgress: { [weak self] status in
                     guard let self = self, token == self.pairToken else { return }
-                    self.pairingPhase = PairingFlow.phase(forPresses: n)
+                    self.pairingPhase = PairingFlow.advance(self.pairingPhase, with: status)
                 })
                 guard token == self.pairToken else { return }
                 self.log("Device paired")
                 await self.afterPairing(card: card, context: ctx)
-                if !self.persistentWanted { await s.disconnect() }
+                if !self.persistentWanted { await s.disconnect(reason: "pairing attempt \(request.id) finished") }
             } catch {
                 guard token == self.pairToken, !isCancellationError(error) else { return }
                 failure = (error as? CardLockFailure)?.status
                 failed = true
                 self.log("Pairing failed: \(error.localizedDescription)")
-                await s.disconnect()
+                await s.disconnect(reason: "pairing attempt \(request.id) failed")
             }
             guard token == self.pairToken else { return }
             self.pairBusy = false
@@ -176,8 +236,10 @@ extension SyncController {
     }
 
     /// Cancels a running attempt through the supported path: pending waits fail, the link is cut, and nothing the
-    /// cancelled work still reports is applied.
+    /// cancelled work still reports is applied. The device lease is held until the disconnect is confirmed, so a retry
+    /// started right after waits for the link to be gone.
     func cancelPairing() {
+        pairingRequests.clear()
         guard pairBusy else { return }
         pairToken += 1
         pairTask?.cancel()
@@ -186,11 +248,13 @@ extension SyncController {
         s?.allowPairing = false
         s?.onPairProgress = nil
         pairBusy = false
-        releasePairLease()
+        let lease = pairLease
+        pairLease = nil
         pairingPhase = .intro
         log("Pairing cancelled")
         Task { [weak self] in
-            await s?.disconnect()
+            await s?.disconnect(reason: "pairing cancelled")
+            self?.deviceLease.release(lease)
             self?.startPersistentLoop()
         }
     }

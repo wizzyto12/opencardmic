@@ -33,7 +33,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// generated only then; every other connection only uses a key that already exists.
     var allowPairing = false
     /// Button presses (0...5) reported by A8 while pairing.
-    var onPairProgress: (@MainActor (Int) -> Void)?
+    var onPairProgress: (@MainActor (CardPairingState) -> Void)?
     /// The serial of the device this session is being connected to. Set by the controller before every connect so lock
     /// reports, keys and device reads are bound to that device and never to whichever device is selected at the time.
     var targetSerial: String?
@@ -530,8 +530,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         unlocker.log = { [weak self] in self?.log($0) }
         let report = onPairProgress
-        let outcome = try await unlocker.unlock(pairing: pairing, progress: { n in
-            Task { @MainActor in report?(n) }
+        let outcome = try await unlocker.unlock(pairing: pairing, progress: { state in
+            Task { @MainActor in report?(state) }
         })
         switch outcome {
         case .unlocked(let path):
@@ -559,7 +559,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// Cleanup path used after success, error, Stop and release: no commands are sent, the link is just cut.
     /// The wait for confirmation is bounded and happens even when the caller is cancelled. An unconfirmed
     /// disconnect retires this session.
-    func disconnect() async {
+    func disconnect(reason: String? = nil) async {
+        if let reason = reason { log("Disconnecting: \(reason)") }
         cancelPendingWaits()
         fileSink = nil
         isOpen = false

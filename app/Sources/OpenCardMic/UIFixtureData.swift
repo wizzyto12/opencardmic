@@ -132,11 +132,13 @@ enum UIFixtureData {
             case .setupConnecting: s.addPhase = .connecting
             default: s.addPhase = .candidates([Candidate(serial: serial, name: "OpenCard", peripheralUUID: peripheral, rssi: -52)])
             }
-        case .setupPairing, .setupAuthenticating, .setupPaired, .setupTimeout, .setupRefused:
+        case .setupPairing, .setupConnectingActivity, .setupProvisioning, .setupAuthenticating, .setupPaired, .setupTimeout,
+             .setupRefused:
             s.lock = .needsPairing
             s.pairingPresented = true
             switch name {
-            case .setupAuthenticating: s.pairingPhase = .authenticating
+            case .setupConnectingActivity: s.pairingPhase = .waiting(presses: nil)
+            case .setupProvisioning, .setupAuthenticating: s.pairingPhase = .authenticating
             case .setupPaired: s.pairingPhase = .success
             case .setupTimeout: s.pairingPhase = .timedOut
             case .setupRefused: s.pairingPhase = .refused

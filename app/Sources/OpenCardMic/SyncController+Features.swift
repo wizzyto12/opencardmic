@@ -589,9 +589,14 @@ extension SyncController {
         Task { [weak self] in
             guard let self = self else { return }
             await self.pausePersistentLoop()
-            if !self.control.running, self.addTask == nil, let s = self.cachedSession, s.isOpen {
-                await s.disconnect()
-            }
+            // The wait above can span a reconnect, a new sync or a pairing: the decision is made again afterwards, and the
+            // link is cut while holding the lease so nothing starts on it in between.
+            guard !self.persistentWanted, !self.control.running, self.addTask == nil, !self.pairBusy,
+                  let s = self.cachedSession, s.isOpen,
+                  let token = self.deviceLease.tryAcquire(.snapshot) else { return }
+            await s.disconnect(reason: "the persistent link is no longer wanted")
+            self.deviceLease.release(token)
+            if self.persistentWanted { self.startPersistentLoop() }
         }
     }
 
@@ -637,7 +642,7 @@ extension SyncController {
 
     /// Connects and opens the paired device: by its saved identifier first, by scanning for its serial otherwise.
     func openLink(_ card: PairedCard, connectTimeout: Double, scan: Bool,
-                  allowPairing: Bool = false, onPairProgress: (@MainActor (Int) -> Void)? = nil) async throws {
+                  allowPairing: Bool = false, onPairProgress: (@MainActor (CardPairingState) -> Void)? = nil) async throws {
         // A device that answers the link but not its commands is reconnected and asked again for up to 30 s before the
         // user is told "Can't reach the device"; a slow radio is not an error. Cancel and Release end the wait at once.
         let started = Date()
@@ -668,7 +673,7 @@ extension SyncController {
     }
 
     private func openLinkOnce(_ card: PairedCard, connectTimeout: Double, scan: Bool,
-                              allowPairing: Bool, onPairProgress: (@MainActor (Int) -> Void)?) async throws {
+                              allowPairing: Bool, onPairProgress: (@MainActor (CardPairingState) -> Void)?) async throws {
         startBluetooth()
         let s = session
         s.targetSerial = card.serial
@@ -945,7 +950,10 @@ extension SyncController {
         guard cardLock == .unknown, !probing, linkProblem == nil, bluetooth == .ready, appPhase != .background,
               let card = selectedCard, !selectedReleased, !persistentWanted, !control.running, addTask == nil,
               !firmwareBusy, !pairBusy, !diagnosticBusy,
-              let token = deviceLease.tryAcquire(.probe) else { return }
+              let token = deviceLease.tryAcquire(.probe, onPreempt: { [weak self] _ in
+                  self?.probeTask?.cancel()
+                  self?.cachedSession?.cancelPendingWaits()
+              }) else { return }
         probing = true
         probeTask = Task { [weak self] in
             guard let self = self else { return }
@@ -962,6 +970,7 @@ extension SyncController {
             self.probeTask = nil
             self.deviceLease.release(token)
             self.startPersistentLoop()
+            self.servePairingRequest()
         }
     }
 

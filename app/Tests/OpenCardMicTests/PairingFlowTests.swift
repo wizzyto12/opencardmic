@@ -24,6 +24,46 @@ final class PairingFlowTests: XCTestCase {
         XCTAssertEqual(PairingFlow.progressValue(2), "2 of 5")
     }
 
+    func testAnOpenWindowIsFiveDotsNeverZeroOfFive() {
+        XCTAssertEqual(PairingFlow.phase(forStatus: CardPairingState(presses: 0, windowOpen: true)), .authenticating)
+        XCTAssertEqual(PairingFlow.phase(forStatus: CardPairingState(presses: 3, windowOpen: false)), .waiting(presses: 3))
+        XCTAssertEqual(PairingFlow.advance(.waiting(presses: 4), with: CardPairingState(presses: 0, windowOpen: true)), .authenticating)
+        XCTAssertEqual(PairingFlow.advance(.authenticating, with: CardPairingState(presses: 1, windowOpen: false)), .authenticating)
+        XCTAssertEqual(PairingFlow.advance(.success, with: CardPairingState(presses: 1, windowOpen: false)), .success)
+        XCTAssertEqual(PairingFlow.filledDots(.busy), 0)
+    }
+
+    func testThePressCounterIsUsableOnlyAfterTheDeviceAnswered() {
+        XCTAssertFalse(PairingFlow.countsPresses(.intro))
+        XCTAssertFalse(PairingFlow.countsPresses(.waiting(presses: nil)))
+        XCTAssertTrue(PairingFlow.countsPresses(.waiting(presses: 0)))
+        XCTAssertFalse(PairingFlow.countsPresses(.authenticating))
+    }
+
+    func testARequestIsConsumedOnce() {
+        var requests = PairingRequests()
+        let r = requests.open(serial: "S1", source: .lockDetected, context: .normal)
+        XCTAssertEqual(requests.consume(selectedSerial: "S1", lock: .needsPairing), .start(r))
+        XCTAssertEqual(requests.consume(selectedSerial: "S1", lock: .needsPairing), .none, "served: nothing is left to start again")
+        XCTAssertNil(requests.pending)
+        let second = requests.open(serial: "S1", source: .retry, context: .normal)
+        XCTAssertNotEqual(second.id, r.id)
+    }
+
+    func testStaleAndForeignRequestsAreRejectedBeforeAnythingIsDisconnected() {
+        var requests = PairingRequests()
+        let stale = requests.open(serial: "S1", source: .lockDetected, context: .normal)
+        XCTAssertEqual(requests.consume(selectedSerial: "S1", lock: .unlocked), .stale(stale),
+                       "the lock report is out of date once the device is unlocked")
+        let foreign = requests.open(serial: "S1", source: .userPair, context: .normal)
+        XCTAssertEqual(requests.consume(selectedSerial: "S2", lock: .needsPairing), .wrongDevice(foreign))
+        let tap = requests.open(serial: "S1", source: .userPair, context: .normal)
+        XCTAssertEqual(requests.consume(selectedSerial: "S1", lock: .unlocked), .start(tap), "the user's own tap is consent")
+        _ = requests.open(serial: "S1", source: .retry, context: .normal)
+        requests.clear()
+        XCTAssertEqual(requests.consume(selectedSerial: "S1", lock: .needsPairing), .none)
+    }
+
     func testFailuresMapToTimeoutOrRefusal() {
         XCTAssertEqual(PairingFlow.phase(afterFailure: .pairRejected), .refused)
         XCTAssertEqual(PairingFlow.phase(afterFailure: .pairTimedOut), .timedOut)

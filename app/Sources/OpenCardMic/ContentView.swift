@@ -16,7 +16,7 @@ struct ContentView: View {
                      openSettings: { showSettings = true })
                 // Home draws its own title row (title and round settings button on one line); no system bar.
                 .toolbar(.hidden, for: .navigationBar)
-                .sheet(item: $setupEntry, onDismiss: setupDismissed) { entry in
+                .sheet(item: setupEntryBinding, onDismiss: setupDismissed) { entry in
                     SetupSheet(controller: controller, entry: entry, close: { setupEntry = nil })
                 }
                 .sheet(isPresented: $showFirmware) {
@@ -83,6 +83,15 @@ struct ContentView: View {
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
         }
+    }
+
+    /// Closing the setup sheet by any route (Done, Cancel, a drag) first withdraws the pairing request. The sheet's own
+    /// teardown runs later; until then a still-open request would make the coordinator open the sheet again.
+    private var setupEntryBinding: Binding<SetupEntry?> {
+        return Binding(get: { setupEntry }, set: { entry in
+            if entry == nil, setupEntry != nil, controller.pairingPresented { controller.pairingSheetDismissed() }
+            setupEntry = entry
+        })
     }
 
     private var flowInputs: FlowInputs {

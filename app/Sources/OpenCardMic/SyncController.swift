@@ -47,6 +47,7 @@ final class SyncController: ObservableObject {
                 // The lock belongs to the device that reported it: another device starts unknown (and is probed),
                 // before the status and the lists are recomputed, because the status depends on the lock.
                 if pairBusy { cancelPairing() }
+                pairingRequests.clear()
                 pairingPresented = false
                 cardLock = .unknown
             }
@@ -57,6 +58,8 @@ final class SyncController: ObservableObject {
     @Published var cardMeta: [String: CardMeta]
     @Published private(set) var releasedSerials: Set<String>
     @Published private(set) var addPhase: AddPhase?
+    /// The device search has ended (candidates shown while it ran are not final until then).
+    @Published private(set) var addScanSettled = false
     @Published private(set) var bluetooth: BluetoothStatus = .notStarted
     @Published private(set) var bluetoothRestricted = false
     @Published private(set) var cardMissing = false
@@ -144,6 +147,9 @@ final class SyncController: ObservableObject {
     @Published var pairingContext: PairingContext = .normal
     var pairTask: Task<Void, Never>?
     var pairToken = 0
+    /// The one consent to pair, consumed once by the controller; the views never start a pairing themselves.
+    var pairingRequests = PairingRequests()
+    var pairAttemptCounter = 0
     var callMachine = CallRecordingMachine()
     var callTracker = CallTracker()
     var callMeta = CallMetaStore()
@@ -221,7 +227,7 @@ final class SyncController: ObservableObject {
     var runTask: Task<Void, Never>?
     var addTask: Task<Void, Never>?
     var addTaskSeq = 0
-    private var addToken = 0
+    var addToken = 0
     private var addCandidates: [String: Candidate] = [:]
     private var serverCheckToken = 0
     private var serverID: String?
@@ -804,7 +810,7 @@ final class SyncController: ObservableObject {
                 return
             }
         }
-        guard runMode == nil, addTask == nil else { return }
+        guard runMode == nil else { return }
         startBluetooth()
         if bluetooth == .denied || bluetooth == .unsupported {
             addPhase = nil
@@ -813,16 +819,23 @@ final class SyncController: ObservableObject {
         addToken += 1
         let token = addToken
         addCandidates = [:]
+        addScanSettled = false
         addPhase = .scanning
-        launchAddTask(after: nil) { [weak self] in
+        // A cancelled add may still be closing its link: the new search waits for it (and its lease) instead of being ignored.
+        let previous = addTask
+        previous?.cancel()
+        launchAddTask(after: previous) { [weak self] in
             await self?.runAddScan(token: token)
         }
     }
 
+    /// Cancels the add. The task keeps the device lease until its link is confirmed closed, so a retry or a pairing that
+    /// starts right after waits for that instead of racing it.
     func cancelAddCard() {
         addToken += 1
         addTask?.cancel()
         cachedSession?.cancelPendingWaits()
+        addScanSettled = false
         addPhase = nil
     }
 
@@ -837,6 +850,7 @@ final class SyncController: ObservableObject {
         addToken += 1
         let token = addToken
         session.cancelScan()
+        addScanSettled = true
         addPhase = .connecting
         let previous = addTask
         previous?.cancel()
@@ -851,11 +865,22 @@ final class SyncController: ObservableObject {
         addTask = Task { [weak self] in
             await previous?.value
             await self?.pausePersistentLoop()
-            if !Task.isCancelled { await body() }
-            if Task.isCancelled { await self?.session.disconnect() }
+            // Every add step, including its teardown, holds the device lease; a probe that has the link is asked to stop.
+            var lease: DeviceLease.Token?
+            if !Task.isCancelled, let me = self {
+                lease = await me.deviceLease.acquire(.add, waitForSame: true, onPreempt: { [weak me] _ in me?.cancelAddCard() })
+                if lease == nil {
+                    me.log("Device search unavailable: the device link is in use")
+                    if me.addTaskSeq == seq { me.addPhase = .error(Copy.Setup.deviceBusy) }
+                }
+            }
+            if lease != nil, !Task.isCancelled { await body() }
+            if Task.isCancelled { await self?.session.disconnect(reason: "add device cancelled") }
+            self?.deviceLease.release(lease)
             if self?.addTaskSeq == seq {
                 self?.addTask = nil
                 self?.refreshFeatures()
+                self?.servePairingRequest()
             }
         }
     }
@@ -890,6 +915,7 @@ final class SyncController: ObservableObject {
             }
         } catch {
             guard token == addToken, !isCancellationError(error) else { return }
+            addScanSettled = true
             log("Device search: \(error.localizedDescription)")
             if bluetoothUnavailable {
                 addPhase = nil
@@ -899,6 +925,7 @@ final class SyncController: ObservableObject {
             return
         }
         guard token == addToken else { return }
+        addScanSettled = true
         if addCandidates.isEmpty {
             addPhase = .noneFound
         } else {
@@ -1025,6 +1052,7 @@ final class SyncController: ObservableObject {
             cachedSession?.cancelPendingWaits()
         }
         linkProblem = nil
+        pairingRequests.clear()
         pairingPresented = false
         log("Released device \(serial)")
         if runMode == .sync && serial == selectedSerial {
@@ -1040,7 +1068,12 @@ final class SyncController: ObservableObject {
         saveReleased()
         log("Reconnected device \(serial)")
         refreshFeatures()
-        if serial == selectedSerial { autoSyncNow() }
+        guard serial == selectedSerial else { return }
+        if control.running && control.stopReason == .release {
+            log("The release is still being torn down; syncing continues when it has ended")
+        } else {
+            autoSyncNow()
+        }
     }
 
     private func saveReleased() {
@@ -1406,6 +1439,7 @@ final class SyncController: ObservableObject {
         refreshServerList()
         if reason == .release { autoSyncNow() }
         refreshFeatures()
+        servePairingRequest()
     }
 
     // MARK: BLE stage
@@ -1776,6 +1810,7 @@ extension SyncController {
         cardLock = s.lock
         runMode = s.runMode
         addPhase = s.addPhase
+        addScanSettled = s.addPhase != nil && s.addPhase != .scanning
         proposedSetup = s.proposal
         pairingPresented = s.pairingPresented
         pairingPhase = s.pairingPhase

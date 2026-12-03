@@ -441,7 +441,7 @@ extension SyncController {
         if case .done = result { autoSyncNow() }
         if case .pairing = result {
             // Begin a real pairing attempt before the sheet shows live progress.
-            pairDevice(context: .firmwareInstalled)
+            pairDevice(context: .firmwareInstalled, source: .firmwareInstalled)
             if !pairBusy { firmwareModel.state = .ready }
         }
         if case .ready = result, accessLimited {
@@ -449,6 +449,7 @@ extension SyncController {
             pairingContext = .normal
             pairingPhase = .intro
             pairingPresented = true
+            requestPairing(source: .lockDetected, context: .normal)
         }
     }
 
