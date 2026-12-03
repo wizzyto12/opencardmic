@@ -5,14 +5,14 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showSettings = false
-    @State private var showSetup = false
+    @State private var setupEntry: SetupEntry?
     @State private var showFirmware = false
-    @State private var addSheetShown = false
     @State private var addAfterSettings = false
+    @State private var serverAfterSettings = false
 
     var body: some View {
         NavigationStack {
-            HomeView(controller: controller, openSetup: { showSetup = true }, openFirmware: { showFirmware = true })
+            HomeView(controller: controller, openSetup: { openServerSetup() }, openFirmware: { showFirmware = true })
                 .navigationTitle("OpenCardMic")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
@@ -26,8 +26,8 @@ struct ContentView: View {
                         }
                     }
                 }
-                .sheet(isPresented: $showSetup) {
-                    ServerSetupView(controller: controller, close: { showSetup = false })
+                .sheet(item: $setupEntry, onDismiss: setupDismissed) { entry in
+                    SetupSheet(controller: controller, entry: entry, close: { setupEntry = nil })
                 }
                 .sheet(isPresented: $showFirmware) {
                     FirmwareUpdateSheet(controller: controller, close: { showFirmware = false })
@@ -40,20 +40,6 @@ struct ContentView: View {
                 showSettings = false
             })
         }
-        .background(
-            Color.clear
-                .sheet(isPresented: Binding(get: { FlowCoordinator.pairingPresented(flowInputs) },
-                                            set: { if !$0 { controller.pairingSheetDismissed() } })) {
-                    PairingSheet(controller: controller)
-                }
-        )
-        .background(
-            Color.clear
-                .sheet(isPresented: $addSheetShown, onDismiss: addSheetDismissed) {
-                    AddDeviceSheet(controller: controller)
-                }
-        )
-        .setupConfirmation(controller: controller, active: !showSettings && !showSetup)
         .onChange(of: scenePhase) { phase in
             switch phase {
             case .active: controller.setScenePhase(.active)
@@ -63,7 +49,19 @@ struct ContentView: View {
             }
         }
         .onChange(of: controller.addPhase) { phase in
-            updateAddSheet(phase)
+            if phase != nil && setupEntry == nil && !showSettings { setupEntry = .addDevice }
+        }
+        .onChange(of: controller.proposedSetup) { proposal in
+            guard proposal != nil, setupEntry == nil else { return }
+            if showSettings {
+                serverAfterSettings = true
+                showSettings = false
+            } else {
+                openServerSetup()
+            }
+        }
+        .onChange(of: FlowCoordinator.setupShouldOpenForPairing(flowInputs)) { open in
+            if open { setupEntry = .pairAgain }
         }
         .onChange(of: controller.firmwareAttention) { attention in
             if attention && !showSettings { showFirmware = true }
@@ -79,11 +77,12 @@ struct ContentView: View {
             if presented { showFirmware = false }
         }
         .onChange(of: controller.setupError) { error in
-            if error != nil && !showSettings && !showSetup {
-                showSetup = true
+            if error != nil && !showSettings && setupEntry == nil {
+                setupEntry = SetupFlow.entryForServerAction(hasCards: !controller.pairedCards.isEmpty)
             }
         }
         .onAppear {
+            if FlowCoordinator.setupShouldOpenForPairing(flowInputs) { setupEntry = .pairAgain }
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
         }
@@ -99,39 +98,25 @@ struct ContentView: View {
         }
         return FlowInputs(accessLimited: controller.accessLimited, pairingRequested: controller.pairingPresented,
                           firmwareRequested: showFirmware, firmwareRunning: running && showFirmware,
-                          firmwarePairing: pairing && showFirmware, settingsOpen: showSettings, setupOpen: showSetup,
-                          addOpen: addSheetShown)
+                          firmwarePairing: pairing && showFirmware, settingsOpen: showSettings, setupOpen: setupEntry != nil)
+    }
+
+    private func openServerSetup() {
+        setupEntry = SetupFlow.entryForServerAction(hasCards: !controller.pairedCards.isEmpty)
     }
 
     private func settingsDismissed() {
-        if addAfterSettings {
+        if serverAfterSettings {
+            serverAfterSettings = false
+            openServerSetup()
+        } else if addAfterSettings {
             addAfterSettings = false
             controller.startAddCard()
         }
     }
 
-    private func updateAddSheet(_ phase: AddPhase?) {
-        guard let phase = phase else {
-            addSheetShown = false
-            return
-        }
-        switch phase {
-        case .candidates:
-            addSheetShown = true
-        case .scanning, .noneFound:
-            addSheetShown = false
-        case .connecting, .error:
-            break
-        }
-    }
-
-    private func addSheetDismissed() {
-        guard let phase = controller.addPhase else { return }
-        switch phase {
-        case .candidates, .connecting, .error:
-            controller.cancelAddCard()
-        case .scanning, .noneFound:
-            break
-        }
+    private func setupDismissed() {
+        // Whatever the sheet was running stops with it (the sheet also cleans up on its own disappearance).
+        if SetupFlow.shouldCancelAddOnDismiss(addPhase: controller.addPhase) { controller.cancelAddCard() }
     }
 }
