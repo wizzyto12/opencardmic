@@ -114,7 +114,7 @@ final class PersistentLog {
         }
         for line in lines {
             let bytes = Data((line.replacingOccurrences(of: "\n", with: " ") + "\n").utf8)
-            if currentSize > 0 && currentSize + acc.count + bytes.count > maxFileBytes {
+            if currentSize + acc.count > 0 && currentSize + acc.count + bytes.count > maxFileBytes {
                 commit()
                 currentGen += 1
                 currentSize = 0
