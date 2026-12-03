@@ -32,10 +32,10 @@ VERSION_RE = re.compile(r"^[0-9A-Za-z._() +-]{1,40}$")
 SERIAL_RE = re.compile(r"^[0-9A-Za-z]{4,32}$")
 
 _SECRET_PATTERNS = [
-    re.compile(r"(?im)(authorization\b[^\n]*?[:=]\s*).*$"),
+    re.compile(r"(?im)(\bauthorization[\"']?[ \t]*[:=][ \t]*).*$"),
     re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=%-]+"),
     re.compile(r"(?i)(\bbasic\s+)[A-Za-z0-9+/=_-]{6,}"),
-    re.compile(r"(?i)\b((?:token|access[_-]?key|api[_-]?key|key|secret|password|passwd|pwd)[\"']?\s*[=:]\s*[\"']?)[^\s&\"',;}]+"),
+    re.compile(r"(?i)\b([A-Za-z0-9_-]{0,30}(?:token|key|secret|password|passwd|pwd)[\"']?[ \t]*[=:][ \t]*[\"']?)[^\s&\"',;}]+"),
     re.compile(r"(?i)(://)[^/\s:@]+:[^/\s@]*@"),
 ]
 ENCODED_LINE = "<redacted: encoded credential>"
@@ -98,7 +98,8 @@ def redact(text, secrets=()):
         scrubbed = _scrub(line)
         if "%" in scrubbed:
             decoded = unquote(scrubbed)
-            if decoded != scrubbed and _scrub(decoded) != decoded:
+            if decoded != scrubbed and (_scrub(decoded) != decoded
+                                        or any(s and len(s) >= 6 and s in decoded for s in secrets)):
                 scrubbed = ENCODED_LINE
         out.append(scrubbed)
     return "\n".join(out)

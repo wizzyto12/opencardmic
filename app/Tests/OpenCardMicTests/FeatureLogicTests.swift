@@ -2080,3 +2080,89 @@ final class RedactionGapTests: XCTestCase {
         XCTAssertFalse(LogShipping.redacted("some \(token)", secrets: [token]).contains("ABCDEFGH"))
     }
 }
+
+final class RedactionScalingTests: XCTestCase {
+    override func setUp() { LogRedactor.secrets = ["tok-ABCDEFGH-12345678-xyz"] }
+    override func tearDown() { LogRedactor.secrets = [] }
+
+    /// Adversarial lines for every pattern: separator-free repeats, long runs of whitespace, name prefixes, '://' repeats,
+    /// percent signs. A megabyte of each must redact in well under a second (no quadratic backtracking).
+    private var attacks: [String] {
+        let mb = 1_000_000
+        func rep(_ s: String) -> String { return String(repeating: s, count: mb / s.count + 1) }
+        return [rep("authorization "), rep("Authorization\" "), rep("authorization:"), rep("bearer "), rep("basic "), rep("key "),
+                rep("token"), rep("a-key "), rep("://a:"), rep("://"), rep(":@"), rep("%41"), rep("%"), rep("abc_"),
+                String(repeating: " ", count: mb), String(repeating: "a", count: mb), "key" + String(repeating: " ", count: mb),
+                "authorization" + String(repeating: "\t", count: mb), rep("secret=")]
+    }
+
+    func testEveryAttackScalesLinearly() {
+        for attack in attacks {
+            let start = Date()
+            _ = LogRedactor.redact(attack)
+            let took = Date().timeIntervalSince(start)
+            XCTAssertLessThan(took, 1.5, "\(attack.prefix(20)) took \(took) s")
+        }
+    }
+
+    func testTheOldQuadraticCaseIsFast() {
+        let line = String(repeating: "authorization ", count: 4000)
+        let start = Date()
+        _ = LogRedactor.redact(line)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.2)
+    }
+
+    func testAccessTokenAndMixedEncodingOfTheKnownSecret() {
+        XCTAssertFalse(LogRedactor.redact("GET /x?access_token=ABCDEF123456&a=1").contains("ABCDEF123456"))
+        XCTAssertTrue(LogRedactor.redact("GET /x?access_token=ABCDEF123456&a=1").contains("a=1"))
+        for refresh in ["refresh_token=ZZZZ99999", "client-secret: QQQQ88888", "api_key=WWWW77777"] {
+            XCTAssertFalse(LogRedactor.redact(refresh).contains(String(refresh.suffix(9))), refresh)
+        }
+        let mixed = "see tok%2DABCDEFGH%2D12345678%2Dxyz and %74ok-ABCDEFGH-12345678-xyz"
+        XCTAssertEqual(LogRedactor.redact(mixed), "[redacted: encoded credential]")
+        XCTAssertEqual(LogRedactor.redact("tok-ABC%2DDEFGH"), "tok-ABC%2DDEFGH", "a partial look-alike is not the secret")
+    }
+}
+
+@MainActor
+final class LogShipperGenerationTests: XCTestCase {
+    func testServerChangedAThenBThenADuringAManualUploadStopsTheLaterBatch() async {
+        let a = ServerConfig(url: "https://a.example", token: "token-a-123456", name: "A")
+        let b = ServerConfig(url: "https://b.example", token: "token-b-123456", name: "B")
+        var current: ServerConfig? = a
+        let entries = (1...3).map { LogEntry(id: $0, text: "10:00:0\($0) " + String(repeating: "x", count: 2000)) }
+        var sent = 0
+        let shipper = LogShipper()
+        shipper.config = { current }
+        shipper.entries = { entries }
+        shipper.send = { _, _ in
+            sent += 1
+            current = b
+            shipper.serverChanged()
+            current = a
+            shipper.serverChanged()
+        }
+        let result = await shipper.sendNow()
+        XCTAssertEqual(sent, 1, "no later batch goes to A after A -> B -> A")
+        XCTAssertEqual(result, "Stopped")
+    }
+
+    func testManualUploadsAreCancelledByOptOutAndServerRemoval() async {
+        let a = ServerConfig(url: "https://a.example", token: "token-a-123456", name: "A")
+        let shipper = LogShipper()
+        shipper.config = { a }
+        shipper.entries = { [LogEntry(id: 1, text: "10:00:01 a")] }
+        var started = false
+        shipper.send = { _, _ in
+            started = true
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+        let task = Task { await shipper.sendNow() }
+        while !started { await Task.yield() }
+        XCTAssertEqual(shipper.runningTaskCount, 1)
+        shipper.serverChanged()
+        let result = await task.value
+        XCTAssertEqual(result, "Stopped")
+        XCTAssertEqual(shipper.runningTaskCount, 0)
+    }
+}

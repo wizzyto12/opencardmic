@@ -1771,7 +1771,8 @@ class Handler(BaseHTTPRequestHandler):
             phonelogs_mod.concurrency.release()
 
     def _read_body_with_deadline(self, n, seconds):
-        """The whole body within an absolute deadline (a slow drip cannot hold a worker); None on timeout or short body."""
+        """The whole body within an absolute deadline (a slow drip cannot hold a worker). None on timeout or a short
+        body: after a timeout the buffered reader is never used again."""
         deadline = time.monotonic() + seconds
         chunks = []
         left = n
@@ -1781,17 +1782,20 @@ class Handler(BaseHTTPRequestHandler):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
-                self.connection.settimeout(min(remaining, 5.0))
+                self.connection.settimeout(remaining)
                 try:
                     b = self.rfile.read1(min(65536, left))
-                except (TimeoutError, socket.timeout):
-                    continue
+                except (TimeoutError, socket.timeout, OSError):
+                    return None
                 if not b:
                     return None
                 chunks.append(b)
                 left -= len(b)
         finally:
-            self.connection.settimeout(previous)
+            try:
+                self.connection.settimeout(previous)
+            except OSError:
+                pass
         return b"".join(chunks)
 
     def do_PUT(self):

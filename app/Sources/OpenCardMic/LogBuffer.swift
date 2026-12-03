@@ -11,10 +11,10 @@ enum LogRedactor {
 
     private static let patterns: [(NSRegularExpression, String)] = {
         let specs: [(String, String)] = [
-            ("(?im)(authorization\\b[^\\n]*?[:=]\\s*).*$", "$1[redacted]"),
+            ("(?im)(\\bauthorization[\\\"']?[ \\t]*[:=][ \\t]*).*$", "$1[redacted]"),
             ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=%-]+", "$1[redacted]"),
             ("(?i)(basic\\s+)[A-Za-z0-9+/=_-]{6,}", "$1[redacted]"),
-            ("(?i)\\b(token|access[_-]?key|api[_-]?key|key|secret|password|passwd|pwd)(\\\"?\\s*[=:]\\s*\\\"?)[^\\s&\\\"',;}]+", "$1$2[redacted]"),
+            ("(?i)\\b([A-Za-z0-9_-]{0,30}(?:token|key|secret|password|passwd|pwd)[\\\"']?[ \\t]*[=:][ \\t]*[\\\"']?)[^\\s&\\\"',;}]+", "$1[redacted]"),
             ("(?i)(://)[^/\\s:@]+:[^/\\s@]*@", "$1[redacted]@")
         ]
         return specs.compactMap { spec in
@@ -38,7 +38,8 @@ enum LogRedactor {
         }
         out = apply(out)
         // Percent-encoded names, values or whole setup URIs: if the decoded text would be redacted, the line is dropped.
-        if out.contains("%"), let decoded = out.removingPercentEncoding, decoded != out, apply(decoded) != decoded {
+        if out.contains("%"), let decoded = out.removingPercentEncoding, decoded != out,
+           apply(decoded) != decoded || secrets.contains(where: { $0.count >= 6 && decoded.contains($0) }) {
             return "[redacted: encoded credential]"
         }
         return out

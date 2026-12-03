@@ -3,8 +3,9 @@ import Foundation
 /// Decides whether the next batch may still go out: not cancelled, still opted in (or an explicit "Send now"), and the
 /// server is still the one the run started with.
 enum ShipGate {
-    static func mayContinue(cancelled: Bool, force: Bool, enabled: Bool, captured: ServerConfig, current: ServerConfig?) -> Bool {
-        return !cancelled && (force || enabled) && current == captured
+    static func mayContinue(cancelled: Bool, force: Bool, enabled: Bool, captured: ServerConfig, current: ServerConfig?,
+                            generation: Int = 0, currentGeneration: Int = 0) -> Bool {
+        return !cancelled && (force || enabled) && current == captured && generation == currentGeneration
     }
 }
 
@@ -25,6 +26,7 @@ final class LogShipper {
     private var inFlight = false
     private var loop: Task<Void, Never>?
     private var autoTasks: [UUID: Task<Void, Never>] = [:]
+    private var manualTasks: [UUID: Task<String, Never>] = [:]
     private var generation = 0
 
     func setEnabled(_ value: Bool) {
@@ -54,9 +56,10 @@ final class LogShipper {
         loop = nil
         for t in autoTasks.values { t.cancel() }
         autoTasks = [:]
+        for t in manualTasks.values { t.cancel() }
     }
 
-    var runningTaskCount: Int { return autoTasks.count + (loop == nil ? 0 : 1) }
+    var runningTaskCount: Int { return autoTasks.count + manualTasks.count + (loop == nil ? 0 : 1) }
 
     /// After a sync or a call recording; the usual spacing rules still apply.
     func requestShip() {
@@ -71,7 +74,12 @@ final class LogShipper {
     /// "Send now": ignores the setting and the spacing.
     @discardableResult
     func sendNow() async -> String {
-        return await ship(force: true)
+        let id = UUID()
+        let task = Task { [weak self] in await self?.ship(force: true) ?? "Stopped" }
+        manualTasks[id] = task
+        let result = await task.value
+        manualTasks[id] = nil
+        return result
     }
 
     @discardableResult
@@ -81,19 +89,22 @@ final class LogShipper {
         let now = Date()
         guard LogShipping.shouldAttempt(enabled: enabled, configured: true, lastAttempt: lastAttempt, lastFailed: lastFailed,
                                         now: now, force: force) else { return "Waiting" }
+        let gen = generation
         inFlight = true
         lastAttempt = now
         defer { inFlight = false }
         var sentLines = 0
         for _ in 0..<4 {
-            guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config()) else {
+            guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config(),
+                                       generation: gen, currentGeneration: generation) else {
                 return "Stopped"
             }
             guard let batch = LogShipping.nextBatch(entries: entries(), after: lastID) else { break }
             let text = LogShipping.redacted(batch.text, secrets: [cfg.token])
             do {
                 try await send(text, cfg)
-                guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config()) else {
+                guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config(),
+                                       generation: gen, currentGeneration: generation) else {
                     return "Stopped"
                 }
                 lastID = batch.lastID

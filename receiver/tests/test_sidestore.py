@@ -425,3 +425,71 @@ class ReviewRegressions(Base):
         phonelogs._hits.clear()
         s, _ = self.post(good[:-4])
         self.assertEqual(s, 400)
+
+
+class SecondReview(Base):
+    def setUp(self):
+        super().setUp()
+        phonelogs._hits.clear()
+
+    def test_every_redaction_pattern_scales_linearly(self):
+        mb = 1_000_000
+        rep = lambda s: s * (mb // len(s) + 1)
+        attacks = [rep("authorization "), rep('Authorization" '), rep("authorization:"), rep("bearer "), rep("basic "), rep("key "),
+                   rep("token"), rep("a-key "), rep("://a:"), rep("://"), rep(":@"), rep("%41"), rep("%"), rep("abc_"),
+                   " " * mb, "a" * mb, "key" + " " * mb, "authorization" + "\t" * mb, rep("secret="), rep("x\n")]
+        for attack in attacks:
+            t0 = time.monotonic()
+            phonelogs.redact(attack, secrets=["tok-ABCDEFGH-12345678-xyz"])
+            took = time.monotonic() - t0
+            self.assertLess(took, 0.5, f"{attack[:20]!r} took {took:.2f}s")
+        t0 = time.monotonic()
+        phonelogs.redact("authorization " * 4000)
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_access_token_and_mixed_encoding(self):
+        out = phonelogs.redact("GET /x?access_token=ABCDEF123456&a=1")
+        self.assertNotIn("ABCDEF123456", out)
+        self.assertIn("a=1", out)
+        for line in ["refresh_token=ZZZZ99999", "client-secret: QQQQ88888", "api_key=WWWW77777"]:
+            self.assertNotIn(line[-9:], phonelogs.redact(line), line)
+        tok = "tok-ABCDEFGH-12345678-xyz"
+        mixed = "see tok%2DABCDEFGH%2D12345678%2Dxyz and %74ok-ABCDEFGH-12345678-xyz"
+        self.assertEqual(phonelogs.redact(mixed, secrets=[tok]), phonelogs.ENCODED_LINE)
+        self.assertEqual(phonelogs.redact("tok-ABC%2DDEFGH", secrets=[tok]), "tok-ABC%2DDEFGH")
+
+    def _headers_only(self, content_length, deadline):
+        old = phonelogs.BODY_DEADLINE_S
+        phonelogs.BODY_DEADLINE_S = deadline
+        self.addCleanup(lambda: setattr(phonelogs, "BODY_DEADLINE_S", old))
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("POST", "/v1/phone/logs")
+        for k, v in {"Content-Length": str(content_length), "Content-Encoding": "gzip", "X-OCM-Install": "deadline-install-1",
+                     "Authorization": "Bearer " + UPLOAD_TOKEN}.items():
+            c.putheader(k, v)
+        c.endheaders()
+        return c
+
+    def test_a_silent_client_gets_a_408_not_a_dropped_connection(self):
+        c = self._headers_only(50000, 0.7)
+        t0 = time.monotonic()
+        r = c.getresponse()
+        self.assertEqual(r.status, 408)
+        r.read()
+        took = time.monotonic() - t0
+        self.assertGreater(took, 0.5)
+        self.assertLess(took, 3)
+        c.close()
+
+    def test_a_partial_body_then_silence_gets_a_408_at_the_deadline(self):
+        c = self._headers_only(50000, 0.8)
+        c.send(b"x" * 100)
+        r = c.getresponse()
+        self.assertEqual(r.status, 408)
+        c.close()
+
+    def test_the_deadline_is_not_cut_short_by_a_fixed_five_seconds(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server.py")).read()
+        body = src[src.index("def _read_body_with_deadline"):src.index("    def do_PUT(self):")]
+        self.assertNotIn("5.0", body)
+        self.assertNotIn("continue", body, "a timed-out buffered reader is never retried")
