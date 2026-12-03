@@ -96,4 +96,11 @@ enum DeviceRowText {
         case (false, nil): return "Battery unavailable"
         }
     }
+
+    /// The same line with the charge state after the percentage ("70% · Charging").
+    static func subtitle(released: Bool, battery: Int?, indicator: ChargeIndicator?) -> String {
+        let base = subtitle(released: released, battery: battery)
+        guard battery != nil, let indicator = indicator else { return base }
+        return "\(base) · \(indicator.text)"
+    }
 }

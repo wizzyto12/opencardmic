@@ -53,3 +53,40 @@ final class FirmwareUpdateStageTests: XCTestCase {
         XCTAssertFalse(FirmwareFailureCaption.make(reason: "").contains("still on"))
     }
 }
+
+final class UpdateCopyTests: XCTestCase {
+    func testHeadingsFollowTheBoard() {
+        XCTAssertEqual(UpdateCopy.heading(.ready, required: false).title, "Update available")
+        XCTAssertEqual(UpdateCopy.heading(.ready, required: true).title, "Update required")
+        XCTAssertEqual(UpdateCopy.heading(.downloading, required: false).caption, "Keep your device near your iPhone.")
+        XCTAssertEqual(UpdateCopy.heading(.installing, required: false).title, "Installing")
+        XCTAssertEqual(UpdateCopy.heading(.installing, required: false).caption, "Keep your iPhone near the device.")
+        XCTAssertEqual(UpdateCopy.heading(.restarting, required: false).title, "Restarting the device")
+        XCTAssertEqual(UpdateCopy.heading(.verifying, required: false).title, "Checking the update")
+        XCTAssertEqual(UpdateCopy.heading(.done, required: false).title, "Device updated")
+        XCTAssertEqual(UpdateCopy.heading(.failed, required: false).title, "Update didn't finish")
+    }
+
+    func testInstalledVersionOnlyBeforeTheApply() {
+        XCTAssertTrue(UpdateCopy.showsInstalledVersion(.ready))
+        XCTAssertTrue(UpdateCopy.showsInstalledVersion(.installing))
+        for s in [FirmwareUpdateStage.restarting, .pairAgain, .verifying, .done, .failed] {
+            XCTAssertFalse(UpdateCopy.showsInstalledVersion(s), "\(s)")
+        }
+    }
+
+    func testLaterOnlyWhereTheBoardHasIt() {
+        XCTAssertTrue(UpdateCopy.offersLater(.ready))
+        XCTAssertTrue(UpdateCopy.offersLater(.blocked))
+        XCTAssertTrue(UpdateCopy.offersLater(.failed))
+        XCTAssertFalse(UpdateCopy.offersLater(.installing))
+        XCTAssertFalse(UpdateCopy.offersLater(.verifying))
+    }
+
+    func testDeviceRowSubtitleWithCharge() {
+        let on = ChargeIndicator(charging: true, usb: false)
+        XCTAssertEqual(DeviceRowText.subtitle(released: false, battery: 70, indicator: on), "70% · Charging")
+        XCTAssertEqual(DeviceRowText.subtitle(released: false, battery: 70, indicator: nil), "70%")
+        XCTAssertEqual(DeviceRowText.subtitle(released: false, battery: nil, indicator: on), "Battery unavailable")
+    }
+}

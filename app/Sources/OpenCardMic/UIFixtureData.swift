@@ -144,16 +144,32 @@ enum UIFixtureData {
             }
         case .setupDone:
             break
-        case .updateReady, .updateInstalling, .updateDone:
+        case .updateReady, .updateInstalling, .updateDone, .updateDownloading, .updateRestarting, .updatePairing,
+             .updateVerifying, .updateFailed, .updateBlocked:
             s.firmware = .available(release("19.30.1"))
-            s.firmwareSnapshot = FirmwareSnapshot(serial: serial, battery: 82, recording: false, wifiOn: false, usbOn: false,
-                                                  freeKB: 4_300_000, at: Date())
-            if name == .updateInstalling {
+            s.firmwareSnapshot = FirmwareSnapshot(serial: serial, battery: name == .updateBlocked ? 4 : 82, recording: false,
+                                                  wifiOn: false, usbOn: false, freeKB: 4_300_000, at: Date())
+            switch name {
+            case .updateDownloading:
+                s.firmwareState = .running(FirmwareProgress(phase: .downloading, fraction: 0.07, cancelable: true))
+            case .updateInstalling:
                 s.firmwareState = .running(FirmwareProgress(phase: .installing, fraction: 0.42, cancelable: false))
-            } else if name == .updateDone {
+            case .updateRestarting:
+                s.firmwareState = .running(FirmwareProgress(phase: .restarting, fraction: 1, cancelable: false))
+            case .updatePairing:
+                s.lock = .needsPairing
+                s.firmwareState = .pairing
+                s.pairingPhase = .waiting(presses: 2)
+            case .updateVerifying:
+                s.firmwareState = .verifying
+            case .updateFailed:
+                s.firmwareState = .failed("")
+            case .updateDone:
                 s.firmwareState = .done("19.30.1")
+            default:
+                break
             }
-        case .settings, .settingsDeviceInfo:
+        case .settings, .settingsDeviceInfo, .settingsServer, .settingsDetection:
             break
         case .logs:
             s.logLines = ["Scan started", "Found OpenCard A1B2C3D4 (rssi -52)", "Link open", "Heartbeat #12 battery 82%",

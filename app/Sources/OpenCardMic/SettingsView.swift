@@ -103,10 +103,10 @@ struct SettingsView: View {
         NavigationStack(path: $path) {
             Form {
                 devicesSection
-                deviceFeaturesSection
-                callsSection
-                storageSection
                 serverSection
+                callsSection
+                deviceFeaturesSection
+                recordingsSection
                 diagnosticsSection
             }
             .navigationTitle("Settings")
@@ -135,6 +135,7 @@ struct SettingsView: View {
             }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
         }
+        .environment(\.settingsSheetDismiss, { dismiss() })
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
@@ -155,9 +156,7 @@ struct SettingsView: View {
             } else {
                 Text("No server connected")
                     .foregroundColor(.secondary)
-                Button { onServerSetup() } label: {
-                    Label("Connect Server", systemImage: "qrcode")
-                }
+                Button("Connect Server") { onServerSetup() }
             }
         }
     }
@@ -199,42 +198,46 @@ struct SettingsView: View {
         }
     }
 
-    /// One "Device" group: the single Automatic sync switch, then the toggles that need a device.
+    /// The toggles that need a device, in the board's order.
+    @ViewBuilder
     private var deviceFeaturesSection: some View {
         let hasDevice = controller.selectedSerial != nil
-        return Section {
-            Toggle("Automatic sync", isOn: Binding(get: { controller.autoSync },
-                                                   set: { controller.setAutoSync($0) }))
-            if hasDevice {
-                Toggle(isOn: Binding(get: { controller.liveAudioEnabled },
-                                     set: { controller.setLiveAudioEnabled($0) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(Copy.Live.toggle)
-                        Text(Copy.Live.footer)
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
+        if hasDevice || controller.hapticsRowVisible {
+            Section("Device") {
+                if controller.hapticsRowVisible {
+                    Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
+                                                              set: { controller.setHapticsEnabled($0) }))
+                }
+                if hasDevice {
+                    Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
+                                                                 set: { controller.setLowBatteryAlerts($0) }))
+                    Toggle(isOn: Binding(get: { controller.liveAudioEnabled },
+                                         set: { controller.setLiveAudioEnabled($0) })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Copy.Live.toggle)
+                            Text(Copy.Live.footer)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
-                Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
-                                                             set: { controller.setLowBatteryAlerts($0) }))
-            }
-            if controller.hapticsRowVisible {
-                Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
-                                                          set: { controller.setHapticsEnabled($0) }))
-            }
-        } header: {
-            Text("Device")
-        } footer: {
-            if controller.autoPausedByStop {
-                Text("Paused because you stopped the sync.")
             }
         }
     }
 
-    private var storageSection: some View {
-        Section("Storage") {
+    /// Automatic sync and the device cleanup: what happens to the recordings.
+    private var recordingsSection: some View {
+        Section {
+            Toggle("Automatic sync", isOn: Binding(get: { controller.autoSync },
+                                                   set: { controller.setAutoSync($0) }))
             Toggle("Delete from device after backup", isOn: Binding(get: { controller.cleanup.enabled },
                                                                     set: { controller.setCleanupEnabled($0) }))
+        } header: {
+            Text("Recordings")
+        } footer: {
+            if controller.autoPausedByStop {
+                Text("Paused because you stopped the sync.")
+            }
         }
     }
 
@@ -256,57 +259,68 @@ struct SettingsView: View {
                         if controller.canForget(card.serial) { forgetTarget = card }
                     }
             }
-            Button { onAddDevice() } label: {
-                Label("Add Device", systemImage: "plus")
-            }
+            Button("Add Device") { onAddDevice() }
             .disabled(controller.running || controller.addPhase != nil)
         }
     }
 
+    /// Board row: name over "70% · Charging", chevron. With one device the whole row opens its info; with several the
+    /// row selects (checkmark) and the info button opens the details, so selecting never switches by accident.
+    @ViewBuilder
     private func deviceRow(_ card: PairedCard) -> some View {
         let selected = card.serial == controller.selectedSerial
-        let subtitle = DeviceRowText.subtitle(released: controller.isReleased(card.serial),
-                                              battery: controller.cardMeta[card.serial]?.battery)
-        return HStack(spacing: 8) {
-            Button {
-                controller.selectCard(card.serial)
-            } label: {
-                HStack(spacing: 12) {
-                    CardArt(color: controller.cardColors.effective(card.serial), height: 34)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(card.name)
-                            .foregroundColor(.primary)
-                        Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.leading)
-                    }
-                    Spacer(minLength: 4)
-                    if selected {
-                        Image(systemName: "checkmark")
-                            .foregroundColor(.accentColor)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+        let meta = controller.cardMeta[card.serial]
+        let indicator = meta?.battery == nil ? nil
+            : ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
+        let subtitle = DeviceRowText.subtitle(released: controller.isReleased(card.serial), battery: meta?.battery,
+                                              indicator: indicator)
+        let text = VStack(alignment: .leading, spacing: 2) {
+            Text(card.name)
+                .foregroundColor(.primary)
+            Text(subtitle)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.leading)
+        }
+        if controller.pairedCards.count == 1 {
+            NavigationLink(value: SettingsRoute.device(card.serial)) {
+                text
+                    .accessibilityElement(children: .combine)
             }
-            .buttonStyle(.plain)
-            .disabled(controller.running || controller.addPhase != nil)
-            .accessibilityLabel(card.name)
-            .accessibilityValue(subtitle)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-
-            Button {
-                path.append(.device(card.serial))
-            } label: {
-                Image(systemName: "info.circle")
-                    .imageScale(.large)
-                    .frame(width: 44, height: 44)
+        } else {
+            HStack(spacing: 8) {
+                Button {
+                    controller.selectCard(card.serial)
+                } label: {
+                    HStack(spacing: 12) {
+                        text
+                        Spacer(minLength: 4)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .foregroundColor(.accentColor)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.running || controller.addPhase != nil)
+                .accessibilityLabel(card.name)
+                .accessibilityValue(subtitle)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+
+                Button {
+                    path.append(.device(card.serial))
+                } label: {
+                    Image(systemName: "info.circle")
+                        .imageScale(.large)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Device info for \(card.name)")
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Device info for \(card.name)")
         }
     }
 
@@ -326,9 +340,7 @@ struct SettingsView: View {
 
     private var diagnosticsSection: some View {
         Section {
-            NavigationLink(value: SettingsRoute.logs) {
-                Label("Logs", systemImage: "doc.text")
-            }
+            NavigationLink("Logs", value: SettingsRoute.logs)
             Toggle(Copy.Diagnostics.shareToggle, isOn: Binding(get: { controller.shareLogs },
                                                                 set: { controller.setShareLogs($0) }))
         } header: {
@@ -387,17 +399,24 @@ struct ServerDetailView: View {
         if let cfg = controller.serverConfig {
             Form {
                 Section {
-                    LabeledContent("Name", value: cfg.name)
-                    LabeledContent("Status") { ServerStatusLabel(status: controller.serverStatus) }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Server address")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(cfg.name)
+                            .boardFont(17, .semibold, relativeTo: .body)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ServerStatusLabel(status: controller.serverStatus)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 0, trailing: 16))
+                    DisclosureGroup(Copy.Server.fullAddress) {
                         Text(cfg.url)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .accessibilityElement(children: .combine)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                 }
                 Section {
                     if controller.serverStatus == .unreachable {
@@ -416,6 +435,7 @@ struct ServerDetailView: View {
             }
             .navigationTitle("Server")
             .navigationBarTitleDisplayMode(.inline)
+            .settingsDetailDone()
             .confirmationDialog("Remove Server?", isPresented: $showRemove, titleVisibility: .visible) {
                 Button("Remove", role: .destructive) { controller.clearServer() }
                 Button("Cancel", role: .cancel) {}
@@ -427,6 +447,54 @@ struct ServerDetailView: View {
                 .onAppear { onRemoved() }
         }
     }
+}
+
+/// The top of Device Info: tilted coloured card art 44 pt tall, the name at 18 pt bold and one quiet status line.
+struct DeviceInfoHeading: View {
+    var name: String
+    var color: CardColor?
+    var subtitle: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            CardArt(color: color, height: 44, tilted: true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name)
+                    .boardFont(18, .bold, relativeTo: .headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .boardFont(13, relativeTo: .footnote)
+                    .foregroundColor(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The sheet's Done on detail screens, as on the board (the root has its own).
+private struct SettingsDetailDone: ViewModifier {
+    @Environment(\.settingsSheetDismiss) private var dismissSheet
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismissSheet() } }
+        }
+    }
+}
+
+/// Closes the whole Settings sheet. (`dismiss` inside a pushed screen would only pop it.)
+private struct SettingsSheetDismissKey: EnvironmentKey { static let defaultValue: () -> Void = {} }
+
+extension EnvironmentValues {
+    var settingsSheetDismiss: () -> Void {
+        get { self[SettingsSheetDismissKey.self] }
+        set { self[SettingsSheetDismissKey.self] = newValue }
+    }
+}
+
+extension View {
+    func settingsDetailDone() -> some View { modifier(SettingsDetailDone()) }
 }
 
 struct DeviceInfoView: View {
@@ -551,9 +619,21 @@ struct DeviceInfoView: View {
         return FirmwareVersion(f)?.description ?? f
     }
 
+    private func headingSubtitle(_ card: PairedCard) -> String {
+        if controller.isReleased(card.serial) { return "Released" }
+        if card.serial == controller.selectedSerial, controller.accessLimited { return "Pairing needed" }
+        return "Paired with this iPhone"
+    }
+
     private func form(_ card: PairedCard) -> some View {
         let meta = controller.cardMeta[serial]
         return Form {
+            Section {
+                DeviceInfoHeading(name: card.name, color: controller.cardColors.effective(card.serial),
+                                  subtitle: headingSubtitle(card))
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 0, trailing: 16))
+            }
             Section {
                 LabeledContent("Name", value: card.name)
                 LabeledContent("Serial Number") {
@@ -562,16 +642,16 @@ struct DeviceInfoView: View {
                         .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
-                                                   set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
-                    Text(CardColorLabel.automatic(detected: controller.cardColors.detected[card.serial])).tag(CardColor?.none)
-                    ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
-                }
                 if let battery = meta?.battery {
                     let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
                     LabeledContent("Battery") {
                         BatteryReadout(battery: battery, indicator: indicator)
                     }
+                }
+                Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
+                                                   set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
+                    Text(CardColorLabel.automatic(detected: controller.cardColors.detected[card.serial])).tag(CardColor?.none)
+                    ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
                 }
             }
             firmwareSection(card, meta: meta)
@@ -628,7 +708,8 @@ struct LogsView: View {
             List {
                 ForEach(store.entries) { entry in
                     Text(entry.text)
-                        .font(.footnote.monospaced())
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id(entry.id)
@@ -651,8 +732,21 @@ struct LogsView: View {
         }
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)
+        .settingsDetailDone()
         .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button {
+                    controller.copyLog()
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        copied = false
+                    }
+                } label: {
+                    Text(copied ? "Copied" : "Copy Log")
+                }
+                .disabled(store.isEmpty)
+                Spacer()
                 Menu {
                     Button("Start test recording") { controller.runDiagnostic(.startTest) }
                         .disabled(diagnosticsDisabled)
@@ -665,19 +759,8 @@ struct LogsView: View {
                     Button(Copy.Diagnostics.sendNow) { controller.sendLogsNow() }
                         .disabled(controller.serverConfig == nil)
                 } label: {
-                    Label("Diagnostics", systemImage: "ellipsis.circle")
+                    Text("Diagnostics")
                 }
-                Button {
-                    controller.copyLog()
-                    copied = true
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        copied = false
-                    }
-                } label: {
-                    Label(copied ? "Copied" : "Copy Log", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
-                .disabled(store.isEmpty)
             }
         }
         .onAppear { store.setVisible(true) }
@@ -744,5 +827,6 @@ struct DetectionView: View {
         }
         .navigationTitle(Copy.Detection.row)
         .navigationBarTitleDisplayMode(.inline)
+        .settingsDetailDone()
     }
 }
