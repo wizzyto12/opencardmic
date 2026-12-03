@@ -101,6 +101,9 @@ final class SyncController: ObservableObject {
     @Published var hapticsEnabled = true
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
+    var backgroundBeats = BackgroundBeatCounter()
+    var lastBeatLine: Date?
+    var lastSnapshotLine: Date?
     @Published var lowBatteryAlerts = true
     @Published var liveAudioEnabled = false
     @Published private(set) var liveActive = false
@@ -261,6 +264,7 @@ final class SyncController: ObservableObject {
         }
         s.onHeartbeat = { [weak self] frame in
             guard let me = self else { return }
+            me.logBeat(frame)
             let missed = me.heartbeatTracker.observe(frame)
             if missed > 0 { me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)") }
             me.feedBattery(serial: me.selectedSerial, level: Int(frame.battery), charging: me.chargeMemory.chargingNow(at: Date()), usb: false)
@@ -432,6 +436,12 @@ final class SyncController: ObservableObject {
     func setScenePhase(_ new: AppPhase) {
         let old = appPhase
         appPhase = new
+        if old != new { log(WakeLines.scene(from: "\(old)", to: "\(new)")) }
+        if new == .background, old != .background { backgroundBeats.enteredBackground(at: Date()) }
+        if new == .active, old != .active,
+           let line = backgroundBeats.foreground(at: Date(), linkOpen: cachedSession?.isOpen == true) {
+            log(line)
+        }
         applyIdleTimer()
         updateTimer()
         switch LifecyclePolicy.action(from: old, to: new) {

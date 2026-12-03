@@ -1681,3 +1681,56 @@ final class CapsBit5Tests: XCTestCase {
         XCTAssertEqual(d.sent, [[0xB4, 5]])
     }
 }
+
+final class WakeLogTests: XCTestCase {
+    private let t = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testBeatsAreLoggedEveryTimeInTheBackgroundAndOncePerMinuteWhenActive() {
+        XCTAssertTrue(BeatLogPolicy.shouldLog(active: false, last: t, now: t.addingTimeInterval(1)), "background: never rate limited")
+        XCTAssertTrue(BeatLogPolicy.shouldLog(active: true, last: nil, now: t))
+        XCTAssertFalse(BeatLogPolicy.shouldLog(active: true, last: t, now: t.addingTimeInterval(59)))
+        XCTAssertTrue(BeatLogPolicy.shouldLog(active: true, last: t, now: t.addingTimeInterval(60)))
+        XCTAssertTrue(BeatLogPolicy.shouldLog(active: true, last: t, now: t.addingTimeInterval(-10)), "a clock set back does not mute it")
+    }
+
+    func testTheRejectionLineIsThrottled() {
+        var th = LogThrottle(interval: 30)
+        XCTAssertTrue(th.allow(at: t))
+        XCTAssertFalse(th.allow(at: t.addingTimeInterval(6)))
+        XCTAssertFalse(th.allow(at: t.addingTimeInterval(29)))
+        XCTAssertTrue(th.allow(at: t.addingTimeInterval(30)))
+    }
+
+    func testTheSinceBackgroundSummaryCountsWhatArrived() {
+        var c = BackgroundBeatCounter()
+        XCTAssertNil(c.foreground(at: t, linkOpen: true), "never backgrounded: no line")
+        c.notification()
+        c.enteredBackground(at: t)
+        c.notification(); c.notification()
+        XCTAssertNil(c.beat(seq: 4, at: t.addingTimeInterval(6)), "first beat has no previous one")
+        c.notification()
+        XCTAssertEqual(c.beat(seq: 5, at: t.addingTimeInterval(12.5))!, 6.5, accuracy: 0.001)
+        c.notification()
+        let line = c.foreground(at: t.addingTimeInterval(125), linkOpen: true)
+        XCTAssertEqual(line, "Since background (125 s): 4 notification(s), 2 heartbeat(s), last seq 5, link open: yes")
+        XCTAssertNil(c.foreground(at: t.addingTimeInterval(130), linkOpen: true), "reported once")
+        c.enteredBackground(at: t.addingTimeInterval(200))
+        XCTAssertEqual(c.foreground(at: t.addingTimeInterval(230), linkOpen: false),
+                       "Since background (30 s): 0 notification(s), 0 heartbeat(s), last seq none, link open: no")
+    }
+
+    func testLineFormats() {
+        XCTAssertEqual(WakeLines.beat(seq: 7, state: "background", remaining: 9.84, calls: 1), "B5 #7 state=background remaining=9.8s calls=1")
+        XCTAssertEqual(WakeLines.beat(seq: 7, state: "active", remaining: .greatestFiniteMagnitude, calls: 0), "B5 #7 state=active remaining=unlimited calls=0")
+        XCTAssertEqual(WakeLines.heartbeatWake(elapsed: 6.02, seq: 8), "Heartbeat wake #8: 6.0 s since the previous B5")
+        XCTAssertEqual(WakeLines.heartbeatWake(elapsed: nil, seq: 0), "Heartbeat wake #0: first beat since the previous B5")
+        XCTAssertEqual(WakeLines.callSnapshot([], state: "background"), "Observer calls (background): none")
+        XCTAssertEqual(WakeLines.callSnapshot([WakeLines.call(id: "ABCDEF12-0000", outgoing: false, connected: true, ended: false)], state: "background"),
+                       "Observer calls (background): ABCDEF12 in connected=true ended=false")
+        XCTAssertEqual(WakeLines.disconnect(state: "background", error: nil, current: true), "Disconnect callback: state=background current=yes error=none")
+        XCTAssertEqual(WakeLines.disconnect(state: "active", error: "timeout", current: false), "Disconnect callback: state=active current=no error=timeout")
+        XCTAssertEqual(WakeLines.rejected(uuid: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E", state: "background"),
+                       "Notification ignored (not the current peripheral): characteristic 6E400002-B5A3-F393-E0A9-E50E24DCCA9E, state=background")
+        XCTAssertEqual(WakeLines.scene(from: "active", to: "background"), "Scene phase: active -> background")
+    }
+}

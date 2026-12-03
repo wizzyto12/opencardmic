@@ -26,6 +26,11 @@ final class CallMonitor: NSObject, CXCallObserverDelegate {
 
     var activeCallCount: Int { return countedCalls.count }
 
+    /// Every call the observer currently holds, for the wake diagnostics.
+    var snapshotLines: [String] {
+        return observer.calls.map { WakeLines.call(id: $0.uuid.uuidString, outgoing: $0.isOutgoing, connected: $0.hasConnected, ended: $0.hasEnded) }
+    }
+
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         let connected = call.hasConnected
         let line = "Call event: id \(call.uuid.uuidString.prefix(8)) outgoing \(call.isOutgoing) "

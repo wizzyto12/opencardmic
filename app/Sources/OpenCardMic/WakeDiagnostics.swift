@@ -8,12 +8,15 @@ import UIKit
 final class WakeDiagnostics {
     var onLog: ((String) -> Void)?
     var extendWake = false
+    static var remaining: Double { return UIApplication.shared.backgroundTimeRemaining }
     private var tracker = WakeTracker()
     private var timer: Timer?
     private var bgTask = UIBackgroundTaskIdentifier.invalid
     private var tickLogged = 0
 
-    private static func stateName(_ s: UIApplication.State) -> String {
+    static var currentStateName: String { return stateName(UIApplication.shared.applicationState) }
+
+    static func stateName(_ s: UIApplication.State) -> String {
         switch s {
         case .active: return "active"
         case .inactive: return "inactive"

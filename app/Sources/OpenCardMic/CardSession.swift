@@ -56,6 +56,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onCapabilities: (@MainActor (String?, String, UInt8) -> Void)?
     /// A heartbeat frame arrived, and any characteristic update at all (each one wakes a suspended app).
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
+    /// The app state for diagnostic lines ("active", "background"...), supplied by the controller.
+    var appStateName: () -> String = { "?" }
+    private var rejectedThrottle = LogThrottle(interval: 30)
     /// true: the card declined the heartbeat (`b4 00 00`); false: it accepted a non-zero interval.
     var onHeartbeatDeclined: (@MainActor (Bool) -> Void)?
     var onAnyUpdate: (@MainActor () -> Void)?
@@ -1228,6 +1231,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        log("Connect failed callback: state=\(appStateName()) current=\(isCurrent(peripheral) ? "yes" : "no") error=\(error?.localizedDescription ?? "none")")
         guard isCurrent(peripheral) else { return }
         disconnected = true
         stepWaiter.complete(tag: "connect", .failure(error ?? SyncFailure("Couldn't connect")))
@@ -1236,6 +1240,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
+        log(WakeLines.disconnect(state: appStateName(), error: error?.localizedDescription, current: isCurrent(peripheral)))
         guard isCurrent(peripheral) else { return }
         let wasOpen = isOpen
         disconnected = true
@@ -1287,7 +1292,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard isCurrent(peripheral) else { return }
+        guard isCurrent(peripheral) else {
+            if rejectedThrottle.allow(at: Date()) {
+                log(WakeLines.rejected(uuid: characteristic.uuid.uuidString, state: appStateName()))
+            }
+            return
+        }
         // Frame first: a heartbeat does its own work (missed-beat count, reconcile) without the generic throttle; every
         // other update only then counts as a plain wake.
         handledHeartbeat = false

@@ -105,6 +105,7 @@ extension SyncController {
     /// Hands the session what it needs to configure the device after every unlock.
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
         s.liveWanted = liveAudioEnabled && LiveAudio.available
+        s.appStateName = { WakeDiagnostics.currentStateName }
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware
         heartbeatTracker.reset()
@@ -355,7 +356,29 @@ extension SyncController {
 
     /// Any characteristic update wakes a suspended app. With the heartbeat method every wake reconciles the calls
     /// CXCallObserver reports right now (one long-lived observer) and lets the call-recording logic start or stop.
+    /// One line per heartbeat: every beat while the app is not active, once a minute while it is.
+    func logBeat(_ frame: HeartbeatFrame) {
+        let now = Date()
+        let active = UIApplication.shared.applicationState == .active
+        let elapsed = backgroundBeats.beat(seq: frame.seq, at: now)
+        if !active {
+            log(WakeLines.heartbeatWake(elapsed: elapsed, seq: frame.seq))
+        }
+        guard BeatLogPolicy.shouldLog(active: active, last: lastBeatLine, now: now) else { return }
+        lastBeatLine = now
+        log(WakeLines.beat(seq: frame.seq, state: WakeDiagnostics.currentStateName,
+                           remaining: WakeDiagnostics.remaining, calls: callMonitor.activeCallCount))
+    }
+
     func deviceWoke(heartbeat: Bool) {
+        let active = UIApplication.shared.applicationState == .active
+        if !active { backgroundBeats.notification() }
+        // The observer's calls on every wake: always in the background, once a minute while active.
+        let nowForSnapshot = Date()
+        if BeatLogPolicy.shouldLog(active: active, last: lastSnapshotLine, now: nowForSnapshot) {
+            lastSnapshotLine = nowForSnapshot
+            log(WakeLines.callSnapshot(callMonitor.snapshotLines, state: WakeDiagnostics.currentStateName))
+        }
         wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
         guard callSettings.enabled else { return }
         let now = Date()
