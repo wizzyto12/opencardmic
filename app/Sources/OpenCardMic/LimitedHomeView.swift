@@ -1,52 +1,51 @@
 import SwiftUI
 
-/// Home while the device is locked: a separate, limited screen, not a banner above the normal one. Only the device
-/// name and battery, Pair, Release and Forget exist here. Settings, sync, recordings, updates and diagnostics are
-/// not reachable, and the controller refuses those commands too.
+/// Home while the device is locked: the same device card in its locked state, not a different screen vocabulary. Only
+/// the device name and battery, Pair, Release and Forget exist here. Settings, sync, recordings, updates and
+/// diagnostics are not reachable, and the controller refuses those commands too. It is content for Home's one
+/// scroll owner, not a scroller itself.
 struct LimitedHomeView: View {
     @ObservedObject var controller: SyncController
     @State private var forgetTarget: PairedCard?
 
     var body: some View {
-        List {
-            Section {
+        VStack(alignment: .leading, spacing: HomeSurface.spacing) {
+            HomeCard {
                 identity
-                Label(Copy.Limited.title, systemImage: "lock")
+                CardStatusLine(icon: .symbol("lock", .secondary), text: Copy.Limited.title)
                     .accessibilityAddTraits(.isHeader)
                 Button(Copy.Pairing.pair) { controller.presentPairing() }
+                    .cardAction(prominent: true)
             }
-            Section {
-                Button(Copy.Limited.release) {
-                    if let serial = controller.selectedSerial { controller.releaseCard(serial) }
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 0) {
+                    Button(Copy.Limited.release) {
+                        if let serial = controller.selectedSerial { controller.releaseCard(serial) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 48)
+                    Divider().padding(.leading, 16)
+                    Button(Copy.Limited.forget, role: .destructive) {
+                        forgetTarget = controller.selectedCard
+                    }
+                    .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 48)
                 }
-            } footer: {
+                .background(HomeSurface.card)
+                .clipShape(RoundedRectangle(cornerRadius: HomeSurface.radius, style: .continuous))
                 Text(Copy.Limited.footer)
-            }
-            Section {
-                Button(Copy.Limited.forget, role: .destructive) {
-                    forgetTarget = controller.selectedCard
-                }
-                .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 16)
             }
         }
-        .listStyle(.insetGrouped)
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
     }
 
     private var identity: some View {
-        HStack(spacing: 12) {
-            CardArt(color: controller.selectedColor, height: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.selectedCard?.name ?? "")
-                if let battery = controller.selectedMeta?.battery {
-                    let meta = controller.selectedMeta
-                    let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
-                    BatteryReadout(battery: battery, indicator: indicator)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
+        DeviceIdentityView(controller: controller, metrics: true, showsStorage: false)
     }
 }

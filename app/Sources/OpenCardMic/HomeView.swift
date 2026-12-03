@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Home: one native ScrollView owns scrolling. The device card, the server status and the recordings are content-sized
+/// blocks inside it; locked, offline, released and no-device are states of the same page, not other screens.
 struct HomeView: View {
     @ObservedObject var controller: SyncController
     var openSetup: () -> Void
@@ -7,23 +9,25 @@ struct HomeView: View {
     @State private var player = InlinePlayer()
 
     var body: some View {
-        Group {
+        ScrollView {
             if controller.accessLimited {
                 LimitedHomeView(controller: controller)
+                    .padding(HomeSurface.pagePadding)
             } else {
-                List {
+                VStack(alignment: .leading, spacing: HomeSurface.spacing) {
+                    primaryContent
                     bannerSection
-                    primarySection
                     recordingsSection
                 }
-                .listStyle(.insetGrouped)
-                .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil) {
-                    controller.checkFirmware(.explicit)
-                    await controller.refreshServerListAndWait()
-                })
-                .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
+                .padding(HomeSurface.pagePadding)
             }
         }
+        .background(HomeSurface.page.ignoresSafeArea())
+        .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil && !controller.accessLimited) {
+            controller.checkFirmware(.explicit)
+            await controller.refreshServerListAndWait()
+        })
+        .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }
     }
 
     @ViewBuilder
@@ -31,15 +35,7 @@ struct HomeView: View {
         if let kind = HomeLogic.banner(status: controller.serverStatus,
                                        pending: controller.pendingUploadCount,
                                        running: controller.running) {
-            Section {
-                ServerBanner(kind: kind, controller: controller, openSetup: openSetup)
-            }
-        }
-    }
-
-    private var primarySection: some View {
-        Section {
-            primaryContent
+            ServerBanner(kind: kind, controller: controller, openSetup: openSetup)
         }
     }
 
@@ -58,52 +54,55 @@ struct HomeView: View {
         case .idle, .syncing:
             HeroView(controller: controller, model: controller.transferModel, openFirmware: openFirmware)
         case .released(let name):
-            RecoveryTile(icon: .device,
+            RecoveryTile(controller: controller, icon: .device,
                          title: "\(name) is released",
                          line: HomeLogic.releasedLine) {
                 if let serial = controller.selectedSerial {
-                    Button("Reconnect") { controller.reconnectCard(serial) }
+                    Button("Reconnect") { controller.reconnectCard(serial) }.cardAction(prominent: true)
                 }
             }
         case .noCard:
-            RecoveryTile(icon: .device, title: "No device added", line: nil) {
+            RecoveryTile(controller: controller, icon: .device, title: "No device added", line: nil,
+                         showsIdentity: false) {
                 Button { controller.startAddCard() } label: {
                     Label("Add Device", systemImage: "plus")
                 }
+                .cardAction(prominent: true)
             }
         case .adding(let phase):
             AddingTile(controller: controller, phase: phase)
         case .bluetoothOff:
-            RecoveryTile(icon: .symbol("antenna.radiowaves.left.and.right.slash"),
+            RecoveryTile(controller: controller, icon: .symbol("antenna.radiowaves.left.and.right.slash"),
                          title: "Bluetooth is off",
                          line: "Turn it on in Settings → Bluetooth.") {
-                Button("Settings") { controller.openAppSettings() }
+                Button("Settings") { controller.openAppSettings() }.cardAction(prominent: true)
             }
         case .bluetoothDenied:
             if controller.bluetoothRestricted {
-                RecoveryTile(icon: .symbol("lock"), title: "Bluetooth access is restricted", line: nil) {
+                RecoveryTile(controller: controller, icon: .symbol("lock"), title: "Bluetooth access is restricted", line: nil) {
                     EmptyView()
                 }
             } else {
-                RecoveryTile(icon: .symbol("lock"), title: "Bluetooth access is off", line: nil) {
-                    Button("Allow in Settings") { controller.openAppSettings() }
+                RecoveryTile(controller: controller, icon: .symbol("lock"), title: "Bluetooth access is off", line: nil) {
+                    Button("Allow in Settings") { controller.openAppSettings() }.cardAction(prominent: true)
                 }
             }
         case .bluetoothUnsupported:
-            RecoveryTile(icon: .symbol("antenna.radiowaves.left.and.right.slash"),
+            RecoveryTile(controller: controller, icon: .symbol("antenna.radiowaves.left.and.right.slash"),
                          title: "Bluetooth isn't supported",
                          line: nil) {
                 EmptyView()
             }
         case .preparing:
-            RecoveryTile(icon: .spinner, title: "Preparing Bluetooth…", line: nil) {
+            RecoveryTile(controller: controller, icon: .spinner, title: "Preparing Bluetooth…", line: nil) {
                 EmptyView()
             }
         case .cardMissing(let name):
-            RecoveryTile(icon: .device,
+            RecoveryTile(controller: controller, icon: .symbol("exclamationmark.circle"),
                          title: "\(name) isn't nearby",
                          line: "Another device may be connected to it.") {
                 Button("Search Again") { controller.syncNow() }
+                    .cardAction(prominent: true)
                     .disabled(controller.running || controller.addPhase != nil)
             }
         }
@@ -117,33 +116,65 @@ struct HomeView: View {
         let footer = HomeLogic.listFooter(status, configured: configured, rowCount: rows.count, noteShown: note != nil)
         let freshness = HomeLogic.freshness(status, configured: configured)
         let checkedAt = controller.deviceCheckedAt
-        return Section {
-            if let note = note {
-                ServerNoteRow(note: note) { controller.refreshServerList() }
-            }
-            ForEach(rows) { row in
-                RecordingRowView(row: row,
-                                 player: player,
-                                 config: controller.serverConfig,
-                                 deviceCheckedAt: checkedAt,
-                                 freshness: freshness,
-                                 progress: controller.transferModel)
-                    .onAppear {
-                        guard let index = rows.firstIndex(where: { $0.id == row.id }),
-                              HomeLogic.shouldLoadMore(index: index, count: rows.count, status) else { return }
-                        controller.loadMoreServerRecordings()
-                    }
-            }
-            if footer != .none {
-                ListFooterRow(footer: footer,
-                              retryFirst: { controller.refreshServerList() },
-                              retryMore: { controller.loadMoreServerRecordings(retry: true) })
-            }
-        } header: {
+        return VStack(alignment: .leading, spacing: 10) {
             RecordingsHeader(rows: rows,
                              deviceCheckedAt: checkedAt,
                              refresh: configured ? { controller.refreshServerList() } : nil)
+                .padding(.horizontal, 4)
+            if note != nil || !rows.isEmpty || footer != .none {
+                RecordingsCard {
+                    if let note = note {
+                        ServerNoteRow(note: note) { controller.refreshServerList() }
+                            .padding(.horizontal, RecordingRowMetrics.horizontalPadding)
+                            .padding(.vertical, RecordingRowMetrics.verticalPadding)
+                        if !rows.isEmpty || footer != .none { RecordingSeparator(inset: RecordingRowMetrics.horizontalPadding) }
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 { RecordingSeparator() }
+                        RecordingRowView(row: row,
+                                         player: player,
+                                         config: controller.serverConfig,
+                                         deviceCheckedAt: checkedAt,
+                                         freshness: freshness,
+                                         progress: controller.transferModel)
+                            .onAppear {
+                                guard HomeLogic.shouldLoadMore(index: index, count: rows.count, status) else { return }
+                                controller.loadMoreServerRecordings()
+                            }
+                    }
+                    if footer != .none {
+                        if !rows.isEmpty { RecordingSeparator(inset: RecordingRowMetrics.horizontalPadding) }
+                        ListFooterRow(footer: footer,
+                                      retryFirst: { controller.refreshServerList() },
+                                      retryMore: { controller.loadMoreServerRecordings(retry: true) })
+                            .padding(.horizontal, RecordingRowMetrics.horizontalPadding)
+                            .padding(.vertical, 14)
+                    }
+                }
+            }
         }
+    }
+}
+
+/// The recordings container: rounded, content-sized, rows separated by one consistent hairline. Lazy, so the rows'
+/// `onAppear` (load more) fires only as they scroll near.
+struct RecordingsCard<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(HomeSurface.card)
+            .clipShape(RoundedRectangle(cornerRadius: HomeSurface.radius, style: .continuous))
+    }
+}
+
+/// The same hairline for every row, starting under the row text.
+struct RecordingSeparator: View {
+    var inset: Double = RecordingRowMetrics.separatorInset
+
+    var body: some View {
+        Divider().padding(.leading, CGFloat(inset))
     }
 }
 
@@ -230,7 +261,6 @@ struct ListFooterRow: View {
         }
     }
 }
-
 struct RecordingsHeader: View {
     var rows: [UnifiedRow]
     var deviceCheckedAt: Date?
@@ -244,6 +274,7 @@ struct RecordingsHeader: View {
                     LocationLegend()
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -251,8 +282,11 @@ struct RecordingsHeader: View {
     private func titleBlock(now: Date) -> some View {
         let block = VStack(alignment: .leading, spacing: 2) {
             Text(HomeLogic.recordingsTitle)
+                .font(.title3.weight(.semibold))
             if let caption = HomeLogic.deviceCheckedCaption(rows: rows, checkedAt: deviceCheckedAt, now: now) {
-                Text(caption).font(.caption).textCase(nil)
+                Text(caption)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -368,89 +402,90 @@ struct LocationGlyph: View {
             .foregroundColor(.secondary)
     }
 }
-
+/// The device card: identity, one status slot, the transfer integrated when there is one, the action, and the update
+/// notice. Everything is content-sized inside Home's single ScrollView. The transfer reads the small `TransferModel`
+/// here, so only this card (never the recording rows) re-renders as bytes arrive.
 struct HeroView: View {
     @ObservedObject var controller: SyncController
     @ObservedObject var model: TransferModel
     var openFirmware: () -> Void = {}
+    @State private var confirmRestart = false
 
     var body: some View {
-        Group {
-            identity
+        HomeCard {
+            DeviceIdentityView(controller: controller)
             if let t = model.value {
                 DownloadProgressView(transfer: t)
-                stopButton
             } else if controller.running {
                 runningView
-                stopButton
             } else {
-                idleRows
+                idleStatus
             }
+            action
+            updateNotice
+        }
+        .confirmationDialog(Copy.Restart.confirmTitle, isPresented: $confirmRestart, titleVisibility: .visible) {
+            Button(Copy.Restart.button, role: .destructive) { controller.confirmRestart() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Copy.Restart.confirmMessage)
         }
     }
 
     @ViewBuilder
-    private var stopButton: some View {
+    private var action: some View {
         if controller.running {
             Button(HomeLogic.stopLabel(controller.stopState)) { controller.stopSync() }
+                .cardAction()
                 .disabled(!controller.canStop)
                 .accessibilityLabel(controller.stopState == .stopping ? "Stopping" : "Stop sync")
+        } else {
+            Button(Copy.Home.syncNow) { controller.syncNow() }
+                .cardAction(prominent: true)
+                .disabled(controller.running || !controller.canSync)
         }
     }
 
-    private var identity: some View {
-        HStack(spacing: 12) {
-            CardArt(color: controller.selectedColor, height: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.selectedCard?.name ?? "")
-                batteryLabel
-                storageLabel
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    /// An ordinary action row, only for a real release and never while locked.
+    /// One clearly tappable notice attached to the card, below the action. An optional update never displaces an
+    /// active transfer; a required one says why sync is unavailable. Only for a real device, never while locked.
     @ViewBuilder
-    private var updateRow: some View {
+    private var updateNotice: some View {
         if controller.selectedCard != nil, !controller.selectedReleased, !controller.accessLimited,
-           let notice = FirmwarePolicy.notice(controller.firmwareStatus) {
+           let notice = FirmwarePolicy.notice(controller.firmwareStatus),
+           HomeUpdateNotice.visible(required: notice.required, transferActive: controller.running) {
             Button(action: openFirmware) {
-                Text(notice.text)
-                    .foregroundColor(notice.required ? .orange : .accentColor)
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: notice.required ? "exclamationmark.circle" : "arrow.down.circle")
+                        .foregroundColor(notice.required ? .orange : .accentColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(notice.text)
+                            .foregroundColor(notice.required ? .orange : .accentColor)
+                        if notice.required {
+                            Text(Copy.Home.updateRequiredWhy)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(uiColor: .tertiarySystemFill))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
             }
-            .accessibilityHint("Opens Device Update")
-        }
-    }
-
-    @ViewBuilder
-    private var batteryLabel: some View {
-        if let battery = controller.selectedMeta?.battery {
-            let meta = controller.selectedMeta
-            let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
-            BatteryReadout(battery: battery, indicator: indicator)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private var storageLabel: some View {
-        if let snap = controller.selectedMeta?.storage {
-            Label(Fmt.storageCompact(snap.info), systemImage: "externaldrive")
-                .font(.subheadline)
-                .foregroundColor(snap.info.isLow ? .orange : .secondary)
-                .accessibilityLabel("Device storage: \(Fmt.storageFreeText(snap.info))")
+            .buttonStyle(.plain)
+            .accessibilityHint(Copy.Home.updateOpens)
         }
     }
 
     private var runningView: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-            Text(runningText)
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
+        CardStatusLine(icon: .spinner, text: runningText)
     }
 
     private var runningText: String {
@@ -467,54 +502,41 @@ struct HeroView: View {
                                       syncPaused: FirmwarePolicy.syncPaused(controller.firmwareStatus))
     }
 
-    @State private var confirmRestart = false
-
-    @ViewBuilder
-    private var stuckRows: some View {
-        Label(Copy.Restart.stuckTitle, systemImage: "exclamationmark.triangle")
-            .foregroundColor(.orange)
-            .accessibilityElement(children: .combine)
-        switch controller.restartPhase {
-        case .restarting:
-            HStack(spacing: 8) {
-                ProgressView()
-                Text(Copy.Restart.restarting).foregroundColor(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-        case .failed(let message):
-            Text(message).font(.subheadline).foregroundColor(.secondary)
-            Button(Copy.Link.retry) { controller.dismissRestartFailure(); controller.retryDeviceCheck() }
-        case .idle:
-            if controller.stuckAdvice == .restartButton {
-                Button(Copy.Restart.button) { confirmRestart = true }
-                    .disabled(!controller.restartAllowedNow)
-            } else {
-                Text(Copy.Restart.holdButton).font(.subheadline).foregroundColor(.secondary)
-            }
-        }
+    private var statusKind: DeviceStatusKind {
+        return DeviceStatusKind.resolve(probing: controller.probing,
+                                        stuck: controller.deviceStuck,
+                                        restartActive: controller.restartPhase != .idle,
+                                        heartbeatNotice: controller.showHeartbeatNotice,
+                                        linkProblem: controller.linkProblem)
     }
 
     @ViewBuilder
-    private var idleRows: some View {
-        if controller.probing {
-            HStack(spacing: 8) {
-                ProgressView()
-                Text(Copy.Link.checking).foregroundColor(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-        } else if controller.deviceStuck || controller.restartPhase != .idle {
+    private var idleStatus: some View {
+        switch statusKind {
+        case .checking:
+            CardStatusLine(icon: .spinner, text: Copy.Link.checking)
+                .foregroundColor(.secondary)
+        case .stuck:
             stuckRows
-        } else if controller.showHeartbeatNotice {
-            Label(Copy.Detection.heartbeatDeclined, systemImage: "exclamationmark.circle")
+        case .heartbeatDeclined:
+            CardStatusLine(icon: .symbol("exclamationmark.circle", .secondary), text: Copy.Detection.heartbeatDeclined)
                 .font(.subheadline)
                 .foregroundColor(.secondary)
-        } else if let problem = controller.linkProblem {
-            Label(problem, systemImage: "exclamationmark.circle")
+        case .linkProblem(let problem):
+            CardStatusLine(icon: .symbol("exclamationmark.circle", .secondary), text: problem)
                 .foregroundColor(.secondary)
             Button(Copy.Link.retry) { controller.retryDeviceCheck() }
+                .buttonStyle(.bordered)
+        case .headline:
+            EmptyView()
         }
+        headlineBlock
+    }
+
+    private var headlineBlock: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(headline.text)
+                .fixedSize(horizontal: false, vertical: true)
             if controller.stopState != .stopped, let date = controller.lastSync {
                 TimelineView(.periodic(from: Date(), by: 60)) { context in
                     Text(lastSyncText(date, now: context.date))
@@ -522,19 +544,34 @@ struct HeroView: View {
                         .foregroundColor(.secondary)
                 }
             }
-        }
-        if controller.stopState == .stopped {
-            stoppedNote
-        }
-        updateRow
-        Button("Sync Now") { controller.syncNow() }
-            .disabled(controller.running || !controller.canSync)
-            .confirmationDialog(Copy.Restart.confirmTitle, isPresented: $confirmRestart, titleVisibility: .visible) {
-                Button(Copy.Restart.button, role: .destructive) { controller.confirmRestart() }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(Copy.Restart.confirmMessage)
+            if controller.stopState == .stopped {
+                stoppedNote
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var stuckRows: some View {
+        CardStatusLine(icon: .symbol("exclamationmark.triangle", .orange), text: Copy.Restart.stuckTitle)
+            .foregroundColor(.orange)
+        switch controller.restartPhase {
+        case .restarting:
+            CardStatusLine(icon: .spinner, text: Copy.Restart.restarting)
+                .foregroundColor(.secondary)
+        case .failed(let message):
+            Text(message).font(.subheadline).foregroundColor(.secondary)
+            Button(Copy.Link.retry) { controller.dismissRestartFailure(); controller.retryDeviceCheck() }
+                .buttonStyle(.bordered)
+        case .idle:
+            if controller.stuckAdvice == .restartButton {
+                Button(Copy.Restart.button) { confirmRestart = true }
+                    .buttonStyle(.bordered)
+                    .disabled(!controller.restartAllowedNow)
+            } else {
+                Text(Copy.Restart.holdButton).font(.subheadline).foregroundColor(.secondary)
+            }
+        }
     }
 
     private var stoppedNote: some View {
@@ -554,6 +591,8 @@ struct HeroView: View {
     }
 }
 
+/// The transfer inside the device card. Plain stacks that wrap with the text, no `ViewThatFits`, no fixed heights: the
+/// card grows with its content at any text size.
 struct DownloadProgressView: View {
     var transfer: TransferProgress
 
@@ -563,33 +602,31 @@ struct DownloadProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Downloading from device")
-                    Spacer(minLength: 8)
-                    Text(percentText).monospacedDigit().foregroundColor(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Downloading from device")
-                    Text(percentText).monospacedDigit().foregroundColor(.secondary)
-                }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(Copy.Home.downloading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Text(percentText)
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .fixedSize()
             }
             .accessibilityHidden(true)
             Text(title)
                 .font(.caption)
                 .foregroundColor(.secondary)
-                .lineLimit(2)
-                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(true)
             ProgressView(value: transfer.fraction)
-                .accessibilityLabel("Downloading from device")
+                .accessibilityLabel(Copy.Home.downloading)
                 .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
                 .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
-            Text("Recording \(transfer.fileIndex) of \(transfer.fileCount)")
+            Text(detailLine)
                 .font(.caption)
                 .foregroundColor(.secondary)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(true)
-            speedLine
         }
     }
 
@@ -598,40 +635,18 @@ struct DownloadProgressView: View {
         return transfer.fileName
     }
 
-    @ViewBuilder
-    private var speedLine: some View {
+    /// One wrapping line: file count, then speed and time left when known.
+    private var detailLine: String {
+        var parts = ["Recording \(transfer.fileIndex) of \(transfer.fileCount)"]
         let speed = Fmt.speed(transfer.bytesPerSecond)
         let eta = Fmt.eta(transfer.etaSeconds)
-        if speed != nil || eta != nil {
-            ViewThatFits {
-                HStack {
-                    speedText(speed)
-                    Spacer(minLength: 8)
-                    etaText(eta)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    speedText(speed)
-                    etaText(eta)
-                }
-            }
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .monospacedDigit()
+        if speed == nil && eta == nil {
+            parts.append(Copy.Home.measuring)
         } else {
-            Text("Measuring speed…")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            if let speed = speed { parts.append(speed) }
+            if let eta = eta { parts.append(eta) }
         }
-    }
-
-    @ViewBuilder
-    private func speedText(_ speed: String?) -> some View {
-        if let speed = speed { Text(speed) }
-    }
-
-    @ViewBuilder
-    private func etaText(_ eta: String?) -> some View {
-        if let eta = eta { Text(eta) }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -661,12 +676,20 @@ struct RecordingRowView: View {
         player.tap(row.id, name: row.name, config: config)
     }
 
+    private var playbackActive: Bool { return phase == .playing || phase == .paused }
+
     var body: some View {
-        HStack(spacing: 13) {
+        HStack(alignment: .top, spacing: CGFloat(RecordingRowMetrics.laneGap)) {
             leadingIcon
-            content
+            VStack(alignment: .leading, spacing: 6) {
+                content
+                    .frame(minHeight: CGFloat(RecordingRowMetrics.leadingLane) - 6, alignment: .center)
+                if playbackActive { progressLine }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .overlay(alignment: .bottom) { progressLine }
+        .padding(.horizontal, CGFloat(RecordingRowMetrics.horizontalPadding))
+        .padding(.vertical, CGFloat(RecordingRowMetrics.verticalPadding) - 3)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(HomeLogic.recordingAccessibility(row: row,
                                                               playback: phase,
@@ -752,19 +775,21 @@ struct RecordingRowView: View {
         }
     }
 
+    /// The leading lane: a full 44 pt hit area for the real Button, or the plain glyph of the same width.
     @ViewBuilder
     private var leadingIcon: some View {
+        let lane = CGFloat(RecordingRowMetrics.leadingLane)
         if row.playable {
             Button(action: play) {
                 playGlyph
-                    .frame(minWidth: 28, minHeight: 28)
+                    .frame(width: lane, height: lane)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityHidden(true)
         } else {
             Image(systemName: "waveform")
-                .frame(width: 25)
+                .frame(width: lane, height: lane)
                 .foregroundColor(.secondary)
                 .accessibilityHidden(true)
         }
@@ -784,14 +809,11 @@ struct RecordingRowView: View {
         }
     }
 
-    @ViewBuilder
+    /// In the row's layout (it reserves its own space), not an overlay on the separator.
     private var progressLine: some View {
-        let showing = phase == .playing || phase == .paused
-        if showing {
-            ProgressView(value: min(1, max(0, player.state.fraction(for: row.id))))
-                .progressViewStyle(.linear)
-                .accessibilityHidden(true)
-        }
+        ProgressView(value: min(1, max(0, player.state.fraction(for: row.id))))
+            .progressViewStyle(.linear)
+            .accessibilityHidden(true)
     }
 }
 
