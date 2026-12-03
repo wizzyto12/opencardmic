@@ -28,6 +28,9 @@ extension SyncController {
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
         lowBatteryAlerts = d.object(forKey: "battery.alerts") as? Bool ?? true
+        liveAudioEnabled = d.object(forKey: "live.enabled") as? Bool ?? false
+        extendWake = d.bool(forKey: "diag.extendWake")
+        wakeDiagnostics.extendWake = extendWake
         if let data = d.data(forKey: "battery.alertState"), let st = try? JSONDecoder().decode(BatteryAlertStore.self, from: data) {
             batteryAlertStore = st
         }
@@ -98,6 +101,7 @@ extension SyncController {
 
     /// Hands the session what it needs to configure the device after every unlock.
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
+        s.liveWanted = liveAudioEnabled
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware
         heartbeatTracker.reset()
@@ -130,6 +134,49 @@ extension SyncController {
             await s.applyHeartbeat(firmware: firmware)
             self?.deviceLease.release(token)
         }
+    }
+
+    func setExtendWake(_ value: Bool) {
+        extendWake = value
+        wakeDiagnostics.extendWake = value
+        defaults.set(value, forKey: "diag.extendWake")
+    }
+
+    // MARK: live audio
+
+    /// The card is streaming (no file on the device) on this connection.
+    var streamingNow: Bool { return liveAudioEnabled && cachedSession?.streamModeSet == true }
+
+    func setLiveAudioEnabled(_ value: Bool) {
+        liveAudioEnabled = value
+        defaults.set(value, forKey: "live.enabled")
+        cachedSession?.liveWanted = value
+        if value { startPersistentLoop() }
+        refreshFeatures()
+        applyLiveMode()
+    }
+
+    private var recordingNow: Bool {
+        return liveStreamer.isActive || callMachine.app != nil || (cachedSession?.lastRecordState.map { !$0.state.isIdle } ?? false)
+    }
+
+    /// Puts the card into the mode the setting asks for, only while idle; a change during a recording waits for its end.
+    func applyLiveMode() {
+        guard let s = cachedSession, s.isOpen, !accessLimited, let token = deviceLease.tryAcquire(.diagnostics) else {
+            liveModeDeferred = true
+            return
+        }
+        Task { [weak self] in
+            guard let self = self else { return }
+            let action = await s.applyRecordMode(recording: self.recordingNow)
+            self.liveModeDeferred = (action == .deferred)
+            self.deviceLease.release(token)
+        }
+    }
+
+    func applyDeferredLiveMode() {
+        guard liveModeDeferred, !recordingNow else { return }
+        applyLiveMode()
     }
 
     // MARK: low battery alerts
@@ -194,6 +241,7 @@ extension SyncController {
     /// Any characteristic update wakes a suspended app. With the heartbeat method every wake reconciles the calls
     /// CXCallObserver reports right now (one long-lived observer) and lets the call-recording logic start or stop.
     func deviceWoke(heartbeat: Bool) {
+        wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
         guard callSettings.enabled else { return }
         let now = Date()
         telemetry.woke(at: now)
@@ -286,7 +334,7 @@ extension SyncController {
     // MARK: persistent connection
 
     var persistentWanted: Bool {
-        return callSettings.enabled && selectedCard != nil && !selectedReleased && !pairedCards.isEmpty
+        return (callSettings.enabled || liveAudioEnabled) && selectedCard != nil && !selectedReleased && !pairedCards.isEmpty
     }
 
     /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
@@ -332,18 +380,20 @@ extension SyncController {
             log("Device stopped a recording that this app didn't start; leaving it alone")
             return
         }
-        archiveCall(snapshot)
+        let streamed = streamingNow
+        if streamed { liveStreamer.finish(reason: LiveEndReason.stopped) } else { archiveCall(snapshot) }
         saveCallApp()
         updateLimitWatchdog()
         log("The device stopped the call recording on its own")
         if callSettings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-        if control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
+        if !streamed, control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
             startRun(.sync)
         }
     }
 
     func linkLost() {
         log("Device link lost")
+        liveStreamer.finish(reason: LiveEndReason.linkLost)
         if persistentWanted { startPersistentLoop() }
     }
 
@@ -600,29 +650,35 @@ extension SyncController {
                     trackCalls()
                     let finished = callMachine.app
                     var deleted = false
-                    if MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename),
-                       let raw = finished?.filename {
+                    let streamed = streamingNow
+                    // A streamed recording has no file on the device: end the live session (with the call) and skip the
+                    // delete, the archive and the download that follow a card recording.
+                    if streamed { liveStreamer.finish(reason: LiveEndReason.stopped) }
+                    let plan = LiveStopPlan.make(streamed: streamed,
+                                                 wantsDelete: MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename))
+                    if plan.deleteOnDevice, let raw = finished?.filename {
                         let name = (raw as NSString).lastPathComponent
                         deleted = (try? await s.deleteFile(name: name)) ?? false
                         log(deleted ? "Missed call: deleted the ringing recording \(name)"
                                     : "Missed call: could not delete the ringing recording \(name); it will sync normally")
                     }
-                    if !deleted { archiveCall(finished) }
+                    if !deleted && plan.archive { archiveCall(finished) }
                     callMachine.finished()
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording stopped")
                     if !deleted {
                         if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-                        syncAfter = true
+                        syncAfter = plan.syncAfter
                     }
                     callDirty = true
+                    applyDeferredLiveMode()
                 } else {
                     log("Call recording: the stop was not confirmed (\(verdict)); will retry on the next wake")
                 }
             case .forget:
                 log("Call recording: the device is already idle")
-                archiveCall(callMachine.app)
+                if streamingNow { liveStreamer.finish(reason: LiveEndReason.stopped) } else { archiveCall(callMachine.app) }
                 callMachine.finished()
                 saveCallApp()
                 updateLimitWatchdog()

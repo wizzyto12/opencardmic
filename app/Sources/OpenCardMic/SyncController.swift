@@ -102,6 +102,12 @@ final class SyncController: ObservableObject {
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
     @Published var lowBatteryAlerts = true
+    @Published var liveAudioEnabled = false
+    @Published private(set) var liveActive = false
+    let liveStreamer = LiveStreamer()
+    let wakeDiagnostics = WakeDiagnostics()
+    @Published var extendWake = false
+    var liveModeDeferred = false
     var batteryAlertStore = BatteryAlertStore()
     var chargeMemory = ChargeMemory()
     var batteryPollTask: Task<Void, Never>?
@@ -227,6 +233,12 @@ final class SyncController: ObservableObject {
         }, onState: { [weak self] state in
             self?.handleBluetoothState(state)
         })
+        s.onLivePacket = { [weak self] bytes in self?.liveStreamer.feed(bytes) }
+        s.onRecordStateFrame = { [weak self] report in
+            guard report.state.isIdle else { return }
+            self?.liveStreamer.finish(reason: LiveEndReason.stopped)
+            self?.applyDeferredLiveMode()
+        }
         s.onLinkLost = { [weak self] in
             self?.linkLost()
         }
@@ -319,7 +331,14 @@ final class SyncController: ObservableObject {
 
         loadFeatureSettings()
         updateFirmwareStatus()
+        wakeDiagnostics.onLog = { [weak self] message in self?.log(message) }
+        liveStreamer.config = { [weak self] in self?.serverConfig }
+        liveStreamer.serial = { [weak self] in self?.selectedSerial }
+        liveStreamer.callInfo = { [weak self] in self?.callMachine.app?.call ?? self?.callTracker.current }
+        liveStreamer.onLog = { [weak self] message in self?.log(message) }
+        liveStreamer.onActiveChanged = { [weak self] active in self?.liveActive = active }
         callMonitor.onChange = { [weak self] in
+            self?.wakeDiagnostics.noteCallEvent()
             self?.trackCalls()
             self?.evaluateCallSoon()
         }
@@ -409,6 +428,7 @@ final class SyncController: ObservableObject {
                 requestStop(.background)
             }
         case .resume:
+            wakeDiagnostics.foreground()
             recheckFirmwareOnForeground()
             sampleBatteryIfDue(foreground: true)
             refreshBluetooth()
@@ -1149,6 +1169,7 @@ final class SyncController: ObservableObject {
     var canSync: Bool {
         return control.canStart && !firmwareBusy && !FirmwarePolicy.syncPaused(firmwareStatus) && addTask == nil
             && addPhase == nil && !accessLimited && !pairBusy && selectedCard != nil && !selectedReleased
+            && !liveActive
     }
 
     func syncNow() {

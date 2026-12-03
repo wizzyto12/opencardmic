@@ -171,9 +171,23 @@ enum RecordingName {
         return c
     }
 
+    /// A live recording's name carries a marker after the time: `20261202_103000-live`, `-live2`, `-live3`.
+    static func isLive(_ name: String) -> Bool {
+        let base = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? name
+        return liveBase(base).count != base.count
+    }
+
+    /// The `YYYYMMDD_HHMMSS` part with a trailing `-live<digits 0..3>` removed.
+    static func liveBase(_ base: String) -> String {
+        guard base.count > 15, let r = base.range(of: "-live") else { return base }
+        let tail = base[r.upperBound...]
+        guard tail.count <= 3, tail.allSatisfy({ $0.isASCII && $0.isNumber }), base.distance(from: base.startIndex, to: r.lowerBound) == 15 else { return base }
+        return String(base[..<r.lowerBound])
+    }
+
     static func date(from name: String, calendar: Calendar = RecordingName.deviceCalendar) -> Date? {
         let base = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? name
-        let chars = Array(base)
+        let chars = Array(liveBase(base))
         guard chars.count == 15, chars[8] == "_" else { return nil }
         for (i, ch) in chars.enumerated() where i != 8 {
             if !(ch.isASCII && ch.isNumber) { return nil }

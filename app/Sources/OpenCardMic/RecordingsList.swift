@@ -8,6 +8,18 @@ struct ServerRecording: Codable, Equatable {
     let size: Int
     let durationS: Int?
     let audioReady: Bool
+    /// Additive: "card" or "live". Missing (older server, older cache) means a card recording.
+    var source: String? = nil
+    /// Additive gap statistics of a live recording.
+    var live: ServerLiveInfo? = nil
+
+    var isLive: Bool { return source == "live" || RecordingName.isLive(name) }
+}
+
+struct ServerLiveInfo: Codable, Equatable {
+    var gaps: Int
+    var gapMs: Int
+    var interrupted: Bool
 }
 
 enum ServerListResult: Equatable {
@@ -87,7 +99,14 @@ enum ServerListParser {
             guard d.isFinite, d >= 0, d < 1e9 else { return nil }
             duration = Int(d.rounded())
         }
-        return ServerRecording(id: id, name: name, size: size, durationS: duration, audioReady: ready)
+        var source: String?
+        if let raw = o["source"] as? String, raw == "card" || raw == "live" { source = raw }
+        var live: ServerLiveInfo?
+        if let l = o["live"] as? [String: Any] {
+            live = ServerLiveInfo(gaps: (l["gaps"] as? Int) ?? 0, gapMs: (l["gap_ms"] as? Int) ?? 0,
+                                  interrupted: jsonBool(l["interrupted"]) ?? false)
+        }
+        return ServerRecording(id: id, name: name, size: size, durationS: duration, audioReady: ready, source: source, live: live)
     }
 }
 
@@ -237,6 +256,8 @@ struct UnifiedRow: Identifiable, Equatable {
     let failure: String?
     let playable: Bool
     let fromSelectedDevice: Bool
+    /// A recording saved from a live session (`-live` name or source live on the server).
+    var isLive: Bool = false
 }
 
 enum UnifiedList {
@@ -391,7 +412,8 @@ enum UnifiedList {
                                   transfer: .none,
                                   failure: nil,
                                   playable: item.audioReady,
-                                  fromSelectedDevice: false))
+                                  fromSelectedDevice: false,
+                                  isLive: item.isLive))
         }
         out.sort { a, b in
             switch (a.date, b.date) {

@@ -972,7 +972,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -1137,5 +1137,241 @@ final class LowBatteryTests: XCTestCase {
 
     func testCopy() {
         XCTAssertEqual(Copy.LowBattery.toggle, "Low battery alerts")
+    }
+}
+
+final class LiveAudioTests: XCTestCase {
+    private func packet(_ n: Int) -> [UInt8] { return [UInt8](repeating: UInt8(n & 0xFF), count: LiveAudio.packetBytes) }
+
+    // MARK: packet reassembly
+
+    func testPacketsAreReassembledAcrossOddNotificationSizes() {
+        let packets = (0..<12).map { packet($0 + 1) }
+        let stream = packets.flatMap { $0 }
+        for sizes in [[1], [7], [79], [81], [3, 160, 17], [243], [20, 20, 20, 20], [1000]] {
+            var assembler = LivePacketAssembler()
+            var out: [[UInt8]] = []
+            var pos = 0
+            var i = 0
+            while pos < stream.count {
+                let n = min(sizes[i % sizes.count], stream.count - pos)
+                out.append(contentsOf: assembler.push(Array(stream[pos..<(pos + n)])))
+                XCTAssertLessThan(assembler.pendingBytes, LiveAudio.packetBytes, "a partial packet is only carried, never forwarded")
+                pos += n; i += 1
+            }
+            XCTAssertEqual(out, packets, "sizes \(sizes)")
+            XCTAssertEqual(assembler.pendingBytes, 0)
+        }
+    }
+
+    func testPartialDataIsNeverForwardedAndResetDropsTheRemainder() {
+        var a = LivePacketAssembler()
+        XCTAssertTrue(a.push(Array(packet(1).prefix(79))).isEmpty)
+        XCTAssertEqual(a.pendingBytes, 79)
+        a.reset()
+        XCTAssertEqual(a.pendingBytes, 0)
+        XCTAssertEqual(a.push(packet(2)), [packet(2)], "after a reset a new recording starts on a boundary")
+        XCTAssertEqual(a.push(packet(3) + packet(4) + [9, 9]).count, 2)
+        XCTAssertEqual(a.pendingBytes, 2)
+    }
+
+    // MARK: frames and sequence numbers
+
+    func testFrameIsBigEndianSeqPlusWholePackets() {
+        let f = LiveFrame.encode(seq: 0x01020304, packets: [packet(1), packet(2)])!
+        XCTAssertEqual(Array(f.prefix(4)), [1, 2, 3, 4])
+        XCTAssertEqual(f.count, 4 + 160)
+        XCTAssertNil(LiveFrame.encode(seq: 0, packets: []))
+        XCTAssertNil(LiveFrame.encode(seq: 0, packets: [[1, 2, 3]]), "only whole 80-byte packets")
+        let big = LiveFrame.frames(firstSeq: 10, packets: (0..<1200).map { packet($0) })
+        XCTAssertEqual(big.count, 3)
+        XCTAssertEqual(Array(big[1].prefix(4)), [0, 0, 0x01, 0xFE], "seq 510 continues after the first 500")
+        XCTAssertEqual(Array(big[2].prefix(4)), [0, 0, 0x03, 0xF2], "seq 1010")
+    }
+
+    func testSequenceNumbersIncrementPerPacketEvenWhenTheSocketWasDown() {
+        var s = LiveSessionState(startedAt: Date())
+        XCTAssertEqual(s.take(3), 0)
+        XCTAssertEqual(s.take(2), 3, "continues after the previous batch")
+        XCTAssertEqual(s.take(1), 5)
+        XCTAssertEqual(s.nextSeq, 6)
+    }
+
+    // MARK: messages
+
+    private func obj(_ text: String) -> [String: Any] {
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
+    }
+
+    func testStartEndAndMetaMessageShapes() {
+        let utc = TimeZone(identifier: "UTC")!
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = utc
+        let at = Date(timeIntervalSince1970: 1_796_207_400)   // 2026-12-02T10:30:00Z
+        let start = obj(LiveMessages.start(sessionID: "5d0f2d6e-1111-4222-8333-444455556666", serial: "RP300000A0000001",
+                                           startedAt: at, call: nil, timeZone: utc, calendar: cal))
+        XCTAssertEqual(Set(start.keys), ["type", "session_id", "device_serial", "started_at", "codec", "sample_rate", "channels",
+                                         "frame_ms", "packet_bytes", "recording_name"])
+        XCTAssertEqual(start["type"] as? String, "start")
+        XCTAssertEqual(start["codec"] as? String, "opus")
+        XCTAssertEqual(start["sample_rate"] as? Int, 16000)
+        XCTAssertEqual(start["channels"] as? Int, 2)
+        XCTAssertEqual(start["frame_ms"] as? Int, 20)
+        XCTAssertEqual(start["packet_bytes"] as? Int, 80)
+        XCTAssertEqual(start["started_at"] as? String, "2026-12-02T10:30:00Z")
+        XCTAssertEqual(start["recording_name"] as? String, "20261202_103000", "the phone's local time, no extension")
+        let ended = CallInfo(direction: .incoming, callStartedAt: at, callEndedAt: at.addingTimeInterval(278), calls: 1)
+        let call = LiveMessages.callObject(ended)
+        XCTAssertEqual(call?["duration_sec"] as? Int, 278)
+        XCTAssertEqual(call?["trigger"] as? String, "call")
+        XCTAssertNil(LiveMessages.callObject(CallInfo(direction: .incoming, callStartedAt: at, callEndedAt: nil)), "not before the call ended")
+        let end = obj(LiveMessages.end(reason: "stopped", call: call))
+        XCTAssertEqual(end["type"] as? String, "end")
+        XCTAssertEqual(end["reason"] as? String, "stopped")
+        XCTAssertNotNil(end["call"])
+        XCTAssertNil(obj(LiveMessages.end(reason: "stopped", call: nil))["call"])
+        let meta = obj(LiveMessages.meta(call: call, cardFilename: "20261202_103000.asr"))
+        XCTAssertEqual(meta["type"] as? String, "meta")
+        XCTAssertEqual(meta["card_filename"] as? String, "20261202_103000.asr")
+        XCTAssertEqual(LiveMessages.parseReady(#"{"type":"ready","session_id":"x","resumed":true,"next_seq":42,"recording_name":"20261202_103000-live.asr"}"#),
+                       LiveMessages.Ready(resumed: true, nextSeq: 42, recordingName: "20261202_103000-live.asr"))
+        XCTAssertNil(LiveMessages.parseReady(#"{"type":"error","code":"busy"}"#))
+        XCTAssertEqual(LiveMessages.parseError(#"{"type":"error","code":"session_ended","detail":"x"}"#), "session_ended")
+    }
+
+    // MARK: resume
+
+    func testASessionResumesWithTheSameIdOnlyWithin60SecondsOfTheDrop() {
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        var s = LiveSessionState(id: "abc", startedAt: t)
+        s.markConnected(at: t, serverNextSeq: 0, name: "20261202_103000-live.asr")
+        _ = s.take(50)
+        s.markDisconnected(at: t.addingTimeInterval(10))
+        XCTAssertTrue(s.canResume(now: t.addingTimeInterval(10 + 59)))
+        XCTAssertFalse(s.canResume(now: t.addingTimeInterval(10 + 61)), "the server finalises it: a new session follows")
+        XCTAssertEqual(s.id, "abc")
+        s.markConnected(at: t.addingTimeInterval(20), serverNextSeq: 50, name: nil)
+        XCTAssertEqual(s.take(5), 50, "after the resume the counter carries on; the audio lost meanwhile is the gap")
+        s.markEnded()
+        XCTAssertFalse(s.canResume(now: t), "an ended session never resumes")
+        XCTAssertEqual(LiveReconnect.delay(attempt: 1), 1)
+        XCTAssertEqual(LiveReconnect.delay(attempt: 3), 4)
+        XCTAssertEqual(LiveReconnect.delay(attempt: 9), 5)
+    }
+
+    func testSilenceEndsARecording() {
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(LiveSilencePolicy.isOver(lastPacket: nil, now: t))
+        XCTAssertFalse(LiveSilencePolicy.isOver(lastPacket: t, now: t.addingTimeInterval(9.9)))
+        XCTAssertTrue(LiveSilencePolicy.isOver(lastPacket: t, now: t.addingTimeInterval(10)))
+    }
+
+    // MARK: 0D record mode
+
+    func testToggleSendsStreamModeAfterUnlockAndLocalWhenSwitchedOff() {
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: false), .setStream, "after unlock, toggle on: 0D 10")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: false, recording: false), .none, "a fresh connection is already local")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: false), .setLocal, "switched off while connected: 0D 01")
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: true, recording: false), .none)
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: true), .deferred, "only while idle")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: true), .deferred)
+        XCTAssertEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x10])
+        XCTAssertEqual(RecordModeFrame.frame(stream: false), [0x0D, 0x01])
+        XCTAssertTrue(RecordModeFrame.confirmed(reply: [0x10, 0x01], stream: true))
+        XCTAssertFalse(RecordModeFrame.confirmed(reply: [0x10, 0x00], stream: true))
+        XCTAssertFalse(RecordModeFrame.confirmed(reply: [0x01, 0x01], stream: true))
+        XCTAssertFalse(RecordModeFrame.confirmed(reply: nil, stream: false))
+    }
+
+    func testRecordModeAllowlistAcceptsOnlyTheTwoModes() {
+        for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
+            XCTAssertNoThrow(try CardProtocol.validate([0x0D, 0x10], scope: scope))
+            XCTAssertNoThrow(try CardProtocol.validate([0x0D, 0x01], scope: scope))
+            for bad in [[0x0D], [0x0D, 0x00], [0x0D, 0x02], [0x0D, 0x11], [0x0D, 0xFF], [0x0D, 0x10, 0x00]] as [[UInt8]] {
+                XCTAssertThrowsError(try CardProtocol.validate(bad, scope: scope), CardProtocol.hex(bad))
+            }
+        }
+    }
+
+    // MARK: streamed recordings
+
+    func testAStreamedRecordingHasNoDeviceDeleteNoArchiveAndNoDownload() {
+        let plan = LiveStopPlan.make(streamed: true, wantsDelete: true)
+        XCTAssertEqual(plan, LiveStopPlan(deleteOnDevice: false, archive: false, syncAfter: false))
+        XCTAssertEqual(LiveStopPlan.make(streamed: false, wantsDelete: true), LiveStopPlan(deleteOnDevice: true, archive: true, syncAfter: true))
+        XCTAssertEqual(LiveStopPlan.make(streamed: false, wantsDelete: false).syncAfter, true)
+    }
+
+    // MARK: -live names in the list
+
+    func testLiveNamesParseAndAreMarked() {
+        let base = RecordingName.date(from: "20261202_103000.asr")
+        XCTAssertNotNil(base)
+        for n in ["20261202_103000-live.asr", "20261202_103000-live2.asr", "20261202_103000-live3.asr", "20261202_103000-live999.asr"] {
+            XCTAssertEqual(RecordingName.date(from: n), base, n)
+            XCTAssertTrue(RecordingName.isLive(n), n)
+        }
+        XCTAssertFalse(RecordingName.isLive("20261202_103000.asr"))
+        XCTAssertNil(RecordingName.date(from: "20261202_103000-live1234.asr"))
+        XCTAssertNil(RecordingName.date(from: "20261202_103000-other.asr"))
+        XCTAssertEqual(InlinePlaybackRules.cacheFileName(for: "20261202_103000-live.asr"), "20261202_103000-live.caf")
+    }
+
+    func testServerListParsesSourceAndLiveAndOlderServersOmitThem() throws {
+        let body = #"""
+        {"items":[
+          {"id":"5d0f2d6e-1111-4222-8333-444455556666","name":"20261202_103000-live.asr","size":1043200,"duration_sec":640.6,
+           "audio_ready":true,"source":"live","live":{"session_id":"x","gaps":1,"gap_ms":600,"interrupted":false}},
+          {"id":"5d0f2d6e-1111-4222-8333-444455557777","name":"20261201_101500.asr","size":240000,"duration_sec":60,"audio_ready":true}
+        ],"next_cursor":null,"has_more":false}
+        """#
+        guard case .page(let items, _, _) = ServerListParser.parse(status: 200, body: Data(body.utf8)) else { return XCTFail("parse") }
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].source, "live")
+        XCTAssertEqual(items[0].live, ServerLiveInfo(gaps: 1, gapMs: 600, interrupted: false))
+        XCTAssertTrue(items[0].isLive)
+        XCTAssertNil(items[1].source, "older servers omit it: a card recording")
+        XCTAssertFalse(items[1].isLive)
+        // an old cached item without the new fields still decodes
+        let old = #"{"id":"5d0f2d6e-1111-4222-8333-444455557777","name":"20261201_101500.asr","size":1,"durationS":2,"audioReady":true}"#
+        let decoded = try JSONDecoder().decode(ServerRecording.self, from: Data(old.utf8))
+        XCTAssertNil(decoded.source)
+    }
+}
+
+final class WakeWindowTests: XCTestCase {
+    private let t = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testWakeWindowCountsTicksAndSummarisesAtTheNextWake() {
+        var tr = WakeTracker()
+        XCTAssertNil(tr.wake(at: t, source: "B5", state: "background", remaining: 9.5, extended: false))
+        for i in 1...4 { tr.tick(at: t.addingTimeInterval(Double(i)), remaining: 9.5 - Double(i)) }
+        tr.callEvent()
+        XCTAssertNil(tr.wake(at: t.addingTimeInterval(4.5), source: "B5", state: "background", remaining: 5, extended: false),
+                     "a wake inside an open window only counts")
+        let summary = tr.wake(at: t.addingTimeInterval(30), source: "ble", state: "background", remaining: 9.8, extended: false)
+        XCTAssertNotNil(summary)
+        XCTAssertTrue(summary!.contains("via B5 (background)"), summary!)
+        XCTAssertTrue(summary!.contains("awake 4.0 s"), summary!)
+        XCTAssertTrue(summary!.contains("ticks 4"), summary!)
+        XCTAssertTrue(summary!.contains("wakes 2"), summary!)
+        XCTAssertTrue(summary!.contains("remaining 9.5s -> 5.5s"), summary!)
+        XCTAssertTrue(summary!.contains("call events 1"), summary!)
+        XCTAssertEqual(tr.window?.ticks, 0, "a new window started")
+    }
+
+    func testExtendedAndUnlimitedRemainingAreShown() {
+        var tr = WakeTracker()
+        _ = tr.wake(at: t, source: "B5", state: "active", remaining: .greatestFiniteMagnitude, extended: true)
+        let line = tr.closeWindow()!
+        XCTAssertTrue(line.contains("unlimited"), line)
+        XCTAssertTrue(line.contains("extended"), line)
+        XCTAssertNil(tr.closeWindow())
+    }
+
+    func testAWindowIsOverAfterTheTicksStop() {
+        var w = WakeWindow(startedAt: t, source: "B5", state: "background", remaining: 10, extended: false)
+        w.tick(at: t.addingTimeInterval(1), remaining: 9)
+        XCTAssertFalse(w.isOver(at: t.addingTimeInterval(4)))
+        XCTAssertTrue(w.isOver(at: t.addingTimeInterval(5)))
     }
 }

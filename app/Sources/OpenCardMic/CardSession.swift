@@ -58,6 +58,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
     var onAnyUpdate: (@MainActor () -> Void)?
     private var handledHeartbeat = false
+    /// Live audio: whether the user wants it, and whether this connection put the card into stream mode (it is RAM-only on
+    /// the card and resets to local on every disconnect).
+    var liveWanted = false
+    private(set) var streamModeSet = false
+    var onLivePacket: (@MainActor ([UInt8]) -> Void)?
+    var onRecordStateFrame: (@MainActor (RecordStateReport) -> Void)?
     /// The haptics mask to give a supporting device after every unlock (nil: leave the device alone).
     var hapticsMask: UInt8?
     /// Set by the controller from the device's record.
@@ -84,7 +90,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -124,6 +130,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         disconnected = false
         isOpen = false
         lastRecordState = nil
+        streamModeSet = false
     }
 
     /// Chooses a peripheral by the identifier saved at pairing, without scanning (also after state restoration).
@@ -426,6 +433,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             }
         }
 
+        let mtu = p.maximumWriteValueLength(for: .withoutResponse) + 3
+        if liveWanted && mtu < LiveAudio.minMTU { log("MTU \(mtu) is below \(LiveAudio.minMTU): live packets may not fit one notification") }
         log("MTU: write withResponse \(p.maximumWriteValueLength(for: .withResponse)), withoutResponse \(p.maximumWriteValueLength(for: .withoutResponse)) (ATT MTU ≈ withoutResponse + 3)")
         // A3 + unlock FIRST: a locked card silently drops 0B, E5 and 24, so the handshake below can only follow it.
         // Firmware v19 answers 0B 01; v14 never does and ignores everything until E5 sets its clock.
@@ -625,10 +634,37 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let version = info?.version
         let sequence = PostUnlockSequence(steps: [
             { [self] in await applyHaptics(version: version.flatMap { FirmwareVersion($0) }) },
+            { [self] in await applyRecordMode(recording: false) },
             { [self] in await applyHeartbeat(firmware: version) },
             { [self] in await verifyClock() }
         ])
         await sequence.run(isOpen: isOpen)
+    }
+
+    /// 0D after the unlock: stream mode when the user wants live audio, local mode only when this connection had set stream
+    /// mode before (a fresh connection is already local). Stock cards take 0D as well. Only while idle: with a recording
+    /// running the change is deferred (`recording: true`) and the caller retries when it ends.
+    @discardableResult
+    func applyRecordMode(recording: Bool) async -> RecordModeFrame.Action {
+        let action = RecordModeFrame.action(enabled: liveWanted, streamModeSet: streamModeSet, recording: recording)
+        guard isOpen, action == .setStream || action == .setLocal else { return action }
+        let stream = action == .setStream
+        do {
+            let got = try await ReplyRetry.firstReply(waits: [2.5, 2.5]) { [self] w in
+                drain(CardProtocol.opRecordMode)
+                try await send(RecordModeFrame.frame(stream: stream))
+                return try await wait(CardProtocol.opRecordMode, timeout: w)
+            }
+            if RecordModeFrame.confirmed(reply: got.reply, stream: stream) {
+                streamModeSet = stream
+                log("Record mode: \(stream ? "stream (no file on the device)" : "local")")
+            } else {
+                log("Record mode \(stream ? "stream" : "local") was not confirmed; recordings stay on the device")
+            }
+        } catch {
+            if !isCancellationError(error) { log("Record mode failed: \(error.localizedDescription)") }
+        }
+        return action
     }
 
     /// Gives the device the haptics mask. Only lock-capable devices on s7a or newer (or one that answers B3 with the
@@ -1113,6 +1149,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let wasOpen = isOpen
         disconnected = true
         isOpen = false
+        streamModeSet = false
         log("BLE link dropped\(error.map { ": \($0.localizedDescription)" } ?? "")")
         stepWaiter.resolveAny(.failure(SyncFailure("The device disconnected")))
         disconnectWaiter.complete(tag: "disconnect", .success(()))
@@ -1172,6 +1209,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let key = characteristic.uuid.uuidString.uppercased()
         if key == CardProtocol.char(6) {
             fileSink?(value)
+        } else if key == CardProtocol.char(4) {
+            onLivePacket?([UInt8](value))
         } else if key == CardProtocol.char(2) {
             handleFeedback([UInt8](value))
         }
@@ -1205,6 +1244,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         if op == CardProtocol.opRecordState {
             lastRecordState = CardProtocol.parseRecordState(payload)
             log("<- record-state \(CardProtocol.hex(bytes))")
+            if let st = lastRecordState { onRecordStateFrame?(st) }
             return
         }
         let shown = bytes.count > 40 ? Array(bytes[0..<40]) : bytes

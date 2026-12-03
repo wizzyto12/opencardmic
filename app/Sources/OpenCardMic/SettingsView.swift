@@ -131,6 +131,14 @@ struct SettingsView: View {
         } footer: {
             Text(Copy.Calls.settingsFooter)
         }
+        if controller.selectedSerial != nil, controller.serverConfig != nil {
+            Section {
+                Toggle(Copy.Live.toggle, isOn: Binding(get: { controller.liveAudioEnabled },
+                                                       set: { controller.setLiveAudioEnabled($0) }))
+            } footer: {
+                Text(Copy.Live.footer)
+            }
+        }
         if controller.selectedSerial != nil {
             Section {
                 Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
@@ -252,6 +260,7 @@ struct SettingsView: View {
                 .disabled(diagnosticsDisabled)
             Button("Read record state") { controller.runDiagnostic(.readState) }
                 .disabled(diagnosticsDisabled)
+            Toggle("Extend wake", isOn: Binding(get: { controller.extendWake }, set: { controller.setExtendWake($0) }))
         }
     }
 
