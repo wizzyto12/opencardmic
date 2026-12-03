@@ -18,9 +18,17 @@ enum UIFixtureName: String, CaseIterable {
     case updateReady = "update-ready"
     case updateInstalling = "update-installing"
     case updateDone = "update-done"
+    case updateDownloading = "update-downloading"
+    case updateRestarting = "update-restarting"
+    case updatePairing = "update-pairing"
+    case updateVerifying = "update-verifying"
+    case updateFailed = "update-failed"
+    case updateBlocked = "update-blocked"
     case settings = "settings"
     case settingsDeviceInfo = "settings-device-info"
     case logs = "logs"
+    case settingsServer = "settings-server"
+    case settingsDetection = "settings-detection"
 }
 
 /// What ContentView opens on top of Home when a fixture starts.
@@ -57,8 +65,9 @@ enum UIFixture {
         case .setupConfirm: return .setup(.full)
         case .setupFound, .setupDone: return .setup(.addDevice)
         case .setupPairing: return .setup(.pairAgain)
-        case .updateReady, .updateInstalling, .updateDone: return .firmware
-        case .settings, .settingsDeviceInfo, .logs: return .settings
+        case .updateReady, .updateInstalling, .updateDone, .updateDownloading, .updateRestarting, .updatePairing,
+             .updateVerifying, .updateFailed, .updateBlocked: return .firmware
+        case .settings, .settingsDeviceInfo, .logs, .settingsServer, .settingsDetection: return .settings
         default: return .home
         }
     }
@@ -74,6 +83,8 @@ enum UIFixture {
         switch current {
         case .settingsDeviceInfo: return [.device(deviceSerial)]
         case .logs: return [.logs]
+        case .settingsServer: return [.server]
+        case .settingsDetection: return [.detection]
         default: return []
         }
     }

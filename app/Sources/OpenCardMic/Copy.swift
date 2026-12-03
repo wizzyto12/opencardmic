@@ -21,6 +21,10 @@ enum Copy {
         static let close = "Close pairing"
     }
 
+    enum Server {
+        static let fullAddress = "Full address"
+    }
+
     enum Update {
         static let available = "Update available"
         static let required = "Update required"
@@ -37,6 +41,23 @@ enum Copy {
         static let failedTitle = "Update didn't finish"
         static let checking = "Checking the update"
         static let keepNearby = "Keep the device nearby."
+        static let screenTitle = "Device Update"
+        static let checkingDevice = "Checking the device…"
+        static let keepDeviceNear = "Keep your device near your iPhone."
+        static let keepPhoneNear = "Keep your iPhone near the device."
+        static let reconnectsAutomatically = "Your device will reconnect automatically."
+        static let pairToFinish = "Pair to finish the update"
+        static let pressToReconnect = "Press the device button to reconnect."
+        static let waitingForVersion = "Waiting for the device to report its version."
+        static let deviceUpdated = "Device updated"
+        static let readyToSync = "Ready to sync."
+        static let keepAppOpen = "Keep the app open. Your screen will stay awake."
+        static let installedVersion = "Installed version"
+        static let installingButton = "Installing…"
+        static let restartingButton = "Restarting…"
+        static let checkingButton = "Checking…"
+        static let tryAgain = "Try Again"
+        static let mustCheckVersion = "Your installed version must be checked before retrying."
     }
 
     enum DeviceInfo {

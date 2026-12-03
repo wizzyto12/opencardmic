@@ -13,7 +13,7 @@ final class ScreenshotTests: XCTestCase {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
-    private func shoot(_ fixture: String, accessibilitySize: Bool = false) throws {
+    private func shoot(_ fixture: String, accessibilitySize: Bool = false, scrolledToEnd: Bool = false) throws {
         let app = XCUIApplication()
         var args = ["-UIFixture", fixture, "-AppleInterfaceStyle", "Dark", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         if accessibilitySize {
@@ -25,7 +25,13 @@ final class ScreenshotTests: XCTestCase {
         // Sheets animate in; nothing here is timed by the app itself.
         Thread.sleep(forTimeInterval: 2.5)
 
-        let name = accessibilitySize ? "\(fixture)-ax" : fixture
+        if scrolledToEnd {
+            app.swipeUp()
+            app.swipeUp()
+            Thread.sleep(forTimeInterval: 1.0)
+        }
+        var name = accessibilitySize ? "\(fixture)-ax" : fixture
+        if scrolledToEnd { name += "-lower" }
         let shot = app.screenshot()
         let attachment = XCTAttachment(screenshot: shot)
         attachment.name = name
@@ -54,6 +60,16 @@ final class ScreenshotTests: XCTestCase {
     func testSettings() throws { try shoot("settings") }
     func testSettingsDeviceInfo() throws { try shoot("settings-device-info") }
     func testLogs() throws { try shoot("logs") }
+    func testUpdateDownloading() throws { try shoot("update-downloading") }
+    func testUpdateRestarting() throws { try shoot("update-restarting") }
+    func testUpdatePairing() throws { try shoot("update-pairing") }
+    func testUpdateVerifying() throws { try shoot("update-verifying") }
+    func testUpdateFailed() throws { try shoot("update-failed") }
+    func testUpdateBlocked() throws { try shoot("update-blocked") }
+    func testSettingsLower() throws { try shoot("settings", scrolledToEnd: true) }
+    func testSettingsServer() throws { try shoot("settings-server") }
+    func testSettingsDetection() throws { try shoot("settings-detection") }
+    func testSettingsDeviceInfoLower() throws { try shoot("settings-device-info", scrolledToEnd: true) }
 
     // Largest accessibility text size.
     func testHomeIdleAX() throws { try shoot("home-idle", accessibilitySize: true) }

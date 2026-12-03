@@ -27,12 +27,6 @@ struct FirmwareUpdateSheet: View {
 
     private var isRunning: Bool { return stage.isLocked }
 
-    private var versionText: String? {
-        guard let release = controller.firmwareStatus.release else { return nil }
-        guard let current = controller.firmwareVersion else { return "v\(release.version)" }
-        return "v\(current) → v\(release.version)"
-    }
-
     var body: some View {
         content
             .modifier(SheetOnlyStyle(active: host == .sheet, dismissable: !isRunning))
@@ -60,124 +54,94 @@ struct FirmwareUpdateSheet: View {
         UIAccessibility.post(notification: .announcement, argument: "Updated to v\(version)")
     }
 
+    /// Installed version line: shown only while the number can still be trusted (see `UpdateCopy`).
+    private var versionLine: String? {
+        guard UpdateCopy.showsInstalledVersion(stage), let v = controller.firmwareVersion else { return nil }
+        return "\(Copy.Update.installedVersion) \(v)"
+    }
+
     @ViewBuilder
     private var content: some View {
         switch model.state {
-        case .ready:
-            ready
-        case .running(let progress):
-            running(progress)
-        case .done(let version):
-            ResultStep(kind: .success, deviceName: nil, title: Copy.Update.updated(version), caption: nil, closeLabel: nil,
-                       primaryTitle: Copy.Pairing.done, primary: close)
-        case .failed(let reason):
-            ResultStep(kind: .failure, deviceName: nil, title: Copy.Update.failedTitle,
-                       caption: FirmwareFailureCaption.make(reason: reason),
-                       closeLabel: "Close", onClose: close, primaryTitle: "Try again",
-                       primary: { controller.startFirmwareUpdate() })
         case .pairing:
             pairing
-        case .verifying:
-            ResultStep(kind: .neutral, deviceName: name, title: Copy.Update.checking, caption: Copy.Update.keepNearby,
-                       closeLabel: "Close", onClose: close)
-        }
-    }
-
-    // MARK: ready
-
-    @ViewBuilder
-    private var ready: some View {
-        if let release = controller.firmwareStatus.release {
+        case .ready:
             TimelineView(.periodic(from: Date(), by: 3)) { _ in
-                let slot = controller.firmwareSlot(release)
-                SheetFrame(closeLabel: "Close", onClose: close, content: {
-                    VStack(spacing: 6) {
-                        SheetTitle(text: controller.firmwareStatus.isRequired ? Copy.Update.required : Copy.Update.available)
-                        Text(name).font(.subheadline).foregroundColor(.secondary)
-                        if let versionText = versionText {
-                            Text(versionText)
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundColor(.secondary)
-                                .accessibilityLabel("Update from \(controller.firmwareVersion?.description ?? "current") to \(release.version.description)")
-                        }
-                        if let reason = slot.text {
-                            Text(reason)
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, 4)
-                        }
-                    }
-                }, actions: {
-                    PrimaryActionButton(title: Copy.Update.install) { controller.startFirmwareUpdate() }
-                        .disabled(!slot.installEnabled || controller.firmwareBusy)
-                    SecondaryActionButton(title: Copy.Update.later, action: close)
-                })
+                stageView(progress: nil)
             }
-        } else {
-            SheetFrame(closeLabel: "Close", onClose: close, content: {
-                SheetTitle(text: Copy.Update.upToDate)
-            }, actions: {
-                SecondaryActionButton(title: Copy.Pairing.done, action: close)
-            })
+        case .running(let progress):
+            stageView(progress: progress)
+        default:
+            stageView(progress: nil)
         }
     }
 
-    // MARK: running
-
-    private func running(_ progress: FirmwareProgress) -> some View {
-        let measured = !(progress.phase == .installing && !progress.cancelable)
-        return SheetFrame(closeLabel: nil, onClose: close, content: {
-            Text(name).font(.subheadline).foregroundColor(.secondary)
-            switch progress.phase {
-            case .restarting:
-                SheetTitle(text: "Restarting the device")
-                ProgressView().padding(.top, 8)
-            case .downloading:
-                SheetTitle(text: "Downloading")
-                bar(progress, label: "Downloading", measured: true)
-            case .installing:
-                SheetTitle(text: "Installing")
-                bar(progress, label: "Installing", measured: measured, estimate: Copy.Update.installEstimate)
-                VStack(spacing: 4) {
-                    Text(Copy.Update.keepOpenAndNear)
-                    Text(Copy.Update.screenStaysAwake)
-                }
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
+    /// Every stage but the pairing one: device row, heading, optional progress and note, one action.
+    private func stageView(progress: FirmwareProgress?) -> some View {
+        let release = controller.firmwareStatus.release
+        let slot = release.map { controller.firmwareSlot($0) }
+        let stage = self.stage
+        let heading = UpdateCopy.heading(stage, required: controller.firmwareStatus.isRequired)
+        var caption = heading.caption
+        if stage == .blocked || stage == .checking, let text = slot?.text { caption = text }
+        if case .failed(let reason) = model.state { caption = FirmwareFailureCaption.make(reason: reason) }
+        if case .done(let version) = model.state { caption = "Version \(version). \(Copy.Update.readyToSync)" }
+        return UpdateFrame(leading: UpdateCopy.offersLater(stage) ? Copy.Update.later : nil, onLeading: close, content: {
+            UpdateDeviceRow(name: name, color: controller.selectedColor, versionLine: versionLine)
+            if stage == .done { UpdateDoneMark() }
+            UpdateHeading(title: heading.title, caption: caption)
+                .accessibilityElement(children: .combine)
+            if let progress = progress, progress.phase != .restarting {
+                let measured = !(progress.phase == .installing && !progress.cancelable)
+                UpdateProgressBlock(label: progress.phase == .installing ? Copy.Update.installing : Copy.Update.downloading,
+                                    fraction: measured ? progress.fraction : nil)
             }
+            if stage == .installing { UpdateCallout(text: Copy.Update.keepAppOpen) }
         }, actions: {
-            if progress.phase != .restarting, progress.cancelable {
-                SecondaryActionButton(title: Copy.Pairing.cancel) { controller.cancelFirmwareUpdate() }
-            }
+            actions(stage: stage, progress: progress, slot: slot)
         })
     }
 
     @ViewBuilder
-    private func bar(_ progress: FirmwareProgress, label: String, measured: Bool, estimate: String? = nil) -> some View {
-        VStack(spacing: 8) {
-            if measured {
-                ProgressView(value: min(1, max(0, progress.fraction.isFinite ? progress.fraction : 0)))
-                    .accessibilityLabel(label)
-                    .accessibilityValue("\(progress.percent) percent")
-                HStack {
-                    if let estimate = estimate { Text(estimate) }
-                    Spacer(minLength: 8)
-                    Text("\(progress.percent)%").monospacedDigit()
-                }
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .accessibilityHidden(true)
+    private func actions(stage: FirmwareUpdateStage, progress: FirmwareProgress?, slot: FirmwareSlot?) -> some View {
+        switch stage {
+        case .ready, .blocked:
+            Button(Copy.Update.install) { controller.startFirmwareUpdate() }
+                .cardAction(prominent: true)
+                .disabled(!(slot?.installEnabled ?? false) || controller.firmwareBusy)
+        case .checking:
+            Button(Copy.Update.install) {}
+                .cardAction(prominent: true)
+                .disabled(true)
+        case .downloading, .installing:
+            if let progress = progress, progress.cancelable {
+                Button(Copy.Pairing.cancel) { controller.cancelFirmwareUpdate() }
+                    .cardAction()
             } else {
-                // Verification has no measured progress: a full bar would read as "done".
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .accessibilityLabel(label)
+                Button(Copy.Update.installingButton) {}
+                    .cardAction(prominent: true)
+                    .disabled(true)
             }
+        case .restarting:
+            Button(Copy.Update.restartingButton) {}
+                .cardAction(prominent: true)
+                .disabled(true)
+        case .verifying:
+            Button(Copy.Update.checkingButton) {}
+                .cardAction(prominent: true)
+                .disabled(true)
+        case .done:
+            Button(Copy.Pairing.done, action: close)
+                .cardAction(prominent: true)
+        case .failed:
+            Button(Copy.Update.tryAgain) { controller.startFirmwareUpdate() }
+                .cardAction(prominent: true)
+        case .upToDate:
+            Button(Copy.Pairing.done, action: close)
+                .cardAction()
+        case .pairAgain:
+            EmptyView()
         }
-        .padding(.top, 4)
     }
 
     // MARK: pairing continuation

@@ -75,6 +75,37 @@ enum FirmwareFailureCaption {
     /// unknown, and before it the reason says what happened.
     static func make(reason: String) -> String {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Keep the device nearby and try again." : trimmed
+        return trimmed.isEmpty ? "Your installed version must be checked before retrying." : trimmed
+    }
+}
+
+/// The text of every stage (board `fwData`), kept apart from the view so it can be checked.
+enum UpdateCopy {
+    static func heading(_ stage: FirmwareUpdateStage, required: Bool) -> (title: String, caption: String?) {
+        switch stage {
+        case .checking: return (Copy.Update.checkingDevice, nil)
+        case .upToDate: return (Copy.Update.upToDate, nil)
+        case .ready, .blocked: return (required ? Copy.Update.required : Copy.Update.available, Copy.Update.keepDeviceNear)
+        case .downloading: return (Copy.Update.downloading, Copy.Update.keepDeviceNear)
+        case .installing: return (Copy.Update.installing, Copy.Update.keepPhoneNear)
+        case .restarting: return (Copy.Update.restarting, Copy.Update.reconnectsAutomatically)
+        case .pairAgain: return (Copy.Update.pairToFinish, Copy.Update.pressToReconnect)
+        case .verifying: return (Copy.Update.checking, Copy.Update.waitingForVersion)
+        case .done: return (Copy.Update.deviceUpdated, Copy.Update.readyToSync)
+        case .failed: return (Copy.Update.failedTitle, nil)
+        }
+    }
+
+    /// The version line under the name. After the apply trigger the old number is stale, so it is shown only before it.
+    static func showsInstalledVersion(_ stage: FirmwareUpdateStage) -> Bool {
+        switch stage {
+        case .ready, .blocked, .downloading, .installing: return true
+        default: return false
+        }
+    }
+
+    /// Which stages offer the leading "Later" button (board: ready, blocked, failed).
+    static func offersLater(_ stage: FirmwareUpdateStage) -> Bool {
+        return stage == .ready || stage == .blocked || stage == .failed
     }
 }
