@@ -5,6 +5,7 @@ enum SettingsRoute: Hashable {
     case logs
     case server
     case detection
+    case firmware
 }
 
 struct SettingsView: View {
@@ -14,7 +15,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var path: [SettingsRoute] = []
     @State private var showSetup = false
-    @State private var showFirmware = false
     @State private var forgetTarget: PairedCard?
 
     var body: some View {
@@ -24,35 +24,36 @@ struct SettingsView: View {
                 devicesSection
                 syncSection
                 callsSection
-                cleanupSection
+                deviceFeaturesSection
+                storageSection
                 diagnosticsSection
-                versionSection
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
             .navigationDestination(for: SettingsRoute.self) { route in
                 switch route {
                 case .device(let serial):
-                    DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() },
-                                   openFirmware: { showFirmware = true })
+                    DeviceInfoView(controller: controller, serial: serial, onGone: { path.removeAll() })
                 case .detection:
                     DetectionView(controller: controller)
                 case .server:
                     ServerDetailView(controller: controller, showSetup: $showSetup, onRemoved: { path.removeAll() })
                 case .logs:
-                    LogsView(store: controller.logStore, onCopy: { controller.copyLog() })
+                    LogsView(controller: controller)
+                case .firmware:
+                    FirmwareUpdateSheet(controller: controller, close: {
+                        if path.last == .firmware { path.removeLast() }
+                    })
+                    .environment(\.sheetHost, .pushed)
                 }
             }
             .sheet(isPresented: $showSetup) {
                 ServerSetupView(controller: controller, close: { showSetup = false })
-            }
-            .sheet(isPresented: $showFirmware) {
-                FirmwareUpdateSheet(controller: controller, close: { showFirmware = false })
             }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
             .setupConfirmation(controller: controller, active: !showSetup)
@@ -68,19 +69,10 @@ struct SettingsView: View {
         Section("Server") {
             if let cfg = controller.serverConfig {
                 NavigationLink(value: SettingsRoute.server) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "server.rack")
-                            .font(.title3)
-                            .foregroundColor(.secondary)
-                            .frame(width: 34)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(cfg.name)
-                                .font(.headline)
-                            ServerStatusLabel(status: controller.serverStatus)
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(cfg.name)
+                        ServerStatusLabel(status: controller.serverStatus)
                     }
-                    .frame(minHeight: 44, alignment: .leading)
                     .accessibilityElement(children: .combine)
                 }
             } else {
@@ -93,32 +85,40 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
     private var syncSection: some View {
-        Section("Sync") {
+        Section {
             Toggle("Automatic", isOn: Binding(get: { controller.autoSync },
                                               set: { controller.setAutoSync($0) }))
+        } header: {
+            Text("Sync")
+        } footer: {
             if controller.autoPausedByStop {
                 Text("Paused because you stopped the sync.")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
             }
         }
     }
 
-    // MARK: calls and cleanup
+    // MARK: calls, device features, storage
 
     @ViewBuilder
     private var callsSection: some View {
         Section {
-            Toggle("Record calls automatically", isOn: Binding(get: { controller.callSettings.enabled },
-                                                                set: { controller.setCallEnabled($0) }))
+            Toggle(isOn: Binding(get: { controller.callSettings.enabled },
+                                 set: { controller.setCallEnabled($0) })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Record calls automatically")
+                    Text(Copy.Calls.settingsFooter)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
             if controller.callSettings.enabled {
                 NavigationLink(value: SettingsRoute.detection) {
                     LabeledContent(Copy.Detection.row, value: controller.callSettings.method.title)
-                        .frame(minHeight: 44)
                 }
                 if controller.showHeartbeatNotice {
-                    Text(Copy.Detection.heartbeatDeclined)
+                    Label(Copy.Detection.heartbeatDeclined, systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
@@ -133,44 +133,39 @@ struct SettingsView: View {
             }
         } header: {
             Text("Calls")
-        } footer: {
-            Text(Copy.Calls.settingsFooter)
-        }
-        if controller.selectedSerial != nil {
-            Section {
-                Toggle(Copy.Live.toggle, isOn: Binding(get: { controller.liveAudioEnabled },
-                                                       set: { controller.setLiveAudioEnabled($0) }))
-            } footer: {
-                Text(Copy.Live.footer)
-            }
-        }
-        if controller.selectedSerial != nil {
-            Section {
-                Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
-                                                             set: { controller.setLowBatteryAlerts($0) }))
-            } footer: {
-                Text(Copy.LowBattery.footer)
-            }
-        }
-        if controller.hapticsRowVisible {
-            Section {
-                Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
-                                                          set: { controller.setHapticsEnabled($0) }))
-            } footer: {
-                Text(Copy.Haptics.footer)
-            }
         }
     }
 
     @ViewBuilder
-    private var cleanupSection: some View {
-        Section {
+    private var deviceFeaturesSection: some View {
+        let hasDevice = controller.selectedSerial != nil
+        if hasDevice || controller.hapticsRowVisible {
+            Section("Device") {
+                if hasDevice {
+                    Toggle(isOn: Binding(get: { controller.liveAudioEnabled },
+                                         set: { controller.setLiveAudioEnabled($0) })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Copy.Live.toggle)
+                            Text(Copy.Live.footer)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
+                                                                 set: { controller.setLowBatteryAlerts($0) }))
+                }
+                if controller.hapticsRowVisible {
+                    Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
+                                                              set: { controller.setHapticsEnabled($0) }))
+                }
+            }
+        }
+    }
+
+    private var storageSection: some View {
+        Section("Storage") {
             Toggle("Delete from device after backup", isOn: Binding(get: { controller.cleanup.enabled },
                                                                     set: { controller.setCleanupEnabled($0) }))
-        } header: {
-            Text("Device cleanup")
-        } footer: {
-            Text("Deletes recordings only after backup to the server.")
         }
     }
 
@@ -208,10 +203,9 @@ struct SettingsView: View {
                 controller.selectCard(card.serial)
             } label: {
                 HStack(spacing: 12) {
-                    DeviceGlyph(width: 34, height: 26)
-                    VStack(alignment: .leading, spacing: 3) {
+                    DeviceGlyph(width: 28, height: 21)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(card.name)
-                            .font(.headline)
                             .foregroundColor(.primary)
                         Text(subtitle)
                             .font(.subheadline)
@@ -221,11 +215,11 @@ struct SettingsView: View {
                     Spacer(minLength: 4)
                     if selected {
                         Image(systemName: "checkmark")
-                            .foregroundColor(.blue)
+                            .foregroundColor(.accentColor)
                             .accessibilityHidden(true)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -238,7 +232,7 @@ struct SettingsView: View {
                 path.append(.device(card.serial))
             } label: {
                 Image(systemName: "info.circle")
-                    .font(.title3)
+                    .imageScale(.large)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -248,28 +242,6 @@ struct SettingsView: View {
     }
 
     // MARK: diagnostics
-
-    private var diagnosticsDisabled: Bool {
-        return controller.diagnosticBusy || controller.running || controller.selectedCard == nil
-            || controller.selectedReleased || controller.addPhase != nil
-    }
-
-    private var diagnosticsSection: some View {
-        Section("Diagnostics") {
-            NavigationLink(value: SettingsRoute.logs) {
-                Label("Logs", systemImage: "doc.text")
-            }
-            Button("Start test recording") { controller.runDiagnostic(.startTest) }
-                .disabled(diagnosticsDisabled)
-            Button("Stop recording") { controller.runDiagnostic(.stop) }
-                .disabled(diagnosticsDisabled)
-            Button("Read record state") { controller.runDiagnostic(.readState) }
-                .disabled(diagnosticsDisabled)
-            Toggle("Extend wake", isOn: Binding(get: { controller.extendWake }, set: { controller.setExtendWake($0) }))
-        }
-    }
-
-    // MARK: version
 
     private var versionText: String? {
         let info = Bundle.main.infoDictionary
@@ -283,16 +255,15 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private var versionSection: some View {
-        if let text = versionText {
-            Section {
-                Text(text)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
+    private var diagnosticsSection: some View {
+        Section {
+            NavigationLink(value: SettingsRoute.logs) {
+                Label("Logs", systemImage: "doc.text")
             }
-            .listRowBackground(Color.clear)
+        } header: {
+            Text("Diagnostics")
+        } footer: {
+            if let text = versionText { Text(text) }
         }
     }
 }
@@ -309,7 +280,7 @@ struct ServerStatusLabel: View {
         case .checking:
             HStack(spacing: 6) {
                 ProgressView()
-                Text("Checking server…").font(.subheadline)
+                Text("Checking server…").font(.subheadline).foregroundColor(.secondary)
             }
         case .ok:
             HStack(spacing: 6) {
@@ -317,7 +288,7 @@ struct ServerStatusLabel: View {
                     .fill(Color.green)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text("Connected").font(.subheadline)
+                Text("Connected").font(.subheadline).foregroundColor(.secondary)
             }
         case .unreachable:
             Label("Server unavailable", systemImage: "exclamationmark.triangle")
@@ -342,18 +313,10 @@ struct ServerDetailView: View {
         if let cfg = controller.serverConfig {
             Form {
                 Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: "server.rack")
-                            .font(.title3)
-                            .foregroundColor(.secondary)
-                            .frame(width: 34)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(cfg.name).font(.headline)
-                            ServerStatusLabel(status: controller.serverStatus)
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(cfg.name)
+                        ServerStatusLabel(status: controller.serverStatus)
                     }
-                    .frame(minHeight: 44, alignment: .leading)
                     .accessibilityElement(children: .combine)
                     LabeledContent("Server address") {
                         Text(cfg.url)
@@ -364,19 +327,16 @@ struct ServerDetailView: View {
                 Section {
                     if controller.serverStatus == .unreachable {
                         Button("Retry") { controller.recheckServer() }
-                            .frame(minHeight: 44)
                             .disabled(controller.running)
                     }
                     Button("Change Server") { showSetup = true }
-                        .frame(minHeight: 44)
                         .disabled(controller.running)
                 }
                 Section {
                     Button("Remove Server", role: .destructive) { showRemove = true }
-                        .frame(minHeight: 44)
                         .disabled(controller.running)
                 } footer: {
-                    Text("Removes this server from the app. Your recordings stay on the server.")
+                    Text("Your recordings stay on the server.")
                 }
             }
             .navigationTitle("Server")
@@ -398,7 +358,6 @@ struct DeviceInfoView: View {
     @ObservedObject var controller: SyncController
     var serial: String
     var onGone: () -> Void
-    var openFirmware: () -> Void = {}
 
     @State private var forgetTarget: PairedCard?
     @State private var confirmRestart = false
@@ -422,28 +381,23 @@ struct DeviceInfoView: View {
                 storageRows(snap)
             }
             if deleted > 0 {
-                Text("Deleted from device after backup: \(deleted) recording\(deleted == 1 ? "" : "s")")
+                Text("Deleted after backup: \(deleted) recording\(deleted == 1 ? "" : "s")")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
         }
     }
 
+    /// The free/total text and the used fraction as one row; the text carries the value, the bar only shows it.
     private func storageRows(_ snap: StorageSnapshot) -> some View {
         let low = snap.info.isLow
+        let used = min(1, max(0, 1 - snap.info.freeFraction))
         return VStack(alignment: .leading, spacing: 8) {
             Text(Fmt.storageFreeText(snap.info))
                 .foregroundColor(low ? .orange : .primary)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.2))
-                    Capsule()
-                        .fill(low ? Color.orange : Color.blue)
-                        .frame(width: geo.size.width * CGFloat(min(1, max(0, 1 - snap.info.freeFraction))))
-                }
-            }
-            .frame(height: 6)
-            .accessibilityHidden(true)
+            ProgressView(value: used)
+                .tint(low ? .orange : .accentColor)
+                .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Storage: \(Fmt.storageFreeText(snap.info))")
@@ -457,22 +411,20 @@ struct DeviceInfoView: View {
                 Button(controller.isReleasing(card.serial) ? "Releasing…" : "Reconnect") {
                     controller.reconnectCard(card.serial)
                 }
-                .frame(minHeight: 44)
                 .disabled(controller.isReleasing(card.serial))
             } else {
                 Button("Release Device") {
                     controller.releaseCard(card.serial)
                 }
-                .frame(minHeight: 44)
             }
         } footer: {
             Text(released
-                 ? "The app won't connect to this device until you reconnect it, so other apps can use it."
-                 : "Disconnects this device from the app and stops any sync of it, so you can use it with something else. Nothing is deleted from the device.")
+                 ? "Other apps can use this device until you reconnect."
+                 : "Stops sync so other apps can use the device, without deleting recordings.")
         }
     }
 
-    /// Firmware section: the installed version, then one full-width action that follows the check.
+    /// Firmware section: the installed version, then the action that follows the check.
     @ViewBuilder
     private func firmwareSection(_ card: PairedCard, meta: CardMeta?) -> some View {
         let version = shownFirmware(card, meta: meta)
@@ -484,9 +436,12 @@ struct DeviceInfoView: View {
             } header: {
                 Text(Copy.DeviceInfo.firmwareHeader)
             } footer: {
-                if selected, !controller.firmwareChecking, !controller.firmwareCheckFailed,
-                   controller.firmwareStatus == .upToDate {
-                    Text(Copy.DeviceInfo.upToDate)
+                if selected, !controller.firmwareChecking {
+                    if controller.firmwareCheckFailed {
+                        Text(Copy.DeviceInfo.checkFailed)
+                    } else if controller.firmwareStatus == .upToDate {
+                        Text(Copy.DeviceInfo.upToDate)
+                    }
                 }
             }
         }
@@ -499,26 +454,17 @@ struct DeviceInfoView: View {
                 ProgressView()
                 Text(Copy.DeviceInfo.checking).foregroundColor(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
             .accessibilityElement(children: .combine)
         } else if controller.firmwareCheckFailed {
-            VStack(spacing: 4) {
-                Text(Copy.DeviceInfo.checkFailed).font(.subheadline).foregroundColor(.secondary)
-                Button(Copy.DeviceInfo.tryAgain) { controller.checkFirmware(.explicit) }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
+            Button(Copy.DeviceInfo.tryAgain) { controller.checkFirmware(.explicit) }
         } else {
             switch controller.firmwareStatus {
             case .available, .required:
-                Button { openFirmware() } label: {
+                NavigationLink(value: SettingsRoute.firmware) {
                     Text(controller.firmwareStatus.isRequired ? Copy.DeviceInfo.updateRequired : Copy.DeviceInfo.updateAvailable)
-                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .accessibilityHint("Opens Device Update")
             default:
-                Button { controller.checkFirmware(.explicit) } label: {
-                    Text(Copy.DeviceInfo.checkForUpdates).frame(maxWidth: .infinity, minHeight: 44)
-                }
+                Button(Copy.DeviceInfo.checkForUpdates) { controller.checkFirmware(.explicit) }
             }
         }
     }
@@ -555,10 +501,7 @@ struct DeviceInfoView: View {
             if card.serial == controller.selectedSerial, controller.restartSupported {
                 Section {
                     Button(Copy.Restart.button) { confirmRestart = true }
-                        .frame(minHeight: 44)
                         .disabled(!controller.restartAllowedNow)
-                } footer: {
-                    Text(Copy.Restart.rowFooter)
                 }
             }
             releaseSection(card)
@@ -566,7 +509,6 @@ struct DeviceInfoView: View {
                 Button("Forget This Device", role: .destructive) {
                     forgetTarget = card
                 }
-                .frame(minHeight: 44)
                 .disabled(!controller.canForget(card.serial))
             }
         }
@@ -584,21 +526,31 @@ struct DeviceInfoView: View {
 }
 
 struct LogsView: View {
-    @ObservedObject var store: LogStore
-    var onCopy: () -> Void
+    @ObservedObject var controller: SyncController
+    @ObservedObject private var store: LogStore
 
     @State private var copied = false
     @State private var atBottom = true
+
+    init(controller: SyncController) {
+        self.controller = controller
+        self.store = controller.logStore
+    }
+
+    /// The same guards the debug actions always had: nothing runs while busy, locked, released or without a device.
+    private var diagnosticsDisabled: Bool {
+        return controller.diagnosticBusy || controller.running || controller.selectedCard == nil
+            || controller.selectedReleased || controller.addPhase != nil
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             List {
                 ForEach(store.entries) { entry in
                     Text(entry.text)
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.footnote.monospaced())
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
                         .id(entry.id)
                         .onAppear { if entry.id == store.entries.last?.id { atBottom = true } }
                         .onDisappear { if entry.id == store.entries.last?.id { atBottom = false } }
@@ -620,9 +572,21 @@ struct LogsView: View {
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Menu {
+                    Button("Start test recording") { controller.runDiagnostic(.startTest) }
+                        .disabled(diagnosticsDisabled)
+                    Button("Stop recording") { controller.runDiagnostic(.stop) }
+                        .disabled(diagnosticsDisabled)
+                    Button("Read record state") { controller.runDiagnostic(.readState) }
+                        .disabled(diagnosticsDisabled)
+                    Toggle("Extend wake", isOn: Binding(get: { controller.extendWake },
+                                                        set: { controller.setExtendWake($0) }))
+                } label: {
+                    Label("Diagnostics", systemImage: "ellipsis.circle")
+                }
                 Button {
-                    onCopy()
+                    controller.copyLog()
                     copied = true
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -639,9 +603,8 @@ struct LogsView: View {
     }
 }
 
-
-/// Choose how calls are detected while the app is in the background. One checkmark list; unavailable methods are shown
-/// but disabled, with the reason.
+/// Choose how calls are detected while the app is in the background. Unavailable methods are shown but disabled, with the
+/// reason; the method differences (battery, reliability) are the one explanation that stays.
 struct DetectionView: View {
     @ObservedObject var controller: SyncController
 
@@ -664,35 +627,25 @@ struct DetectionView: View {
     var body: some View {
         Form {
             Section {
-                ForEach(CallDetectionMethod.allCases, id: \.self) { method in
-                    let selected = controller.callSettings.method == method
-                    Button {
-                        controller.setCallMethod(method)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(method.title).foregroundColor(available(method) ? .primary : .secondary)
-                                Text(reason(method) ?? method.footer)
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            Spacer(minLength: 4)
-                            if selected {
-                                Image(systemName: "checkmark").foregroundColor(.blue).accessibilityHidden(true)
-                            }
+                Picker(Copy.Detection.row, selection: Binding(get: { controller.callSettings.method },
+                                                              set: { controller.setCallMethod($0) })) {
+                    ForEach(CallDetectionMethod.allCases, id: \.self) { method in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(method.title)
+                            Text(reason(method) ?? method.footer)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
                         }
-                        .frame(minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .tag(method)
+                        .disabled(!available(method))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!available(method))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
             }
             if controller.showHeartbeatNotice {
                 Section {
-                    Text(Copy.Detection.heartbeatDeclined)
+                    Label(Copy.Detection.heartbeatDeclined, systemImage: "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
@@ -704,7 +657,6 @@ struct DetectionView: View {
                             in: HeartbeatInterval.range, step: 1) {
                         LabeledContent(Copy.Detection.interval, value: HeartbeatInterval.label(controller.callSettings.heartbeatSeconds))
                     }
-                    .frame(minHeight: 44)
                 }
             }
         }

@@ -10,43 +10,23 @@ struct LimitedHomeView: View {
     var body: some View {
         List {
             Section {
-                VStack(alignment: .leading, spacing: 22) {
-                    identity
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "lock")
-                                .font(.title3)
-                                .foregroundColor(.secondary)
-                                .accessibilityHidden(true)
-                            Text(Copy.Limited.title)
-                                .font(.title3.weight(.semibold))
-                        }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(.isHeader)
-                        Text(Copy.Limited.body)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    PrimaryActionButton(title: Copy.Pairing.pair) { controller.presentPairing() }
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .heroSurface()
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
+                identity
+                Label(Copy.Limited.title, systemImage: "lock")
+                    .accessibilityAddTraits(.isHeader)
+                Button(Copy.Pairing.pair) { controller.presentPairing() }
             }
             Section {
                 Button(Copy.Limited.release) {
                     if let serial = controller.selectedSerial { controller.releaseCard(serial) }
                 }
-                .frame(minHeight: 44)
+            } footer: {
+                Text(Copy.Limited.footer)
+            }
+            Section {
                 Button(Copy.Limited.forget, role: .destructive) {
                     forgetTarget = controller.selectedCard
                 }
-                .frame(minHeight: 44)
                 .disabled(!(controller.selectedSerial.map { controller.canForget($0) } ?? false))
-            } footer: {
-                Text(Copy.Limited.footer)
             }
         }
         .listStyle(.insetGrouped)
@@ -54,11 +34,10 @@ struct LimitedHomeView: View {
     }
 
     private var identity: some View {
-        HStack(spacing: 13) {
-            DeviceGlyph()
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 12) {
+            DeviceGlyph(width: 28, height: 21)
+            VStack(alignment: .leading, spacing: 2) {
                 Text(controller.selectedCard?.name ?? "")
-                    .font(.headline)
                 if let battery = controller.selectedMeta?.battery {
                     let meta = controller.selectedMeta
                     let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
@@ -72,7 +51,6 @@ struct LimitedHomeView: View {
                     .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.text.lowercased() } ?? "")")
                 }
             }
-            Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
     }
