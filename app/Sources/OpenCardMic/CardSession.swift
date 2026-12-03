@@ -652,24 +652,49 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// Lock-capable cards only (our firmware); a failure is logged and ignored.
     func recoverRecordMode() async {
         guard isOpen, lockKnowledge == .lockCapable else { return }
+        guard let mode = await queryRecordMode() else { return }
+        streamModeSet = (mode == LiveAudio.modeStream)
+        if RecordModeRecovery.needsReset(mode: mode) {
+            log("Card is in record mode 0x\(String(format: "%02X", Int(mode))): setting local mode (0D 01)")
+            _ = await setRecordMode(stream: false)
+        }
+    }
+
+    /// `0E`: the record mode, nil when the card doesn't answer.
+    func queryRecordMode() async -> UInt8? {
         do {
             let got = try await ReplyRetry.firstReply(waits: [1.5, 1.5]) { [self] w in
                 drain(RecordModeRecovery.opQuery)
                 try await send([RecordModeRecovery.opQuery])
                 return try await wait(RecordModeRecovery.opQuery, timeout: w)
             }
-            guard let mode = RecordModeRecovery.parse(reply: got.reply) else { return }
-            log("Record mode 0x\(String(format: "%02X", Int(mode)))")
-            if RecordModeRecovery.needsReset(mode: mode) {
-                log("Card is in record mode 0x\(String(format: "%02X", Int(mode))): setting local mode (0D 01)")
-                drain(CardProtocol.opRecordMode)
-                try await send(RecordModeFrame.frame(stream: false))
-                let reply = try await wait(CardProtocol.opRecordMode, timeout: 3)
-                log("0D 01 \(RecordModeFrame.confirmed(reply: reply, stream: false) ? "confirmed" : "not confirmed")")
-            }
+            let mode = RecordModeRecovery.parse(reply: got.reply)
+            if let m = mode { log("Record mode 0x\(String(format: "%02X", Int(m)))") }
+            return mode
         } catch {
             if !isCancellationError(error) { log("Record mode check failed: \(error.localizedDescription)") }
+            return nil
         }
+    }
+
+    /// Sends 0D once and checks the result with 0E: the 0D reply is not relied on (a `0D 01` once got none while the card
+    /// was healthy). True when the card reports the mode that was asked for.
+    private func setRecordMode(stream: Bool) async -> Bool {
+        let want = stream ? LiveAudio.modeStream : LiveAudio.modeLocal
+        var replyOK = false
+        do {
+            drain(CardProtocol.opRecordMode)
+            try await send(RecordModeFrame.frame(stream: stream))
+            replyOK = RecordModeFrame.confirmed(reply: try await wait(CardProtocol.opRecordMode, timeout: 2.5), stream: stream)
+        } catch {
+            if isCancellationError(error) { return false }
+            log("Record mode write failed: \(error.localizedDescription)")
+        }
+        let verified = await queryRecordMode()
+        let ok = verified.map { $0 == want } ?? replyOK
+        streamModeSet = ok ? stream : (verified == LiveAudio.modeStream)
+        log("Record mode \(stream ? "11 (realtime)" : "01 (local)"): \(ok ? "confirmed" : "not confirmed")")
+        return ok
     }
 
     /// One short look at the record state (a single 24, 1.5 s); nil when the card doesn't answer.
@@ -714,30 +739,15 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         return result
     }
 
-    /// 0D after the unlock: stream mode when the user wants live audio, local mode only when this connection had set stream
-    /// mode before (a fresh connection is already local). Stock cards take 0D as well. Only while idle: with a recording
-    /// running the change is deferred (`recording: true`) and the caller retries when it ends.
+    /// 0D after the unlock: realtime mode (11) when the user wants live audio, local (01) when the card reports 11 and the
+    /// user does not. Stock cards take 0D as well. Only while idle: with a recording running the change is deferred
+    /// (`recording: true`) and the caller retries when it ends.
     @discardableResult
     func applyRecordMode(recording: Bool) async -> RecordModeFrame.Action {
         guard LiveAudio.available else { return .none }
         let action = RecordModeFrame.action(enabled: liveWanted, streamModeSet: streamModeSet, recording: recording)
         guard isOpen, action == .setStream || action == .setLocal else { return action }
-        let stream = action == .setStream
-        do {
-            let got = try await ReplyRetry.firstReply(waits: [2.5, 2.5]) { [self] w in
-                drain(CardProtocol.opRecordMode)
-                try await send(RecordModeFrame.frame(stream: stream))
-                return try await wait(CardProtocol.opRecordMode, timeout: w)
-            }
-            if RecordModeFrame.confirmed(reply: got.reply, stream: stream) {
-                streamModeSet = stream
-                log("Record mode: \(stream ? "stream (no file on the device)" : "local")")
-            } else {
-                log("Record mode \(stream ? "stream" : "local") was not confirmed; recordings stay on the device")
-            }
-        } catch {
-            if !isCancellationError(error) { log("Record mode failed: \(error.localizedDescription)") }
-        }
+        _ = await setRecordMode(stream: action == .setStream)
         return action
     }
 

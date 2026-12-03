@@ -136,9 +136,8 @@ struct SettingsView: View {
             Section {
                 Toggle(Copy.Live.toggle, isOn: Binding(get: { controller.liveAudioEnabled },
                                                        set: { controller.setLiveAudioEnabled($0) }))
-                    .disabled(!LiveAudio.available)
             } footer: {
-                Text(LiveAudio.available ? Copy.Live.footerWhenAvailable : Copy.Live.footer)
+                Text(Copy.Live.footer)
             }
         }
         if controller.selectedSerial != nil {
@@ -537,9 +536,10 @@ struct DeviceInfoView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 if let battery = meta?.battery {
+                    let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
                     LabeledContent("Battery") {
-                        Text("\(battery)%")
-                            .accessibilityLabel("Battery \(battery) percent")
+                        Text(indicator.map { "\(battery)% · \($0.text)" } ?? "\(battery)%")
+                            .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.text.lowercased() } ?? "")")
                     }
                 }
             }

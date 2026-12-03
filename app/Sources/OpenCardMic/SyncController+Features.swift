@@ -261,9 +261,6 @@ extension SyncController {
 
     // MARK: live audio
 
-    /// The card is streaming (no file on the device) on this connection.
-    var streamingNow: Bool { return liveAudioEnabled && cachedSession?.streamModeSet == true }
-
     func setLiveAudioEnabled(_ requested: Bool) {
         let value = requested && LiveAudio.available
         liveAudioEnabled = value
@@ -493,18 +490,18 @@ extension SyncController {
 
     /// The device pushed `01 01 <state> <filename>` (its own 5 h cap, or any stop it announces on its own).
     func deviceStoppedRecording(_ reply: StartRecordReply) {
+        liveStreamer.noteCardFilename(reply.filename)
         let snapshot = callMachine.app
         guard callMachine.deviceStopped(filename: reply.filename) else {
             log("Device stopped a recording that this app didn't start; leaving it alone")
             return
         }
-        let streamed = streamingNow
-        if streamed { liveStreamer.finish(reason: LiveEndReason.stopped) } else { archiveCall(snapshot) }
+        archiveCall(snapshot)
         saveCallApp()
         updateLimitWatchdog()
         log("The device stopped the call recording on its own")
         if callSettings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-        if !streamed, control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
+        if control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
             startRun(.sync)
         }
     }
@@ -765,6 +762,7 @@ extension SyncController {
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording started (limit \(settings.hours) h)")
+                    liveStreamer.noteCardFilename(r.filename)
                     if let line = telemetry.recordingStarted(at: Date()) { log(line) }
                     if settings.notify { Notifier.post(title: CallNotice.startedTitle, body: CallNotice.startedBody) }
                 } else {
@@ -778,26 +776,24 @@ extension SyncController {
                     trackCalls()
                     let finished = callMachine.app
                     var deleted = false
-                    let streamed = streamingNow
-                    // A streamed recording has no file on the device: end the live session (with the call) and skip the
-                    // delete, the archive and the download that follow a card recording.
-                    if streamed { liveStreamer.finish(reason: LiveEndReason.stopped) }
-                    let plan = LiveStopPlan.make(streamed: streamed,
-                                                 wantsDelete: MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename))
-                    if plan.deleteOnDevice, let raw = finished?.filename {
+                    // The live stream (if any) ends with the call info; the card recording is handled as always.
+                    liveStreamer.noteCardFilename(finished?.filename)
+                    liveStreamer.finish(reason: LiveEndReason.stopped)
+                    if MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename),
+                       let raw = finished?.filename {
                         let name = (raw as NSString).lastPathComponent
                         deleted = (try? await s.deleteFile(name: name)) ?? false
                         log(deleted ? "Missed call: deleted the ringing recording \(name)"
                                     : "Missed call: could not delete the ringing recording \(name); it will sync normally")
                     }
-                    if !deleted && plan.archive { archiveCall(finished) }
+                    if !deleted { archiveCall(finished) }
                     callMachine.finished()
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording stopped")
                     if !deleted {
                         if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
-                        syncAfter = plan.syncAfter
+                        syncAfter = true
                     }
                     callDirty = true
                     applyDeferredLiveMode()
@@ -806,7 +802,8 @@ extension SyncController {
                 }
             case .forget:
                 log("Call recording: the device is already idle")
-                if streamingNow { liveStreamer.finish(reason: LiveEndReason.stopped) } else { archiveCall(callMachine.app) }
+                liveStreamer.finishSoon(reason: LiveEndReason.stopped)
+                archiveCall(callMachine.app)
                 callMachine.finished()
                 saveCallApp()
                 updateLimitWatchdog()

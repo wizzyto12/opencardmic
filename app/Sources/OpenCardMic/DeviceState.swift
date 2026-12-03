@@ -11,6 +11,8 @@ enum DeviceMetaIngest {
         var m = existing ?? CardMeta()
         m.battery = info.battery
         m.charging = info.isCharging
+        m.usb = info.usbOn
+        m.batteryAt = now
         if let v = info.version, !v.isEmpty { m.firmware = v }
         m.lastSeen = now
         if let st = storage { m.storage = StorageSnapshot(info: st, at: now) }

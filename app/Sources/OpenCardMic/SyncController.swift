@@ -240,8 +240,10 @@ final class SyncController: ObservableObject {
         })
         s.onLivePacket = { [weak self] bytes in self?.liveStreamer.feed(bytes) }
         s.onRecordStateFrame = { [weak self] report in
+            // The card's file name travels in the state push; the stream is linked to it before it ends.
+            self?.liveStreamer.noteCardFilename(report.filename)
             guard report.state.isIdle else { return }
-            self?.liveStreamer.finish(reason: LiveEndReason.stopped)
+            self?.liveStreamer.finishSoon(reason: LiveEndReason.stopped)
             self?.applyDeferredLiveMode()
         }
         s.onLinkLost = { [weak self] in

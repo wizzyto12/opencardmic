@@ -43,8 +43,7 @@ import live as live_mod
 VERSION = "1.0.0"
 API = 1
 
-NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")  # card uploads
-ANY_NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}(?:-live[0-9]{0,3})?\.asr$")  # card uploads and live recordings
+NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
 DEFAULT_MAX_UPLOAD_MB = 95  # stays under Cloudflare Free/Pro's 100 MB request body limit
 DEFAULT_READ_TIMEOUT = 60.0  # seconds a client may stay silent while sending a request
 CHUNK = 256 * 1024
@@ -875,7 +874,7 @@ def reconcile(limit=None):
         known = cat.states()
         todo = []
         for n in os.listdir(Config.dir):
-            if not ANY_NAME_RE.match(n) or not regular_size(os.path.join(Config.dir, n)):
+            if not NAME_RE.match(n) or not regular_size(os.path.join(Config.dir, n)):
                 continue
             row = known.get(n)
             if row and row["seq"] is not None:
@@ -910,73 +909,6 @@ def start_maintenance(interval=300.0, batch=50):
     return stop
 
 
-def _link_or_copy(src, dst):
-    """Atomically make dst a hard link (or copy) of src, so no byte is stored twice when possible."""
-    tmp = f"{dst}.live-{secrets.token_hex(4)}.part"
-    try:
-        try:
-            os.link(src, tmp)
-        except OSError:
-            shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def publish_live_recording(s):
-    """Publish a finalized live session as a normal recording (source "live"): the catalog row and its
-    live metadata first, then the .asr/.ogg files, then the usual conversion/publish step that makes it
-    visible to consumers. Safe to repeat after a crash."""
-    if not Config.ogg:
-        log.info("live session %s stays unpublished: Ogg conversion is disabled", s.id)
-        return False
-    cat = Config.catalog
-    asr_src = os.path.join(s.dir, live_mod.ASR_FILE)
-    ogg_src = os.path.join(s.dir, live_mod.AUDIO)
-    asr_size, asr_sha = sha256_file(asr_src)
-    snap = s.snapshot()
-    name = snap["recording_name"]
-    while True:
-        cur = regular_size(os.path.join(Config.dir, name))
-        if cur is None or sha256_file(os.path.join(Config.dir, name))[1] == asr_sha:
-            break
-        name = s.hub.rename_recording(s)
-    snap = s.snapshot()
-    with name_lock(name):
-        row = cat.upsert_pending(name, asr_size, asr_sha)
-        if row["deleted_at"] is None:
-            cat.set_live_meta(name, s.id, snap["gaps"], snap["gap_packets"] * snap["frame_ms"],
-                              snap["status"] == "interrupted")
-            if snap["call_meta"]:
-                cat.set_call_meta(name, snap["call_meta"])
-            dst = os.path.join(Config.dir, name)
-            if not regular_size(dst):
-                _link_or_copy(asr_src, dst)
-            if not ogg_valid(dst[:-4] + ".ogg"):
-                _link_or_copy(ogg_src, dst[:-4] + ".ogg")
-            fsync_dir(Config.dir)
-    ready, err = publish(name)
-    if not ready:
-        raise RuntimeError(err or "recording is not ready")
-    with s.cond:
-        call = s.call_meta
-    if call:
-        cat.set_call_meta(name, call)
-    with s.cond:
-        s.published_at = live_mod.iso_now()
-    return True
-
-
-live_mod.HOOKS = type("Hooks", (), {
-    "parse_call_meta": staticmethod(lambda raw: parse_call_meta(raw)),
-    "name_taken": staticmethod(lambda name: bool(
-        Config.catalog.get_by_name(name) or os.path.lexists(os.path.join(Config.dir, name)))),
-    "publish": staticmethod(lambda s: publish_live_recording(s))})
-
-
 # ===========================================================================
 # HTTP
 # ===========================================================================
@@ -984,9 +916,7 @@ ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
 FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
 PHONE_LIST = "/v1/phone/recordings"
 PHONE_AUDIO = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})/audio$")
-PHONE_AUDIO_NAME = re.compile(
-    r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}(?:-live[0-9]{0,3})?\.asr)/audio$")
-LIVE_CALL_PATH = re.compile(r"^/v1/recordings/([0-9]{8}_[0-9]{6}-live[0-9]{0,3}\.asr)/call$")
+PHONE_AUDIO_NAME = re.compile(r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}\.asr)/audio$")
 PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
 PHONE_FW_LATEST = "/v1/phone/firmware/latest"
 PHONE_FW_PART = re.compile(r"^/v1/phone/firmware/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(main|mcu|wifi)$")
@@ -1067,18 +997,6 @@ def parse_call_meta(raw):
 def call_meta_obj(row):
     raw = row.get("call_meta") if row else None
     return json.loads(raw) if raw else None
-
-
-def source_of(row):
-    return "live" if row.get("source") == "live" else "card"
-
-
-def live_meta_obj(row):
-    """Gap statistics of a recording that came from a live session, else None."""
-    if row.get("source") != "live":
-        return None
-    return {"session_id": row.get("live_session_id"), "gaps": row.get("gap_count") or 0,
-            "gap_ms": row.get("gap_ms") or 0, "interrupted": bool(row.get("interrupted"))}
 
 
 class BadRequest(Exception):
@@ -1262,7 +1180,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _status_of(self, name):
         """Upload-token status of a stored .asr: digest, ogg readiness, consumer ack counts."""
-        if not ANY_NAME_RE.match(name):
+        if not NAME_RE.match(name):
             return self._send(400, {"error": "bad_request"})
         cat = Config.catalog
         path = os.path.join(Config.dir, name)
@@ -1305,7 +1223,7 @@ class Handler(BaseHTTPRequestHandler):
                     before = base64.urlsafe_b64decode(q["cursor"][0] + "=" * (-len(q["cursor"][0]) % 4)).decode()
                 except Exception:
                     raise BadRequest("cursor") from None
-                if not ANY_NAME_RE.match(before):
+                if not NAME_RE.match(before):
                     raise BadRequest("cursor")
         except BadRequest:
             return self._send(400, {"error": "bad_request"})
@@ -1321,8 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
                 "recorded_at_local": recorded_at_local(r["stem"]),
                 "size": size, "duration_sec": asr_duration_sec(path, size),
                 "ogg_ready": r["seq"] is not None, "audio_ready": regular_size(path) is not None,
-                "call": call_meta_obj(r), "source": source_of(r), "live": live_meta_obj(r),
-                "consumers": cat.ack_counts(r["id"]),
+                "call": call_meta_obj(r), "consumers": cat.ack_counts(r["id"]),
             })
         nxt = None
         if more and rows:
@@ -1460,8 +1377,6 @@ class Handler(BaseHTTPRequestHandler):
                     except FileNotFoundError:
                         pass
                 fsync_dir(Config.dir)
-        if row.get("source") == "live" and row.get("live_session_id") and Config.live is not None:
-            Config.live.discard(row["live_session_id"])
         self._send(200, {"status": "deleted", "id": rid})
 
     def _int_param(self, q, key, default, lo, hi):
@@ -1520,7 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
             "recorded_at_local": recorded_at_local(r["stem"]), "ready_at": r["ready_at"],
             "files": {"asr": {"size": r["asr_size"], "sha256": r["asr_sha256"]},
                       "ogg": {"size": r["ogg_size"], "sha256": r["ogg_sha256"]}},
-            "call": call_meta_obj(r), "source": source_of(r), "live": live_meta_obj(r),
+            "call": call_meta_obj(r),
         } for r in rows]
         last = rows[-1]["seq"] if rows else after
         self._send(200, {"server_id": cat.server_id, "items": items,
@@ -1566,12 +1481,15 @@ class Handler(BaseHTTPRequestHandler):
             if status is not None and status not in ("live", "interrupted", "ended"):
                 raise BadRequest("status")
             after = cat.live_parse_cursor(q["after"][0]) if "after" in q else 0
+            card = q.get("card_filename", [None])[0]
+            if card is not None and not NAME_RE.match(card):
+                raise BadRequest("card_filename")
         except (BadRequest, catalog_mod.BadCursor):
             return self._send(400, {"error": "bad_request"})
         except catalog_mod.CursorReset:
             return self._send(409, {"error": "cursor_reset_required"})
         cid = consumer["id"]
-        rows = cat.live_list(after, limit + 1, status)
+        rows = cat.live_list(after, limit + 1, status, card)
         if not rows and wait > 0:
             if not acquire_waiter(cid):
                 return self._send(429, {"error": "too_many_waiters"}, headers={"Retry-After": "5"})
@@ -1579,7 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
                 deadline = time.monotonic() + wait
                 with cat.live_cond:
                     while True:
-                        rows = cat.live_list(after, limit + 1, status)
+                        rows = cat.live_list(after, limit + 1, status, card)
                         remaining = deadline - time.monotonic()
                         if rows or remaining <= 0:
                             break
@@ -1602,8 +1520,6 @@ class Handler(BaseHTTPRequestHandler):
         row = Config.catalog.live_get(sid)
         if row is None:
             return self._send(404, {"error": "not_found"})
-        if row["deleted_at"] is not None:
-            return self._send(410, {"error": "gone"})
         self._send(200, live_mod.session_json(Config.live.snapshot_rows([row])[0]))
 
     def _live_sub(self, consumer, sid, what, parts):
@@ -1611,7 +1527,7 @@ class Handler(BaseHTTPRequestHandler):
         s = hub.get(sid)
         if s is None:
             return self._send(404, {"error": "not_found"})
-        if s.deleted or s.snapshot()["file_state"] == "expired":
+        if s.snapshot()["file_state"] == "expired":
             return self._send(410, {"error": "gone"})
         if what == "audio":
             return self._live_audio(s)
@@ -1777,18 +1693,6 @@ class Handler(BaseHTTPRequestHandler):
                 log.exception("ack failed")
                 self._send(500, {"error": "internal error"}, close=True)
             return self._done("-", "-", t0)
-        mc = LIVE_CALL_PATH.match(parts.path)
-        if mc:
-            if self._require(t0, "upload"):
-                try:
-                    self._attach_live_call(mc.group(1))
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                    self.close_connection = True
-                except Exception:
-                    log.exception("attaching call metadata failed")
-                    self._send(500, {"error": "internal error"}, close=True)
-                self._done(mc.group(1), "-", t0)
-            return
         if not self._require(t0, "upload"):
             return
         name = parts.path[len(prefix):]
@@ -1894,33 +1798,6 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._done(name, size, t0)
-
-    def _attach_live_call(self, name):
-        """PUT /v1/recordings/<live name>/call: the call-metadata object of the upload header, as JSON."""
-        try:
-            n = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            return self._send(400, {"error": "Content-Length required"}, close=True)
-        if not 0 < n <= CALL_MAX_BYTES:
-            return self._send(400, {"error": "bad_call_meta"}, close=True)
-        try:
-            meta = parse_call_meta(self.rfile.read(n).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return self._send(400, {"error": "bad_call_meta"})
-        cat = Config.catalog
-        row = cat.live_get_by_name(name)
-        if row is None:
-            return self._send(404, {"error": "not_found"})
-        if row["deleted_at"] is not None:
-            return self._send(410, {"error": "gone"})
-        sess = Config.live.get(row["id"])
-        stored = sess.set_call(meta)
-        Config.live.persist(sess)
-        snap = sess.snapshot()
-        rec = cat.get_by_name(snap["recording_name"])
-        if rec is not None and rec.get("source") == "live":
-            cat.set_call_meta(rec["name"], snap["call_meta"])
-        self._send(200, {"status": "attached" if stored else "kept"})
 
     def _schedule(self, name):
         """Hand a durable raw recording to the background converter (best effort:
@@ -2094,7 +1971,7 @@ def main():
                     "recordings:ack; also live:read)")
     ap.add_argument("--live-retention-days", type=float,
                     default=float(os.environ.get("OCM_LIVE_RETENTION_DAYS", live_mod.L.retention_days)),
-                    help="days the live spool and saved Ogg are kept after publication; 0 keeps them forever "
+                    help="days the live spool and saved Ogg are kept after a session ends; 0 keeps them forever "
                          "(env OCM_LIVE_RETENTION_DAYS, default 7)")
     ap.add_argument("--id", help="firmware add: release id")
     ap.add_argument("--model", help="firmware add: device model")

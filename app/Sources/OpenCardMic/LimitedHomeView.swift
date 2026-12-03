@@ -60,11 +60,16 @@ struct LimitedHomeView: View {
                 Text(controller.selectedCard?.name ?? "")
                     .font(.headline)
                 if let battery = controller.selectedMeta?.battery {
-                    let charging = controller.selectedMeta?.charging == true
-                    Label("\(battery)%", systemImage: charging ? "battery.100.bolt" : "battery.100")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .accessibilityLabel("Battery \(battery) percent")
+                    let meta = controller.selectedMeta
+                    let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
+                    HStack(spacing: 6) {
+                        Label("\(battery)%", systemImage: indicator?.symbol ?? ChargeIndicator.plainSymbol)
+                        if let indicator = indicator { Text(indicator.text) }
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.text.lowercased() } ?? "")")
                 }
             }
             Spacer(minLength: 0)

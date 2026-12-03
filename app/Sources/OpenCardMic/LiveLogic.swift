@@ -16,9 +16,8 @@ enum LiveAudio {
     /// until a physical reset) and must never be sent.
     static let modeStream: UInt8 = 0x11
     static let forbiddenMode: UInt8 = 0x10
-    /// Live audio stays off until mode 11 is verified on hardware: the toggle is greyed out, the stored setting is forced
-    /// off and no record-mode frame is ever sent. The streamer code is kept.
-    static let available = false
+    /// Live audio streams in realtime mode (0D 11): the card still writes its normal file, the stream is a live copy.
+    static let available = true
     static let modeLocal: UInt8 = 0x01
     static let endpointPath = ["v1", "phone", "live"]
 }
@@ -91,7 +90,7 @@ enum LiveMessages {
     }
 
     /// `call` is the object of the upload header and may only be present once the call has ended (the server validates it).
-    static func start(sessionID: String, serial: String, startedAt date: Date, call: [String: Any]?,
+    static func start(sessionID: String, serial: String, startedAt date: Date, call: [String: Any]?, cardFilename: String? = nil,
                       timeZone: TimeZone = .current, calendar: Calendar = RecordingName.deviceCalendar) -> String {
         var o: [String: Any] = [
             "type": "start", "session_id": sessionID, "device_serial": serial,
@@ -101,7 +100,15 @@ enum LiveMessages {
             "recording_name": recordingName(for: date, calendar: calendar),
         ]
         if let call = call { o["call"] = call }
+        if let n = cardFilename { o["card_filename"] = n }
         return json(o)
+    }
+
+    /// The card file name as the server wants it (`YYYYMMDD_HHMMSS.asr`), from a path or a bare name; nil otherwise.
+    static func cardFilename(_ raw: String?) -> String? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        let name = (raw as NSString).lastPathComponent
+        return RecordingFilename.isValid(name) ? name : nil
     }
 
     static func meta(call: [String: Any]?, cardFilename: String? = nil) -> String {
@@ -232,18 +239,5 @@ enum LiveSilencePolicy {
     static func isOver(lastPacket: Date?, now: Date) -> Bool {
         guard let last = lastPacket else { return false }
         return now.timeIntervalSince(last) >= LiveAudio.silenceEnd
-    }
-}
-
-/// What follows a stopped call recording. A streamed recording has no file on the device: nothing to delete there, no
-/// call-metadata archive keyed by a card file name, and no download to start.
-struct LiveStopPlan: Equatable {
-    var deleteOnDevice: Bool
-    var archive: Bool
-    var syncAfter: Bool
-
-    static func make(streamed: Bool, wantsDelete: Bool) -> LiveStopPlan {
-        if streamed { return LiveStopPlan(deleteOnDevice: false, archive: false, syncAfter: false) }
-        return LiveStopPlan(deleteOnDevice: wantsDelete, archive: true, syncAfter: true)
     }
 }

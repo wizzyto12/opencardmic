@@ -81,3 +81,27 @@ enum BatteryPollPolicy {
             && !firmwareBusy && !limited && !callActive
     }
 }
+
+/// "Charging" / "On USB" next to the battery. It comes from the last 24 read; a heartbeat carries no charging flag, so the
+/// value is shown only while it is recent (the same 15-minute rule as the low-battery logic).
+struct ChargeIndicator: Equatable {
+    var charging: Bool
+    var usb: Bool
+
+    static func make(charging: Bool?, usb: Bool?, at: Date?, now: Date) -> ChargeIndicator? {
+        guard let at = at, now.timeIntervalSince(at) < ChargeMemory.validFor, now >= at.addingTimeInterval(-5) else { return nil }
+        let c = charging == true, u = usb == true
+        return (c || u) ? ChargeIndicator(charging: c, usb: u) : nil
+    }
+
+    var text: String {
+        switch (charging, usb) {
+        case (true, true): return Copy.Charge.chargingOnUSB
+        case (true, false): return Copy.Charge.charging
+        default: return Copy.Charge.onUSB
+        }
+    }
+
+    var symbol: String { return charging ? "battery.100.bolt" : "battery.100" }
+    static let plainSymbol = "battery.100"
+}

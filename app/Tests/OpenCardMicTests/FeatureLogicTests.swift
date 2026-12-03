@@ -1294,8 +1294,8 @@ final class LiveAudioTests: XCTestCase {
 
     // MARK: streamed recordings
 
-    func testRecordMode10CanNeverBeSentAndLiveAudioIsOff() throws {
-        XCTAssertFalse(LiveAudio.available, "off until realtime mode is verified on hardware")
+    func testRecordMode10CanNeverBeSentAndRealtimeIsMode11() {
+        XCTAssertTrue(LiveAudio.available)
         XCTAssertEqual(LiveAudio.modeStream, 0x11)
         XCTAssertNotEqual(LiveAudio.modeStream, LiveAudio.forbiddenMode)
         for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
@@ -1303,31 +1303,47 @@ final class LiveAudioTests: XCTestCase {
         }
         XCTAssertNotEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x10])
         XCTAssertNotEqual(RecordModeFrame.frame(stream: false), [0x0D, 0x10])
-        // while unavailable nothing is ever sent, whatever the setting says
-        for enabled in [true, false] {
-            for set in [true, false] {
-                for rec in [true, false] {
-                    let a = RecordModeFrame.action(enabled: enabled, streamModeSet: set, recording: rec)
-                    XCTAssertTrue(set ? (a == (rec ? .deferred : .setLocal)) : a == .none, "unavailable: only ever back to local, \(a)")
-                    XCTAssertNotEqual(a, .setStream)
-                }
-            }
-        }
-        // the code path is gated at the source too, and no source file spells out 0x10 as a record mode
+        XCTAssertEqual(Copy.Live.footer, "Streams recordings live to your server while they record. The device still keeps the full recording.")
+    }
+
+    func testToggleDrivesMode11AfterUnlockAndBackToLocalWhenTheCardReports11() {
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: false), .setStream, "ON after unlock: 0D 11")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: false), .setLocal, "OFF and 0E says 11: 0D 01")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: false, recording: false), .none)
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: true), .deferred, "idle only")
+        // 0E: mode 10 is reset, mode 11 is left to the toggle (no reset while live audio is off any more)
+        XCTAssertTrue(RecordModeRecovery.needsReset(mode: 0x10))
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x11))
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x01))
+        XCTAssertEqual(RecordModeRecovery.parse(reply: [0x01, 0x01]), 0x01, "observed `0e 01 01` for local")
+        XCTAssertEqual(RecordModeRecovery.parse(reply: [0x11, 0x01]), 0x11)
+        XCTAssertTrue(RecordModeFrame.confirmed(reply: [0x11, 0x01], stream: true), "0d 11 01")
+    }
+
+    func testTheCardFileNameIsSentAsMetaAndTheStartMessageCanCarryIt() {
+        XCTAssertEqual(LiveMessages.cardFilename("20261203_133433.asr"), "20261203_133433.asr")
+        XCTAssertEqual(LiveMessages.cardFilename("/mnt/sd/20261203_133433.asr"), "20261203_133433.asr", "a path is reduced to the name")
+        XCTAssertNil(LiveMessages.cardFilename("20261203_133433"))
+        XCTAssertNil(LiveMessages.cardFilename("../x.asr"))
+        XCTAssertNil(LiveMessages.cardFilename(nil))
+        let meta = (try? JSONSerialization.jsonObject(with: Data(LiveMessages.meta(call: nil, cardFilename: "20261203_133433.asr").utf8))) as? [String: Any]
+        XCTAssertEqual(meta?["type"] as? String, "meta")
+        XCTAssertEqual(meta?["card_filename"] as? String, "20261203_133433.asr")
+        let start = (try? JSONSerialization.jsonObject(with: Data(LiveMessages.start(sessionID: "a", serial: "S", startedAt: Date(), call: nil,
+                                                                                     cardFilename: "20261203_133433.asr").utf8))) as? [String: Any]
+        XCTAssertEqual(start?["card_filename"] as? String, "20261203_133433.asr")
+        XCTAssertEqual(start?["recording_name"] is String, true, "the phone-local label stays")
+    }
+
+    func testTheNormalRecordingFlowIsUnchangedByLiveAudio() throws {
         let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]
         guard let dir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CardSession.swift").path) }) else { throw XCTSkip("source not found") }
-        let session = try String(contentsOf: dir.appendingPathComponent("CardSession.swift"), encoding: .utf8)
-        XCTAssertTrue(session.contains("guard LiveAudio.available else { return .none }"))
         let features = try String(contentsOf: dir.appendingPathComponent("SyncController+Features.swift"), encoding: .utf8)
-        XCTAssertTrue(features.contains("LiveAudio.available && (d.object(forKey: \"live.enabled\")"), "the stored setting is forced off")
-    }
-
-    func testAStreamedRecordingHasNoDeviceDeleteNoArchiveAndNoDownload() {
-        let plan = LiveStopPlan.make(streamed: true, wantsDelete: true)
-        XCTAssertEqual(plan, LiveStopPlan(deleteOnDevice: false, archive: false, syncAfter: false))
-        XCTAssertEqual(LiveStopPlan.make(streamed: false, wantsDelete: true), LiveStopPlan(deleteOnDevice: true, archive: true, syncAfter: true))
-        XCTAssertEqual(LiveStopPlan.make(streamed: false, wantsDelete: false).syncAfter, true)
+        XCTAssertFalse(features.contains("streamingNow"), "no stream-only branch left")
+        XCTAssertFalse(features.contains("LiveStopPlan"))
+        XCTAssertTrue(features.contains("MissedCallPolicy.shouldDelete(finished?.call, filename: finished?.filename)"), "missed-call deletion as before")
+        XCTAssertTrue(features.contains("syncAfter = true"), "the card file is downloaded as usual")
     }
 
     // MARK: -live names in the list
@@ -1558,8 +1574,44 @@ final class DeviceRestartTests: XCTestCase {
         XCTAssertTrue(RecordModeRecovery.needsReset(mode: 0x10), "mode 10 leaves no files: back to 0D 01")
         XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x01))
         XCTAssertFalse(RecordModeRecovery.needsReset(mode: nil), "no answer: nothing is sent")
-        XCTAssertTrue(RecordModeRecovery.needsReset(mode: 0x11, liveAvailable: false), "realtime left over while live audio is off")
-        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x11, liveAvailable: true))
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x11), "realtime is the toggle's business")
         XCTAssertNoThrow(try CardProtocol.validate(RecordModeFrame.frame(stream: false), scope: .read), "0D 01 is on the allowlist")
+    }
+}
+
+final class ChargeIndicatorTests: XCTestCase {
+    private let t = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testChargingAndUsbTextsFromTheLast24Read() {
+        let c = ChargeIndicator.make(charging: true, usb: false, at: t, now: t.addingTimeInterval(60))
+        XCTAssertEqual(c?.text, "Charging")
+        XCTAssertEqual(c?.symbol, "battery.100.bolt")
+        let both = ChargeIndicator.make(charging: true, usb: true, at: t, now: t)
+        XCTAssertEqual(both?.text, "Charging · On USB")
+        let usb = ChargeIndicator.make(charging: false, usb: true, at: t, now: t)
+        XCTAssertEqual(usb?.text, "On USB")
+        XCTAssertEqual(usb?.symbol, "battery.100")
+        XCTAssertNil(ChargeIndicator.make(charging: false, usb: false, at: t, now: t), "nothing to show")
+        XCTAssertNil(ChargeIndicator.make(charging: nil, usb: nil, at: t, now: t))
+    }
+
+    func testAnOldReadingIsNotShown() {
+        XCTAssertNotNil(ChargeIndicator.make(charging: true, usb: false, at: t, now: t.addingTimeInterval(899)))
+        XCTAssertNil(ChargeIndicator.make(charging: true, usb: false, at: t, now: t.addingTimeInterval(900)), "a heartbeat can't refresh it: 15 min rule")
+        XCTAssertNil(ChargeIndicator.make(charging: true, usb: false, at: nil, now: t), "no read yet")
+    }
+
+    func testEach24ReadRefreshesTheRecord() {
+        var meta: CardMeta? = nil
+        let charging = CardProtocol.parseDeviceInfo([0, 1, 0, 80, 1, 2, 4] + Array("v99.29.26".utf8))!
+        meta = DeviceMetaIngest.merged(meta, info: charging, storage: nil, now: t)
+        XCTAssertEqual(meta?.charging, true)
+        XCTAssertEqual(meta?.usb, true)
+        XCTAssertEqual(meta?.batteryAt, t)
+        let off = CardProtocol.parseDeviceInfo([0, 0, 0, 79, 0, 2, 4] + Array("v99.29.26".utf8))!
+        meta = DeviceMetaIngest.merged(meta, info: off, storage: nil, now: t.addingTimeInterval(300))
+        XCTAssertEqual(meta?.charging, false)
+        XCTAssertEqual(meta?.usb, false)
+        XCTAssertNil(ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: t.addingTimeInterval(301)))
     }
 }

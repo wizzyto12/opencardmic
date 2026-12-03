@@ -27,6 +27,9 @@ final class LiveStreamer {
     private var connecting: Task<Void, Never>?
     private var silenceTimer: Task<Void, Never>?
     private var lastPacketAt: Date?
+    /// The card's own file for this recording, once known, so the server can link the two.
+    private var cardFilename: String?
+    private var cardFilenameSent = false
     private var sentPackets = 0
     private var droppedPackets = 0
     private let bg = SyncController.CallBackgroundTask()
@@ -69,12 +72,42 @@ final class LiveStreamer {
         }
     }
 
+    /// The card's file name for the running recording (from a state push, the start reply or the stop notice).
+    func noteCardFilename(_ raw: String?) {
+        guard let name = LiveMessages.cardFilename(raw), name != cardFilename else { return }
+        cardFilename = name
+        cardFilenameSent = false
+        sendCardFilenameIfReady()
+    }
+
+    private func sendCardFilenameIfReady() {
+        guard !cardFilenameSent, ready, let socket = task, let name = cardFilename, session != nil else { return }
+        cardFilenameSent = true
+        socket.send(.string(LiveMessages.meta(call: nil, cardFilename: name))) { _ in }
+    }
+
+    /// Like `finish`, but waits a moment for the card's file name when the state push came first: the link between the
+    /// live copy and the card file is worth more than a second.
+    func finishSoon(reason: String) {
+        guard let s = session else { return }
+        if cardFilename != nil { finish(reason: reason); return }
+        let id = s.id
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if self?.session?.id == id { self?.finish(reason: reason) }
+        }
+    }
+
     /// The recording ended (state push, our own stop, link loss or silence). Sends `end` with the call, if it is known.
     func finish(reason: String) {
         guard let s = session else { assembler.reset(); return }
         silenceTimer?.cancel()
         silenceTimer = nil
         let call = LiveMessages.callObject(callInfo())
+        let name = cardFilename
+        let nameSent = cardFilenameSent
+        cardFilename = nil
+        cardFilenameSent = false
         let oldTask = ready ? task : nil
         log("recording over (\(reason)): \(s.nextSeq) packets numbered, \(droppedPackets) lost")
         // Detach first: the next recording may start while the end message is still on its way.
@@ -92,7 +125,8 @@ final class LiveStreamer {
         droppedPackets = 0
         bg.begin()
         Task { [weak self] in
-            await self?.sendEnd(state: s, socket: oldTask, pending: pending, reason: reason, call: call)
+            await self?.sendEnd(state: s, socket: oldTask, pending: pending, reason: reason, call: call,
+                                cardFilename: nameSent ? nil : name)
             self?.bg.end()
         }
     }
@@ -122,6 +156,8 @@ final class LiveStreamer {
         ready = false
         queue.removeAll()
         session = nil
+        cardFilename = nil
+        cardFilenameSent = false
         silenceTimer?.cancel()
         silenceTimer = nil
     }
@@ -174,8 +210,9 @@ final class LiveStreamer {
         guard let serial = serial() else { throw SyncFailure("No device") }
         let socket = LiveStreamer.urlSession.webSocketTask(with: try request())
         socket.resume()
+        let nameAtStart = cardFilename
         let start = LiveMessages.start(sessionID: state.id, serial: serial, startedAt: state.startedAt,
-                                       call: LiveMessages.callObject(callInfo()))
+                                       call: LiveMessages.callObject(callInfo()), cardFilename: nameAtStart)
         do {
             try await socket.send(.string(start))
             let reply = try await LiveStreamer.receiveReady(socket)
@@ -184,7 +221,10 @@ final class LiveStreamer {
             ready = true
             session?.markConnected(at: Date(), serverNextSeq: reply.nextSeq, name: reply.recordingName)
             log("connected\(reply.resumed ? " (resumed)" : "") as \(reply.recordingName ?? "?")")
+            // A name that arrived while the socket was opening was not in the start message: send it now.
+            cardFilenameSent = nameAtStart != nil && cardFilename == nameAtStart
             readLoop(socket)
+            sendCardFilenameIfReady()
             pump()
         } catch {
             socket.cancel(with: .goingAway, reason: nil)
@@ -256,7 +296,7 @@ final class LiveStreamer {
     }
 
     private func sendEnd(state: LiveSessionState, socket: URLSessionWebSocketTask?, pending: [[UInt8]],
-                         reason: String, call: [String: Any]?) async {
+                         reason: String, call: [String: Any]?, cardFilename: String?) async {
         var s = state
         var live = socket
         if live == nil, s.canResume(now: Date()) {
@@ -276,6 +316,7 @@ final class LiveStreamer {
         guard let sock = live else { return }
         for f in pending { try? await sock.send(.data(Data(f))) }
         do {
+            if let name = cardFilename { try await sock.send(.string(LiveMessages.meta(call: nil, cardFilename: name))) }
             try await sock.send(.string(LiveMessages.end(reason: reason, call: call)))
             // The server answers `ended` and closes; give it a moment so the end message is not cut off.
             _ = try? await withThrowingTaskGroup(of: Void.self) { g in

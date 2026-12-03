@@ -35,14 +35,12 @@ PACKET_BYTES = 80
 RECORD = 4 + PACKET_BYTES
 DEFAULT_TOC = 0xBC
 LIVE_BASE_RE = re.compile(r"[0-9]{8}_[0-9]{6}")
-HOOKS = None  # injected by server.py: parse_call_meta(raw), name_taken(name), publish(session)
 SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CARD_NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
 SERIAL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 OGG_SERIAL = 0x4C495645
 SPOOL = "packets.bin"
 AUDIO = "audio.ogg"
-ASR_FILE = "recording.asr"
 
 
 class Limits:
@@ -62,9 +60,6 @@ class Limits:
     max_lag_packets = 6000
     retention_days = 7.0
     purge_interval = 3600.0
-    publish_retries = 12
-    publish_retry_base = 5.0
-    publish_retry_max = 300.0
     max_streams_total = 64
     max_streams_per_consumer = 8
     fsync_interval = 1.0
@@ -357,16 +352,9 @@ def valid_packet(pkt) -> bool:
         return False
 
 
-def check_call(obj):
-    """Validate call metadata with the same rules as the upload header. -> compact JSON text."""
-    try:
-        return HOOKS.parse_call_meta(json.dumps(obj))
-    except (ValueError, TypeError):
-        raise LiveError("bad_call_meta", "call must match the upload call-metadata object") from None
-
-
-def recording_base(msg_name, started: str) -> str:
-    """YYYYMMDD_HHMMSS for the recording: the phone's recording_name, else its started_at wall time."""
+def recording_label(msg_name, started: str) -> str:
+    """The phone's local-time label YYYYMMDD_HHMMSS (a trailing .asr is accepted), else the wall time in
+    started_at, else the server's receive time. It identifies nothing; card_filename links to the card file."""
     if msg_name is not None:
         if not isinstance(msg_name, str):
             raise LiveError("bad_start", "recording_name must be YYYYMMDD_HHMMSS")
@@ -406,8 +394,7 @@ class LiveSession:
         self.sample_rate, self.channels = row["sample_rate"], row["channels"]
         self.frame_ms, self.packet_bytes = row["frame_ms"], row["packet_bytes"]
         self.card_filename = row["card_filename"]
-        self.recording_name, self.call_meta = row["recording_name"], row["call_meta"]
-        self.published_at = row["published_at"]
+        self.recording_name = row["recording_name"]
         self.status, self.end_reason, self.ended_at = row["status"], row["end_reason"], row["ended_at"]
         self.gaps, self.gap_packets = row["gaps"], row["gap_packets"]
         self.duplicates, self.connections = row["duplicates"], row["connections"]
@@ -421,7 +408,6 @@ class LiveSession:
         self.fh = None
         self.last_fsync = self.last_persist = self.last_used = time.monotonic()
         self.readers = 0
-        self.deleted = row.get("deleted_at") is not None
 
     def add_reader(self, delta: int):
         with self.cond:
@@ -502,14 +488,6 @@ class LiveSession:
             self.hub.persist(self)
         return keep, skip, limit_hit
 
-    def set_call(self, meta_json: str) -> bool:
-        """Attach call metadata; the first value wins (like uploads)."""
-        with self.cond:
-            if self.call_meta:
-                return False
-            self.call_meta = meta_json
-            return True
-
     def sync(self):
         self.last_fsync = time.monotonic()
         fh = self.fh
@@ -549,7 +527,7 @@ class LiveSession:
                 "end_reason": self.end_reason, "ended_at": self.ended_at, "sample_rate": self.sample_rate,
                 "channels": self.channels, "frame_ms": self.frame_ms, "packet_bytes": self.packet_bytes,
                 "card_filename": self.card_filename, "recording_name": self.recording_name,
-                "call_meta": self.call_meta, "published_at": self.published_at, "packets": self.count, "next_seq": self.next_seq,
+                "packets": self.count, "next_seq": self.next_seq,
                 "gaps": self.gaps, "gap_packets": self.gap_packets, "duplicates": self.duplicates,
                 "connections": self.connections, "file_state": self.file_state,
                 "file_size": self.file_size, "file_sha256": self.file_sha256,
@@ -572,7 +550,7 @@ def session_json(row: dict) -> dict:
         "audio": {"codec": "opus", "sample_rate": row["sample_rate"], "channels": row["channels"],
                   "frame_ms": row["frame_ms"], "packet_bytes": row["packet_bytes"]},
         "card_filename": row["card_filename"],
-        "recording": {"name": row["recording_name"], "published": row["published_at"] is not None},
+        "recording_name": row["recording_name"],
         "packets": row["packets"],
         "next_seq": row["next_seq"],
         "duration_sec": round(row["next_seq"] * frame, 3),
@@ -605,7 +583,6 @@ class LiveHub:
         self.fcv = threading.Condition()
         self.fbusy = None
         self.threads = []
-        self.retries = {}
         self.last_purge = time.monotonic()
 
     def start(self):
@@ -644,10 +621,6 @@ class LiveHub:
             self.persist(s)
             if s.status == "ended" and s.file_state in ("none", "pending"):
                 self._close_and_queue(s)
-            elif s.file_state == "ready" and s.published_at is None:
-                with self.fcv:
-                    self.fq.append(s.id)
-                    self.fcv.notify_all()
 
     def _load(self, row) -> LiveSession:
         with self.mu:
@@ -679,7 +652,7 @@ class LiveHub:
             self.cat.live_update(
                 s.id, status=snap["status"], end_reason=snap["end_reason"], ended_at=snap["ended_at"],
                 card_filename=snap["card_filename"], recording_name=snap["recording_name"],
-                call_meta=snap["call_meta"], published_at=snap["published_at"], packets=snap["packets"], next_seq=snap["next_seq"],
+                packets=snap["packets"], next_seq=snap["next_seq"],
                 gaps=snap["gaps"], gap_packets=snap["gap_packets"], duplicates=snap["duplicates"],
                 connections=snap["connections"], file_state=snap["file_state"],
                 file_size=snap["file_size"], file_sha256=snap["file_sha256"],
@@ -710,8 +683,7 @@ class LiveHub:
         card = msg.get("card_filename")
         if card is not None and (not isinstance(card, str) or not CARD_NAME_RE.match(card)):
             raise LiveError("bad_start", "card_filename must look like YYYYMMDD_HHMMSS.asr")
-        call = check_call(msg["call"]) if msg.get("call") is not None else None
-        base = recording_base(msg.get("recording_name"), started)
+        label = recording_label(msg.get("recording_name"), started)
 
         with self.mu:
             row = self.cat.live_get(sid)
@@ -719,13 +691,10 @@ class LiveHub:
             if not resumed:
                 if self.ingest >= L.max_ingest:
                     raise LiveError("busy", "too many live sessions")
-                row = self.cat.live_create(sid, serial, started, 16000, 2, 20, PACKET_BYTES, card,
-                                           self._reserve_name(base), call)
+                row = self.cat.live_create(sid, serial, started, 16000, 2, 20, PACKET_BYTES, card, label)
             s = self._load(row)
             with s.cond:
                 if resumed:
-                    if s.deleted:
-                        raise LiveError("session_gone", "this session was deleted")
                     if s.status == "ended":
                         raise LiveError("session_ended", "this session has ended")
                     if s.closed:
@@ -738,10 +707,8 @@ class LiveHub:
                 s.writer, s.status = ws, "live"
                 s.disconnected_at, s.end_reason = None, None
                 s.connections = s.connections + 1 if resumed else 1
-                if card and not s.card_filename:
+                if card:
                     s.card_filename = card
-                if call and not s.call_meta:
-                    s.call_meta = call
                 s.last_used = time.monotonic()
             if old is None:
                 self.ingest += 1
@@ -756,26 +723,6 @@ class LiveHub:
             raise LiveError("server_error", f"cannot open the spool: {e.strerror}") from None
         self.persist(s)
         return s, resumed
-
-    def _reserve_name(self, base: str) -> str:
-        """First free `<base>-live[N].asr`: unused by other live sessions, stored files and recordings.
-        The `-live` marker keeps these apart from a card upload made in the same second."""
-        for i in range(1, 1000):
-            name = f"{base}-live{'' if i == 1 else i}.asr"
-            if self.cat.live_get_by_name(name) is None and not HOOKS.name_taken(name):
-                return name
-        raise LiveError("busy", "no free recording name")
-
-    def rename_recording(self, s: LiveSession) -> str:
-        """Give a session whose name got taken meanwhile the next free one."""
-        with self.mu:
-            with s.cond:
-                base = s.recording_name.split("-live")[0]
-            name = self._reserve_name(base)
-            with s.cond:
-                s.recording_name = name
-        self.persist(s)
-        return name
 
     def release(self, s: LiveSession, ws, ended: bool, reason: str):
         """The ingest connection is gone. ended: the phone sent `end` (final); else interrupted."""
@@ -838,7 +785,6 @@ class LiveHub:
                         with self.mu:
                             if s.readers == 0 and s.writer is None:
                                 self.sessions.pop(s.id, None)
-                self._requeue_due_retries(now)
                 if L.retention_days and time.monotonic() - self.last_purge >= L.purge_interval:
                     self.purge_expired()
             except Exception:
@@ -875,32 +821,30 @@ class LiveHub:
         return True
 
     def finalize(self, s: LiveSession):
-        """Build audio.ogg and recording.asr from the spool (lost packets concealed), then publish the
-        recording once. A closed session never reopens, so this runs once per session."""
+        """Build audio.ogg from the spool, lost packets replaced by silence. A closed session never
+        reopens, so this runs once per session."""
         with s.cond:
             if not s.closed or s.writer is not None:
                 return
             total, built = s.count, s.file_state == "ready"
         if not built:
             out = os.path.join(s.dir, AUDIO)
-            tmp, asr_tmp = out + ".part", os.path.join(s.dir, ASR_FILE + ".part")
+            tmp = out + ".part"
             try:
                 if total == 0:
                     result = {"file_state": "empty"}
                 else:
-                    size, sha, stats = self._write_audio(s, total, tmp, asr_tmp)
-                    os.replace(asr_tmp, os.path.join(s.dir, ASR_FILE))
+                    size, sha, stats = self._write_audio(s, total, tmp)
                     os.replace(tmp, out)
                     OGG.fsync_dir(s.dir)
                     result = {"file_state": "ready", "file_size": size, "file_sha256": sha, **stats}
             except Exception as e:
                 log.exception("building audio for live session %s failed", s.id)
                 result = {"file_state": "failed", "file_error": f"{type(e).__name__}: {e}"}
-                for leftover in (tmp, asr_tmp):
-                    try:
-                        os.unlink(leftover)
-                    except OSError:
-                        pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             with s.cond:
                 s.file_state = result["file_state"]
                 s.file_size = result.get("file_size")
@@ -911,54 +855,6 @@ class LiveHub:
                     s.gaps, s.gap_packets = result["gaps"], result["gap_packets"]
                 s.cond.notify_all()
             self.persist(s)
-        if s.file_state == "ready" and s.published_at is None and HOOKS is not None:
-            try:
-                done = HOOKS.publish(s)
-            except Exception:
-                log.exception("publishing live session %s failed", s.id)
-                self._schedule_retry(s.id)
-                return
-            self.retries.pop(s.id, None)
-            if done:
-                self.persist(s)
-                try:
-                    os.unlink(os.path.join(s.dir, ASR_FILE))
-                except OSError:
-                    pass
-
-    def _schedule_retry(self, sid: str):
-        attempt = self.retries.get(sid, (0, 0))[0] + 1
-        if attempt > L.publish_retries:
-            log.error("giving up publishing live session %s until the next restart", sid)
-            self.retries.pop(sid, None)
-            return
-        delay = min(L.publish_retry_max, L.publish_retry_base * 2 ** (attempt - 1))
-        self.retries[sid] = (attempt, time.monotonic() + delay)
-
-    def _requeue_due_retries(self, now):
-        due = [sid for sid, (_, at) in list(self.retries.items()) if at <= now]
-        for sid in due:
-            self.retries[sid] = (self.retries[sid][0], float("inf"))
-            with self.fcv:
-                if sid not in self.fq and self.fbusy != sid:
-                    self.fq.append(sid)
-                self.fcv.notify_all()
-
-    def discard(self, sid: str):
-        """The recording made from this session was deleted by the phone: drop the spool, the saved
-        Ogg and any open streams' source; the live endpoints answer 410 from now on."""
-        s = self.get(sid)
-        if s is None:
-            return
-        with s.cond:
-            s.deleted, s.closed = True, True
-            s.file_state, s.file_size, s.file_sha256 = "expired", None, None
-            s.cond.notify_all()
-        s.close_file()
-        self.cat.live_mark_deleted(sid)
-        self.persist(s)
-        shutil.rmtree(s.dir, ignore_errors=True)
-
     def purge_expired(self):
         """Delete the spool of sessions published (or finalized without audio) more than retention_days ago.
         The metadata row stays; its file state becomes `expired`."""
@@ -983,11 +879,11 @@ class LiveHub:
             n += 1
         return n
 
-    def _write_audio(self, s, total, tmp, asr_tmp):
+    def _write_audio(self, s, total, tmp):
         muxer = OggOpusStream(s.channels, s.sample_rate)
         h = hashlib.sha256()
         size = gaps = lost = nxt = 0
-        with open(s.path, "rb") as src, open(tmp, "wb") as dst, open(asr_tmp, "wb") as asr:
+        with open(s.path, "rb") as src, open(tmp, "wb") as dst:
             def put(b):
                 nonlocal size
                 dst.write(b)
@@ -1012,14 +908,12 @@ class LiveHub:
                 packets, fnxt, ftoc = fill_lost(good, fnxt, ftoc)
                 last = pos >= total
                 if packets:
-                    asr.write(b"".join(packets))
                     put(muxer.pages(packets, eos=last))
                     wrote_eos = wrote_eos or last
             if not wrote_eos:
                 put(muxer.eos_page())
-            for f in (dst, asr):
-                f.flush()
-                os.fsync(f.fileno())
+            dst.flush()
+            os.fsync(dst.fileno())
         return size, h.hexdigest(), {"gaps": gaps, "gap_packets": lost}
 
     def acquire(self, table, key, per_key, total):
@@ -1057,6 +951,18 @@ def _json_msg(data: bytes):
     return msg
 
 
+def _set_card(s: LiveSession, ws, m: dict) -> None:
+    """Apply `card_filename` from a meta or end message: the card's file name for this recording."""
+    card = m.get("card_filename")
+    if card is not None and (not isinstance(card, str) or not CARD_NAME_RE.match(card)):
+        raise LiveError("bad_meta", "card_filename must look like YYYYMMDD_HHMMSS.asr")
+    with s.cond:
+        if s.writer is not ws:
+            raise LiveError("superseded", "a newer connection owns this session")
+        if card:
+            s.card_filename = card
+
+
 def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
     """Serve one phone connection until it ends or drops. Never raises."""
     s = None
@@ -1074,7 +980,7 @@ def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
         with s.cond:
             ready_seq = s.next_seq
         ws.send_json({"type": "ready", "session_id": s.id, "resumed": resumed, "next_seq": ready_seq,
-                      "recording_name": s.recording_name,
+                      "recording_name": s.recording_name, "card_filename": s.card_filename,
                       "limits": {"max_session_sec": L.max_session_sec,
                                  "max_frame_packets": L.max_frame_packets}})
         t_conn = last_rx = time.monotonic()
@@ -1110,23 +1016,14 @@ def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
             m = _json_msg(data)
             t = m["type"]
             if t == "end":
-                if m.get("call") is not None:
-                    s.set_call(check_call(m["call"]))
+                _set_card(s, ws, m)
+                hub.persist(s)
                 r = m.get("reason", "ended")
                 ended = True
                 reason = r[:64] if isinstance(r, str) and r else "ended"
                 break
             if t == "meta":
-                card = m.get("card_filename")
-                if card is not None and (not isinstance(card, str) or not CARD_NAME_RE.match(card)):
-                    raise LiveError("bad_meta", "card_filename must look like YYYYMMDD_HHMMSS.asr")
-                with s.cond:
-                    if s.writer is not ws:
-                        raise LiveError("superseded", "a newer connection owns this session")
-                    if card:
-                        s.card_filename = card
-                if m.get("call") is not None:
-                    s.set_call(check_call(m["call"]))
+                _set_card(s, ws, m)
                 hub.persist(s)
                 continue
             if t == "start":

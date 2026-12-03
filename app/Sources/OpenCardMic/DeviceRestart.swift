@@ -99,8 +99,8 @@ struct DeviceRestarter {
     }
 }
 
-/// `0E` (read only) reports the card's record mode: `0e <mode>`. A card left in stream mode (10) writes no files, so it is
-/// put back to local (`0D 01`). Mode 11 (realtime) is reset too while live audio is unavailable.
+/// `0E` (read only) reports the card's record mode: `0e <mode> ...`. A card left in mode 10 writes no files, so it is put
+/// back to local (`0D 01`). Mode 11 (realtime) is the live-audio mode and is left to the toggle.
 enum RecordModeRecovery {
     static let opQuery: UInt8 = 0x0E
 
@@ -109,11 +109,7 @@ enum RecordModeRecovery {
         return m
     }
 
-    static func needsReset(mode: UInt8?, liveAvailable: Bool = LiveAudio.available) -> Bool {
-        guard let m = mode else { return false }
-        if m == LiveAudio.forbiddenMode { return true }
-        return m == LiveAudio.modeStream && !liveAvailable
-    }
+    static func needsReset(mode: UInt8?) -> Bool { return mode == LiveAudio.forbiddenMode }
 }
 
 enum RestartPhase: Equatable {

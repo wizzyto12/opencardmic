@@ -67,9 +67,6 @@ CREATE TABLE IF NOT EXISTS live_sessions (
   packet_bytes INTEGER NOT NULL,
   card_filename TEXT,
   recording_name TEXT,
-  call_meta TEXT,
-  published_at TEXT,
-  deleted_at TEXT,
   packets INTEGER NOT NULL DEFAULT 0,
   next_seq INTEGER NOT NULL DEFAULT 0,
   gaps INTEGER NOT NULL DEFAULT 0,
@@ -82,7 +79,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
   file_error TEXT,
   finalized_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS live_sessions_name ON live_sessions(recording_name);
+CREATE INDEX IF NOT EXISTS live_sessions_card ON live_sessions(card_filename);
 CREATE TABLE IF NOT EXISTS acks (
   consumer_id TEXT NOT NULL,
   recording_id TEXT NOT NULL,
@@ -139,13 +136,7 @@ class Catalog:
         for col in ("call_meta", "deleted_at"):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE recordings ADD COLUMN {col} TEXT")
-        for col, kind in (("source", "TEXT"), ("live_session_id", "TEXT"), ("gap_count", "INTEGER"),
-                          ("gap_ms", "INTEGER"), ("interrupted", "INTEGER")):
-            if col not in cols:
-                self._db.execute(f"ALTER TABLE recordings ADD COLUMN {col} {kind}")
-        lcols = [r[1] for r in self._db.execute("PRAGMA table_info(live_sessions)").fetchall()]
-        if "deleted_at" not in lcols:
-            self._db.execute("ALTER TABLE live_sessions ADD COLUMN deleted_at TEXT")
+        self._db.execute("DROP INDEX IF EXISTS live_sessions_name")
         ccols = [r[1] for r in self._db.execute("PRAGMA table_info(consumers)").fetchall()]
         if "scopes" not in ccols:  # NULL = the default recordings scopes
             self._db.execute("ALTER TABLE consumers ADD COLUMN scopes TEXT")
@@ -230,13 +221,6 @@ class Catalog:
                 (seq, utcnow(), ogg_size, ogg_sha256, name))
         self.notify()
         return seq
-
-    def set_live_meta(self, name: str, session_id: str, gap_count: int, gap_ms: int,
-                      interrupted: bool) -> None:
-        """Mark a recording as a published live session (source "live") with its gap statistics."""
-        with self._tx() as db:
-            db.execute("UPDATE recordings SET source='live', live_session_id=?, gap_count=?, gap_ms=?, "
-                       "interrupted=? WHERE name=?", (session_id, gap_count, gap_ms, int(interrupted), name))
 
     def mark_failed(self, name: str, error: str) -> None:
         with self._tx() as db:
@@ -384,21 +368,20 @@ class Catalog:
 
     # ----------------------------------------------------------------- live sessions
     LIVE_COLS = ("device_serial", "started_at", "updated_at", "status", "end_reason", "ended_at",
-                 "card_filename", "recording_name", "call_meta", "published_at", "packets", "next_seq",
-                 "gaps", "gap_packets", "duplicates", "connections", "file_state", "file_size", "file_sha256", "file_error", "finalized_at",
-                 "deleted_at")
+                 "card_filename", "recording_name", "packets", "next_seq",
+                 "gaps", "gap_packets", "duplicates", "connections", "file_state", "file_size", "file_sha256",
+                 "file_error", "finalized_at")
 
     def live_create(self, sid: str, serial: str, started_at: str, sample_rate: int, channels: int,
-                    frame_ms: int, packet_bytes: int, card_filename=None, recording_name=None,
-                    call_meta=None) -> dict:
+                    frame_ms: int, packet_bytes: int, card_filename=None, recording_name=None) -> dict:
         now = utcnow()
         with self._tx() as db:
             db.execute(
                 "INSERT INTO live_sessions (id,device_serial,started_at,created_at,updated_at,status,"
-                "sample_rate,channels,frame_ms,packet_bytes,card_filename,recording_name,call_meta,"
-                "connections) VALUES (?,?,?,?,?,'live',?,?,?,?,?,?,?,1)",
+                "sample_rate,channels,frame_ms,packet_bytes,card_filename,recording_name,"
+                "connections) VALUES (?,?,?,?,?,'live',?,?,?,?,?,?,1)",
                 (sid, serial, started_at, now, now, sample_rate, channels, frame_ms, packet_bytes,
-                 card_filename, recording_name, call_meta))
+                 card_filename, recording_name))
         with self.live_cond:
             self.live_cond.notify_all()
         return self.live_get(sid)
@@ -416,37 +399,29 @@ class Catalog:
         r = self._q("SELECT * FROM live_sessions WHERE id=?", (sid,))
         return r[0] if r else None
 
-    def live_get_by_name(self, name: str):
-        r = self._q("SELECT * FROM live_sessions WHERE recording_name=?", (name,))
-        return r[0] if r else None
-
-    def live_mark_deleted(self, sid: str) -> None:
-        with self._tx() as db:
-            db.execute("UPDATE live_sessions SET deleted_at=COALESCE(deleted_at, ?), file_state='expired', "
-                       "file_size=NULL, file_sha256=NULL WHERE id=?", (utcnow(), sid))
-
     def live_expired(self, cutoff: str) -> list:
-        """Closed sessions whose publication (or finalization, when nothing was published) is older than
-        the cutoff and whose spool has not been removed yet."""
-        return self._q("SELECT * FROM live_sessions WHERE deleted_at IS NULL "
-                       "AND file_state IN ('ready','empty','failed') "
-                       "AND COALESCE(published_at, finalized_at) < ? ORDER BY n", (cutoff,))
+        """Closed sessions finalized before the cutoff whose spool has not been removed yet."""
+        return self._q("SELECT * FROM live_sessions WHERE file_state IN ('ready','empty','failed') "
+                       "AND finalized_at < ? ORDER BY n", (cutoff,))
 
     def live_head(self) -> int:
         return self._q("SELECT COALESCE(MAX(n), 0) AS m FROM live_sessions")[0]["m"]
 
-    def live_list(self, after_n: int, limit: int, status=None) -> list:
+    def live_list(self, after_n: int, limit: int, status=None, card_filename=None) -> list:
+        where, args = ["n > ?"], [after_n]
         if status:
-            return self._q("SELECT * FROM live_sessions WHERE n > ? AND status=? AND deleted_at IS NULL "
-                           "ORDER BY n LIMIT ?", (after_n, status, limit))
-        return self._q("SELECT * FROM live_sessions WHERE n > ? AND deleted_at IS NULL "
-                       "ORDER BY n LIMIT ?", (after_n, limit))
+            where.append("status=?")
+            args.append(status)
+        if card_filename:
+            where.append("card_filename=?")
+            args.append(card_filename)
+        return self._q(f"SELECT * FROM live_sessions WHERE {' AND '.join(where)} ORDER BY n LIMIT ?",
+                       (*args, limit))
 
     def live_open(self) -> list:
-        """Sessions that still need work after a restart: not closed for good, or file not final."""
+        """Sessions that still need work after a restart: still live, or the file is not final."""
         return self._q("SELECT * FROM live_sessions WHERE status='live' "
-                       "OR file_state IN ('none','pending') "
-                       "OR (file_state='ready' AND published_at IS NULL) ORDER BY n")
+                       "OR file_state IN ('none','pending') ORDER BY n")
 
     def live_parse_cursor(self, cursor: str) -> int:
         try:

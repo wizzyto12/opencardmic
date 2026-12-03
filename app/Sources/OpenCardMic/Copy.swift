@@ -53,10 +53,15 @@ enum Copy {
         static let tryAgain = "Try again"
     }
 
+    enum Charge {
+        static let charging = "Charging"
+        static let onUSB = "On USB"
+        static let chargingOnUSB = "Charging · On USB"
+    }
+
     enum Live {
         static let toggle = "Live audio"
-        static let footer = "Coming soon."
-        static let footerWhenAvailable = "Streams recordings to your server while they record. The device then keeps no copy. Without internet the live audio is lost."
+        static let footer = "Streams recordings live to your server while they record. The device still keeps the full recording."
     }
 
     enum LowBattery {

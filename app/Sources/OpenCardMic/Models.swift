@@ -18,6 +18,9 @@ struct StorageSnapshot: Codable, Equatable {
 struct CardMeta: Codable, Equatable {
     var battery: Int?
     var charging: Bool?
+    /// The USB flag of the last 24 read, and when that read was.
+    var usb: Bool?
+    var batteryAt: Date?
     var firmware: String?
     var lastSeen: Date?
     var storage: StorageSnapshot?
