@@ -1,13 +1,22 @@
 import Foundation
 
+/// Decides whether the next batch may still go out: not cancelled, still opted in (or an explicit "Send now"), and the
+/// server is still the one the run started with.
+enum ShipGate {
+    static func mayContinue(cancelled: Bool, force: Bool, enabled: Bool, captured: ServerConfig, current: ServerConfig?) -> Bool {
+        return !cancelled && (force || enabled) && current == captured
+    }
+}
+
 /// Sends the new diagnostic log lines to the user's own server, only while "Share diagnostic logs" is on (or for a
-/// one-off "Send now"). Incremental per launch, gzip, bounded batches, retried later on failure.
+/// one-off "Send now"). Incremental, bounded batches, retried later on failure. Turning it off or removing/replacing
+/// the server cancels every running upload.
 @MainActor
 final class LogShipper {
     var config: () -> ServerConfig? = { nil }
     var entries: () -> [LogEntry] = { [] }
-    var serials: () -> [String] = { [] }
     var onLog: (String) -> Void = { _ in }
+    var send: (_ text: String, _ cfg: ServerConfig) async throws -> Void = { _, _ in }
 
     private(set) var enabled = false
     private var lastID = 0
@@ -15,50 +24,51 @@ final class LogShipper {
     private var lastFailed = false
     private var inFlight = false
     private var loop: Task<Void, Never>?
-
-    private static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 30
-        c.waitsForConnectivity = false
-        return URLSession(configuration: c)
-    }()
-    private static let originGuard = OriginGuard()
-
-    private var installID: String {
-        let d = UserDefaults.standard
-        if let id = d.string(forKey: LogShipping.installKey) { return id }
-        let id = UUID().uuidString
-        d.set(id, forKey: LogShipping.installKey)
-        return id
-    }
-
-    private var appVersion: String {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info?["CFBundleVersion"] as? String ?? "?"
-        return "\(short) (\(build))"
-    }
+    private var autoTasks: [UUID: Task<Void, Never>] = [:]
+    private var generation = 0
 
     func setEnabled(_ value: Bool) {
         enabled = value
-        loop?.cancel()
-        loop = nil
+        cancelRunning()
         guard value else { return }
+        let gen = generation
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.ship(force: false)
                 try? await Task.sleep(nanoseconds: UInt64(LogShipping.interval * 1_000_000_000))
+                if self?.generation != gen { return }
             }
         }
     }
 
+    /// The server was removed or replaced: nothing already running may continue to the old one.
+    func serverChanged() {
+        let wasEnabled = enabled
+        cancelRunning()
+        if wasEnabled { setEnabled(true) }
+    }
+
+    private func cancelRunning() {
+        generation += 1
+        loop?.cancel()
+        loop = nil
+        for t in autoTasks.values { t.cancel() }
+        autoTasks = [:]
+    }
+
+    var runningTaskCount: Int { return autoTasks.count + (loop == nil ? 0 : 1) }
+
     /// After a sync or a call recording; the usual spacing rules still apply.
     func requestShip() {
         guard enabled else { return }
-        Task { [weak self] in await self?.ship(force: false) }
+        let id = UUID()
+        autoTasks[id] = Task { [weak self] in
+            await self?.ship(force: false)
+            self?.autoTasks[id] = nil
+        }
     }
 
-    /// "Send now": ignores the setting and the spacing. Returns a short result for the caller to log.
+    /// "Send now": ignores the setting and the spacing.
     @discardableResult
     func sendNow() async -> String {
         return await ship(force: true)
@@ -76,41 +86,32 @@ final class LogShipper {
         defer { inFlight = false }
         var sentLines = 0
         for _ in 0..<4 {
+            guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config()) else {
+                return "Stopped"
+            }
             guard let batch = LogShipping.nextBatch(entries: entries(), after: lastID) else { break }
             let text = LogShipping.redacted(batch.text, secrets: [cfg.token])
             do {
-                try await upload(text: text, cfg: cfg)
+                try await send(text, cfg)
+                guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config()) else {
+                    return "Stopped"
+                }
                 lastID = batch.lastID
                 sentLines += batch.lines
                 if lastFailed { onLog("\(LogShipping.uploadLinePrefix): sending again") }
                 lastFailed = false
             } catch {
-                if !lastFailed || force { onLog("\(LogShipping.uploadLinePrefix) failed: \(shortReason(error))") }
+                if Task.isCancelled { return "Stopped" }
+                if !lastFailed || force { onLog("\(LogShipping.uploadLinePrefix) failed: \(Self.shortReason(error))") }
                 lastFailed = true
-                return "Couldn't send: \(shortReason(error))"
+                return "Couldn't send: \(Self.shortReason(error))"
             }
         }
         if force { onLog("\(LogShipping.uploadLinePrefix): sent \(sentLines) line(s)") }
         return sentLines == 0 ? "Nothing new to send" : "Sent \(sentLines) line(s)"
     }
 
-    private func upload(text: String, cfg: ServerConfig) async throws {
-        guard let url = ServerEndpoint.url(base: cfg.url, segments: ["v1", "phone", "logs"]) else {
-            throw SyncFailure("Invalid server address")
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 30
-        for (k, v) in LogShipping.headers(install: installID, appVersion: appVersion, serials: serials(), token: cfg.token) {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        let body = Gzip.compress(text)
-        let (_, resp) = try await LogShipper.session.upload(for: req, from: body, delegate: LogShipper.originGuard)
-        guard let http = resp as? HTTPURLResponse else { throw SyncFailure("No HTTP response") }
-        guard http.statusCode == 200 else { throw SyncFailure("Server answered \(http.statusCode)") }
-    }
-
-    private func shortReason(_ error: Error) -> String {
+    private static func shortReason(_ error: Error) -> String {
         return (error as? SyncFailure)?.message ?? (error as NSError).localizedDescription
     }
 }

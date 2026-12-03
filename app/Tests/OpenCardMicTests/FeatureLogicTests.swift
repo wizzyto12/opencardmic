@@ -1957,3 +1957,126 @@ final class LogShippingTests: XCTestCase {
         #endif
     }
 }
+
+@MainActor
+final class LogShipperSafetyTests: XCTestCase {
+    private let cfgA = ServerConfig(url: "https://a.example", token: "token-a-123456", name: "A")
+    private let cfgB = ServerConfig(url: "https://b.example", token: "token-b-123456", name: "B")
+
+    private func makeShipper(config: @escaping () -> ServerConfig?, lines: @escaping () -> [LogEntry],
+                             sent: @escaping (String, ServerConfig) -> Void,
+                             beforeSend: @escaping () -> Void = {}) -> LogShipper {
+        let s = LogShipper()
+        s.config = config
+        s.entries = lines
+        s.send = { text, cfg in
+            beforeSend()
+            sent(text, cfg)
+        }
+        return s
+    }
+
+    func testTheGate() {
+        XCTAssertTrue(ShipGate.mayContinue(cancelled: false, force: false, enabled: true, captured: cfgA, current: cfgA))
+        XCTAssertFalse(ShipGate.mayContinue(cancelled: true, force: false, enabled: true, captured: cfgA, current: cfgA))
+        XCTAssertFalse(ShipGate.mayContinue(cancelled: false, force: false, enabled: false, captured: cfgA, current: cfgA), "opted out")
+        XCTAssertTrue(ShipGate.mayContinue(cancelled: false, force: true, enabled: false, captured: cfgA, current: cfgA), "Send now")
+        XCTAssertFalse(ShipGate.mayContinue(cancelled: false, force: true, enabled: true, captured: cfgA, current: cfgB), "server replaced")
+        XCTAssertFalse(ShipGate.mayContinue(cancelled: false, force: true, enabled: true, captured: cfgA, current: nil), "server removed")
+    }
+
+    func testDisablingBetweenBatchesStopsTheSecondBatch() async {
+        var entries = (1...3).map { LogEntry(id: $0, text: "10:00:0\($0) " + String(repeating: "x", count: 2000)) }
+        var sentTexts: [String] = []
+        var shipper: LogShipper!
+        shipper = makeShipper(config: { self.cfgA }, lines: { entries }, sent: { t, _ in
+            sentTexts.append(t)
+            shipper.setEnabled(false)
+            entries.append(LogEntry(id: 99, text: "10:00:09 new line after opting out"))
+        })
+        shipper.setEnabled(true)
+        _ = await shipper.ship(force: false)
+        XCTAssertEqual(sentTexts.count, 1, "nothing is sent after the opt-out")
+        XCTAssertFalse(sentTexts.joined().contains("after opting out"))
+        let again = await shipper.ship(force: false)
+        XCTAssertEqual(sentTexts.count, 1)
+        XCTAssertEqual(again, "Waiting")
+        shipper.setEnabled(false)
+    }
+
+    func testRemovingOrReplacingTheServerStopsUploadsToTheOldOne() async {
+        var current: ServerConfig? = cfgA
+        var entries = [LogEntry(id: 1, text: "10:00:01 first")]
+        var targets: [String] = []
+        var shipper: LogShipper!
+        shipper = makeShipper(config: { current }, lines: { entries }, sent: { _, cfg in
+            targets.append(cfg.url)
+            current = nil
+            shipper.serverChanged()
+            entries.append(LogEntry(id: 2, text: "10:00:02 second"))
+        })
+        shipper.setEnabled(true)
+        _ = await shipper.sendNow()
+        XCTAssertEqual(targets, ["https://a.example"])
+        current = cfgB
+        _ = await shipper.sendNow()
+        XCTAssertEqual(targets, ["https://a.example", "https://b.example"], "the new server gets only what it is configured for")
+        shipper.setEnabled(false)
+    }
+
+    func testDisablingCancelsTheRunningAutomaticTasks() async {
+        let shipper = makeShipper(config: { self.cfgA }, lines: { [] }, sent: { _, _ in })
+        shipper.setEnabled(true)
+        shipper.requestShip()
+        shipper.requestShip()
+        XCTAssertGreaterThanOrEqual(shipper.runningTaskCount, 1)
+        shipper.setEnabled(false)
+        XCTAssertEqual(shipper.runningTaskCount, 0)
+        shipper.requestShip()
+        XCTAssertEqual(shipper.runningTaskCount, 0, "off means no automatic upload task at all")
+    }
+
+    func testSendNowStillWorksWhenSharingIsOff() async {
+        var sent = 0
+        let shipper = makeShipper(config: { self.cfgA }, lines: { [LogEntry(id: 1, text: "10:00:01 a")] }, sent: { _, _ in sent += 1 })
+        let result = await shipper.sendNow()
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(result, "Sent 1 line(s)")
+    }
+}
+
+final class RedactionGapTests: XCTestCase {
+    override func setUp() { LogRedactor.secrets = [] }
+    override func tearDown() { LogRedactor.secrets = [] }
+
+    func testAuthorizationValuesAreScrubbedWholeIncludingBasic() {
+        for line in ["Authorization: Basic dXNlcjpwYXNzd29yZA==", "authorization=Basic Zm9vOmJhcg==", "Authorization: Bearer abc.def.ghi",
+                     "Authorization: Digest username=\"x\", response=\"deadbeefcafe\"", "{\"Authorization\":\"Basic QUJDREVGRw==\"}"] {
+            let out = LogRedactor.redact(line)
+            for leak in ["dXNlcjpwYXNzd29yZA", "Zm9vOmJhcg", "abc.def.ghi", "deadbeefcafe", "QUJDREVGRw"] {
+                XCTAssertFalse(out.contains(leak), "\(leak) in \(out)")
+            }
+        }
+    }
+
+    func testPercentEncodedNamesValuesAndSetupUrisAreCaught() {
+        for line in ["GET /x?%74oken=SECRETVALUE123", "setup ocm%3A%2F%2Fhost%3Ftoken%3DSECRETVALUE123%26name%3Dx",
+                     "body {\"token\":\"%41BCDEFGH%42SECRET123\"}", "url https://h/?key%3DSECRETVALUE123"] {
+            let out = LogRedactor.redact(line)
+            XCTAssertFalse(out.contains("SECRETVALUE123") || out.contains("BCDEFGH"), out)
+        }
+        XCTAssertEqual(LogRedactor.redact("plain 100% sure, 50%25 done"), "plain 100% sure, 50%25 done", "ordinary percent text stays")
+    }
+
+    func testKnownSecretIsReplacedBeforeTruncationInEverySpelling() {
+        let token = "tok-ABCDEFGH-12345678-xyz"
+        LogRedactor.secrets = [token]
+        var buffer = LogBuffer(maxEntries: 10, maxLineBytes: 40, maxTotalBytes: 4096)
+        let line = String(repeating: "p", count: 20) + " value " + token + " tail"
+        let entry = buffer.append(line)
+        XCTAssertFalse(entry.text.contains("tok-ABCDEFGH"), "a fragment cut at the line limit must not survive: \(entry.text)")
+        XCTAssertFalse(entry.text.contains("tok-A"))
+        XCTAssertFalse(LogRedactor.redact("x " + (token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")).contains("ABCDEFGH"))
+        XCTAssertFalse(LogShipping.redacted("some \(token)", secrets: [token]).contains("ABCDEFGH"))
+    }
+}

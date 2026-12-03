@@ -6,6 +6,7 @@ import os
 import plistlib
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime, timezone
@@ -264,3 +265,163 @@ class LogHardening(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewRegressions(Base):
+    """Findings of the independent review: each has a test."""
+
+    def setUp(self):
+        super().setUp()
+        phonelogs._hits.clear()
+        self.secret = sidestore.get_secret(self.dir)
+
+    def post(self, body, install="0A1B2C3D-4E5F-6789-ABCD-EF0123456789", extra=None, token=UPLOAD_TOKEN):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"Content-Length": str(len(body)), "Content-Encoding": "gzip", "X-OCM-Install": install,
+             "Authorization": "Bearer " + token}
+        h.update(extra or {})
+        c.request("POST", "/v1/phone/logs", body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    # 2. rotating install ids cannot dodge the quotas
+    def test_receiver_wide_daily_quota_survives_rotating_install_ids(self):
+        import gzip
+        old = (phonelogs.DAY_CAP, phonelogs.GLOBAL_DAY_CAP, phonelogs.MAX_INSTALLS)
+        phonelogs.DAY_CAP, phonelogs.GLOBAL_DAY_CAP, phonelogs.MAX_INSTALLS = 4000, 6000, 10
+        self.addCleanup(lambda: setattr(phonelogs, "DAY_CAP", old[0]) or setattr(phonelogs, "GLOBAL_DAY_CAP", old[1])
+                        or setattr(phonelogs, "MAX_INSTALLS", old[2]))
+        line = ("x" * 99 + "\n") * 40
+        total = 0
+        for i in range(6):
+            s, body = self.post(gzip.compress(line.encode()), install=f"install-{i:04d}-aaaa")
+            self.assertEqual(s, 200)
+            total += json.loads(body)["stored"]
+        self.assertLessEqual(total, 6000)
+        days = sum(os.path.getsize(os.path.join(root, n)) for root, _, names in os.walk(phonelogs.root(self.dir)) for n in names)
+        self.assertLessEqual(days, 6000)
+
+    def test_total_quota_and_install_directory_cap(self):
+        old = (phonelogs.TOTAL_CAP, phonelogs.MAX_INSTALLS)
+        phonelogs.TOTAL_CAP, phonelogs.MAX_INSTALLS = 10 ** 9, 3
+        self.addCleanup(lambda: setattr(phonelogs, "TOTAL_CAP", old[0]) or setattr(phonelogs, "MAX_INSTALLS", old[1]))
+        for i in range(5):
+            phonelogs.store(self.dir, f"install-{i:04d}-aaaa", "1", [], "x\n")
+        dirs = [n for n in os.listdir(phonelogs.root(self.dir))]
+        self.assertEqual(len(dirs), 3, "no directory is created beyond the cap")
+        self.assertEqual(phonelogs.store(self.dir, "install-9999-aaaa", "1", [], "x\n"), (0, True))
+        self.assertFalse(os.path.exists(os.path.join(phonelogs.root(self.dir), "install-9999-aaaa")))
+        phonelogs.TOTAL_CAP = 100
+        self.assertEqual(phonelogs.store(self.dir, "install-0000-aaaa", "1", [], "y" * 500), (0, True))
+
+    # 3. the secret never reaches the server's own log
+    def test_shown_path_never_contains_the_secret_in_any_shape(self):
+        for p in [f"/sidestore/{self.secret}", f"/sidestore/{self.secret}/source.json", f"/SIDESTORE/{self.secret}/source.json",
+                  f"/SideStore/{self.secret}/x", f"//sidestore/{self.secret}", f"/sidestore%2F{self.secret}",
+                  f"/x/{self.secret}", f"/v1/{self.secret}/abc"]:
+            shown = server.shown_path(p)
+            self.assertNotIn(self.secret, shown, p)
+            self.assertNotIn(self.secret[:12], shown, p)
+        self.assertEqual(server.shown_path("/v1/ping"), "/v1/ping")
+        self.assertEqual(server.shown_path("/v1/recordings/abc/files/asr"), "/v1/recordings/abc/files/asr")
+
+    def test_access_log_lines_do_not_leak_the_secret(self):
+        import logging
+        records = []
+
+        class H(logging.Handler):
+            def emit(self, rec):
+                records.append(rec.getMessage())
+
+        h = H()
+        server.log.addHandler(h)
+        server.log.setLevel(logging.INFO)
+        self.addCleanup(lambda: server.log.removeHandler(h))
+        for p in [f"/sidestore/{self.secret}", f"/SIDESTORE/{self.secret}/source.json", f"/sidestore/{self.secret}/source.json"]:
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            c.request("GET", p)
+            c.getresponse().read()
+            c.close()
+        time.sleep(0.2)
+        self.assertTrue(records)
+        for r in records:
+            self.assertNotIn(self.secret, r)
+            self.assertNotIn(self.secret[:12], r)
+
+    # 4. redaction gaps (server side)
+    def test_redaction_gaps(self):
+        for line in ["Authorization: Basic dXNlcjpwYXNzd29yZA==", "authorization=Basic Zm9vOmJhcg==",
+                     "Authorization: Digest username=x, response=deadbeefcafe", '{"Authorization":"Basic QUJDREVGRw=="}']:
+            out = phonelogs.redact(line)
+            for leak in ("dXNlcjpwYXNz", "Zm9vOmJh", "deadbeefcafe", "QUJDREVG"):
+                self.assertNotIn(leak, out, line)
+        for line in ["GET /x?%74oken=SECRETVALUE123", "setup ocm%3A%2F%2Fhost%3Ftoken%3DSECRETVALUE123%26name%3Dx",
+                     'body {"token":"%41BCDEFGH%42SECRET123"}', "url https://h/?key%3DSECRETVALUE123"]:
+            out = phonelogs.redact(line)
+            self.assertNotIn("SECRETVALUE123", out, line)
+            self.assertNotIn("BCDEFGH", out, line)
+        self.assertEqual(phonelogs.redact("plain 100% sure, 50%25 done"), "plain 100% sure, 50%25 done")
+        tok = "tok-ABCDEFGH-12345678-xyz"
+        from urllib.parse import quote
+        for spelling in (tok, quote(tok, safe=""), quote(tok, safe="~")):
+            self.assertNotIn("ABCDEFGH", phonelogs.redact("v " + spelling + " end", secrets=[tok]))
+
+    # 5. hardening
+    def test_rate_limit_is_decided_before_the_body_is_read(self):
+        for _ in range(phonelogs.PER_INSTALL_PER_MINUTE):
+            self.assertTrue(phonelogs.rate_limited("flood-install-1") is False)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("POST", "/v1/phone/logs")
+        for k, v in {"Content-Length": "500000", "Content-Encoding": "gzip", "X-OCM-Install": "flood-install-1",
+                     "Authorization": "Bearer " + UPLOAD_TOKEN}.items():
+            c.putheader(k, v)
+        c.endheaders()
+        t0 = time.monotonic()
+        r = c.getresponse()
+        self.assertEqual(r.status, 429, "answered without any body being sent")
+        r.read()
+        self.assertLess(time.monotonic() - t0, 2)
+        c.close()
+
+    def test_slow_body_hits_the_absolute_deadline(self):
+        old = phonelogs.BODY_DEADLINE_S
+        phonelogs.BODY_DEADLINE_S = 0.6
+        self.addCleanup(lambda: setattr(phonelogs, "BODY_DEADLINE_S", old))
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("POST", "/v1/phone/logs")
+        for k, v in {"Content-Length": "100000", "Content-Encoding": "gzip", "X-OCM-Install": "slow-install-01",
+                     "Authorization": "Bearer " + UPLOAD_TOKEN}.items():
+            c.putheader(k, v)
+        c.endheaders()
+        for _ in range(4):
+            try:
+                c.send(b"x")
+            except OSError:
+                break
+            time.sleep(0.4)
+        r = c.getresponse()
+        self.assertEqual(r.status, 408)
+        c.close()
+
+    def test_concurrency_is_limited(self):
+        got = [phonelogs.concurrency.acquire(blocking=False) for _ in range(phonelogs.MAX_CONCURRENT)]
+        self.addCleanup(lambda: [phonelogs.concurrency.release() for g in got if g])
+        import gzip
+        s, _ = self.post(gzip.compress(b"x"))
+        self.assertEqual(s, 429)
+
+    def test_gzip_must_be_one_complete_member(self):
+        import gzip
+        good = gzip.compress(b"hello")
+        self.assertEqual(phonelogs.decompress(good), "hello")
+        for bad, status in [(good[:-6], 400), (good + gzip.compress(b"more"), 400), (good + b"junk", 400), (good[:10], 400)]:
+            with self.assertRaises(phonelogs.LogError) as e:
+                phonelogs.decompress(bad)
+            self.assertEqual(e.exception.status, status)
+        s, _ = self.post(good + gzip.compress(b"second member"))
+        self.assertEqual(s, 400)
+        phonelogs._hits.clear()
+        s, _ = self.post(good[:-4])
+        self.assertEqual(s, 400)

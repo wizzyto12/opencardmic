@@ -6,10 +6,15 @@ struct LogEntry: Identifiable, Equatable {
 }
 
 enum LogRedactor {
+    /// Exact secrets known to the app (the server token). Replaced first, before any truncation, in every spelling.
+    static var secrets: [String] = []
+
     private static let patterns: [(NSRegularExpression, String)] = {
         let specs: [(String, String)] = [
-            ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[redacted]"),
-            ("(?i)\\b(token|key|secret|password|authorization)(\\s*[=:]\\s*)[^\\s&\"']+", "$1$2[redacted]"),
+            ("(?im)(authorization\\b[^\\n]*?[:=]\\s*).*$", "$1[redacted]"),
+            ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=%-]+", "$1[redacted]"),
+            ("(?i)(basic\\s+)[A-Za-z0-9+/=_-]{6,}", "$1[redacted]"),
+            ("(?i)\\b(token|access[_-]?key|api[_-]?key|key|secret|password|passwd|pwd)(\\\"?\\s*[=:]\\s*\\\"?)[^\\s&\\\"',;}]+", "$1$2[redacted]"),
             ("(?i)(://)[^/\\s:@]+:[^/\\s@]*@", "$1[redacted]@")
         ]
         return specs.compactMap { spec in
@@ -17,13 +22,32 @@ enum LogRedactor {
         }
     }()
 
-    static func redact(_ text: String) -> String {
+    private static func apply(_ text: String) -> String {
         var out = text
         for (re, template) in patterns {
             let range = NSRange(out.startIndex..<out.endIndex, in: out)
             out = re.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: template)
         }
         return out
+    }
+
+    static func redact(_ text: String) -> String {
+        var out = text
+        for secret in secrets where secret.count >= 6 {
+            for spelling in spellings(of: secret) { out = out.replacingOccurrences(of: spelling, with: "[redacted]") }
+        }
+        out = apply(out)
+        // Percent-encoded names, values or whole setup URIs: if the decoded text would be redacted, the line is dropped.
+        if out.contains("%"), let decoded = out.removingPercentEncoding, decoded != out, apply(decoded) != decoded {
+            return "[redacted: encoded credential]"
+        }
+        return out
+    }
+
+    private static func spellings(of secret: String) -> [String] {
+        let encoded = secret.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "")) ?? secret
+        let urlEncoded = secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? secret
+        return Array(Set([secret, encoded, urlEncoded]))
     }
 }
 

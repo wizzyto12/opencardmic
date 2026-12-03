@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import zlib
+from urllib.parse import quote, unquote
 from datetime import datetime, timedelta, timezone
 
 MAX_COMPRESSED = 1024 * 1024
@@ -18,6 +19,11 @@ MAX_TEXT = 8 * 1024 * 1024
 PER_INSTALL_PER_MINUTE = 20
 GLOBAL_PER_MINUTE = 60
 DAY_CAP = 5 * 1024 * 1024
+GLOBAL_DAY_CAP = 20 * 1024 * 1024
+TOTAL_CAP = 200 * 1024 * 1024
+MAX_INSTALLS = 10
+BODY_DEADLINE_S = 20.0
+MAX_CONCURRENT = 2
 RETENTION_DAYS = 30
 
 INSTALL_RE = re.compile(r"^[0-9A-Za-z-]{8,64}$")
@@ -26,14 +32,17 @@ VERSION_RE = re.compile(r"^[0-9A-Za-z._() +-]{1,40}$")
 SERIAL_RE = re.compile(r"^[0-9A-Za-z]{4,32}$")
 
 _SECRET_PATTERNS = [
-    re.compile(r"(?i)(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?\S+"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?i)([?&](?:token|key|access_key|access-token)=)[^&\s\"']+"),
-    re.compile(r"(?i)(\"?(?:token|access_key|secret)\"?\s*[:=]\s*\"?)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?im)(authorization\b[^\n]*?[:=]\s*).*$"),
+    re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=%-]+"),
+    re.compile(r"(?i)(\bbasic\s+)[A-Za-z0-9+/=_-]{6,}"),
+    re.compile(r"(?i)\b((?:token|access[_-]?key|api[_-]?key|key|secret|password|passwd|pwd)[\"']?\s*[=:]\s*[\"']?)[^\s&\"',;}]+"),
+    re.compile(r"(?i)(://)[^/\s:@]+:[^/\s@]*@"),
 ]
+ENCODED_LINE = "<redacted: encoded credential>"
 
 
 _write_lock = threading.Lock()
+concurrency = threading.BoundedSemaphore(MAX_CONCURRENT)
 _rate_lock = threading.Lock()
 _hits = {}
 
@@ -71,14 +80,28 @@ def _is_capped(path, size):
         return f.read() == CAP_MARKER
 
 
-def redact(text, secrets=()):
-    """The server's own tokens, Authorization headers and token-bearing URLs never reach a file."""
-    for s in secrets:
-        if s and len(s) >= 6:
-            text = text.replace(s, "<redacted>")
+def _scrub(text):
     for p in _SECRET_PATTERNS:
         text = p.sub(lambda m: (m.group(1) if m.re.groups else "") + "<redacted>", text)
     return text
+
+
+def redact(text, secrets=()):
+    """Server tokens, Authorization values, token-bearing URLs and JSON credential fields never reach a file. Known
+    secrets go first in every spelling; a line that only reveals a credential once percent-decoded is dropped whole."""
+    for s in secrets:
+        if s and len(s) >= 6:
+            for spelling in {s, quote(s, safe=""), quote(s, safe="~")}:
+                text = text.replace(spelling, "<redacted>")
+    out = []
+    for line in text.split("\n"):
+        scrubbed = _scrub(line)
+        if "%" in scrubbed:
+            decoded = unquote(scrubbed)
+            if decoded != scrubbed and _scrub(decoded) != decoded:
+                scrubbed = ENCODED_LINE
+        out.append(scrubbed)
+    return "\n".join(out)
 
 
 def root(data_dir):
@@ -86,19 +109,45 @@ def root(data_dir):
 
 
 def decompress(body, limit=MAX_TEXT):
+    """One complete gzip member, at most `limit` bytes inflated (checked while inflating, so a bomb is never expanded)."""
     if len(body) > MAX_COMPRESSED:
         raise LogError(413, "body too large")
     d = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
         out = d.decompress(body, limit + 1)
-        if d.unconsumed_tail or len(out) > limit:
+        if len(out) > limit or d.unconsumed_tail:
             raise LogError(413, "log text too large")
         out += d.flush()
     except zlib.error:
         raise LogError(400, "bad gzip body")
     if len(out) > limit:
         raise LogError(413, "log text too large")
+    if not d.eof:
+        raise LogError(400, "truncated gzip body")
+    if d.unused_data:
+        raise LogError(400, "trailing data after the gzip member")
     return out.decode("utf-8", "replace")
+
+
+def _usage(data_dir, day):
+    """Receiver-wide usage read from the disk (so it survives restarts and cannot be dodged by rotating install ids)."""
+    base = root(data_dir)
+    day_bytes = total = installs = 0
+    if os.path.isdir(base):
+        for install in os.listdir(base):
+            folder = os.path.join(base, install)
+            if not os.path.isdir(folder):
+                continue
+            installs += 1
+            for name in os.listdir(folder):
+                try:
+                    size = os.path.getsize(os.path.join(folder, name))
+                except OSError:
+                    continue
+                total += size
+                if name == day + ".log":
+                    day_bytes += size
+    return {"day": day_bytes, "total": total, "installs": installs}
 
 
 def store(data_dir, install, app_version, serials, text, secrets=(), now=None):
@@ -110,7 +159,6 @@ def store(data_dir, install, app_version, serials, text, secrets=(), now=None):
     now = now or datetime.now(timezone.utc)
     day = now.strftime("%Y-%m-%d")
     folder = os.path.join(root(data_dir), install)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, day + ".log")
     lines = redact(text, secrets).replace("\r", "").split("\n")
     lines = [l for l in lines if l != ""]
@@ -118,9 +166,14 @@ def store(data_dir, install, app_version, serials, text, secrets=(), now=None):
     blob = (header + "\n" + "\n".join(lines) + "\n").encode("utf-8")
     with _write_lock:
         used = os.path.getsize(path) if os.path.exists(path) else 0
-        room = DAY_CAP - used
-        if room <= 0 or _is_capped(path, used):
+        usage = _usage(data_dir, day)
+        room = min(DAY_CAP - used, GLOBAL_DAY_CAP - usage["day"], TOTAL_CAP - usage["total"])
+        if room <= len(CAP_MARKER) or _is_capped(path, used):
             return 0, True
+        if not os.path.isdir(folder):
+            if usage["installs"] >= MAX_INSTALLS:
+                return 0, True
+            os.makedirs(folder, mode=0o700, exist_ok=True)
         capped = len(blob) > room
         if capped:
             blob = blob[:max(0, room - len(CAP_MARKER))]

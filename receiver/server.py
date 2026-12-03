@@ -1023,10 +1023,11 @@ def recorded_at_local(stem):
 
 
 def shown_path(path):
-    """A request path as it may appear in the server's own log: the SideStore secret never does."""
-    if path.startswith("/sidestore/"):
-        return "/sidestore/<secret>/" + path.rsplit("/", 1)[-1][:40]
-    return path
+    """A request path as it may appear in the server's own log. The SideStore secret never does, whatever the case or
+    shape of the path, and any long path segment (a token-like value) is hidden as well."""
+    if "sidestore" in path.lower():
+        return "/sidestore/<redacted>"
+    return "/".join("<redacted>" if len(seg) >= 32 else seg for seg in path.split("/"))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1258,7 +1259,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
         except Exception:
-            log.exception("HEAD %s failed", parts.path)
+            log.exception("HEAD %s failed", shown_path(parts.path))
             self.close_connection = True
         self._done("-", "-", t0)
 
@@ -1726,7 +1727,8 @@ class Handler(BaseHTTPRequestHandler):
         self._done(f"{len(files)} files", f"{len(missing)} missing", t0)
 
     def _post_logs(self, t0):
-        """Opt-in diagnostic logs from the phone: gzip text, phone (upload) token only, stored per install and day."""
+        """Opt-in diagnostic logs from the phone: gzip text, phone (upload) token only, stored per install and day.
+        Admission (rate limit, concurrency) is decided before any body is read."""
         if not self._require(t0, "upload"):
             return
         try:
@@ -1734,28 +1736,63 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(400, {"error": "Content-Length required"}, close=True)
             return self._done("-", "-", t0)
+        install_id = (self.headers.get("X-OCM-Install") or "").strip()
         if n < 0 or n > phonelogs_mod.MAX_COMPRESSED:
             self._send(413, {"error": "body too large"}, close=True)
             return self._done("-", "-", t0)
-        raw = self.rfile.read(n)
-        try:
-            if "gzip" not in (self.headers.get("Content-Encoding") or "").lower():
-                raise phonelogs_mod.LogError(415, "Content-Encoding: gzip required")
-            install_id = (self.headers.get("X-OCM-Install") or "").strip()
-            if not phonelogs_mod.INSTALL_RE.match(install_id):
-                raise phonelogs_mod.LogError(400, "bad install id")
-            if phonelogs_mod.rate_limited(install_id):
-                raise phonelogs_mod.LogError(429, "too many uploads")
-            text = phonelogs_mod.decompress(raw)
-            serials = [x.strip() for x in (self.headers.get("X-OCM-Serials") or "").split(",") if x.strip()]
-            stored, capped = phonelogs_mod.store(Config.dir, (self.headers.get("X-OCM-Install") or "").strip(),
-                                                 (self.headers.get("X-OCM-App-Version") or "").strip(),
-                                                 serials, text, secrets=[Config.token])
-        except phonelogs_mod.LogError as e:
-            self._send(e.status, {"error": str(e)}, close=True)
+        if not phonelogs_mod.INSTALL_RE.match(install_id):
+            self._send(400, {"error": "bad install id"}, close=True)
             return self._done("-", "-", t0)
-        self._send(200, {"stored": stored, "capped": capped})
-        self._done(f"{len(raw)} B gzip", f"{stored} B stored", t0)
+        if "gzip" not in (self.headers.get("Content-Encoding") or "").lower():
+            self._send(415, {"error": "Content-Encoding: gzip required"}, close=True)
+            return self._done("-", "-", t0)
+        if phonelogs_mod.rate_limited(install_id):
+            self._send(429, {"error": "too many uploads"}, close=True)
+            return self._done("-", "-", t0)
+        if not phonelogs_mod.concurrency.acquire(blocking=False):
+            self._send(429, {"error": "busy"}, close=True)
+            return self._done("-", "-", t0)
+        try:
+            raw = self._read_body_with_deadline(n, phonelogs_mod.BODY_DEADLINE_S)
+            if raw is None:
+                self._send(408, {"error": "request timeout"}, close=True)
+                return self._done("-", "-", t0)
+            try:
+                text = phonelogs_mod.decompress(raw)
+                serials = [x.strip() for x in (self.headers.get("X-OCM-Serials") or "").split(",") if x.strip()]
+                stored, capped = phonelogs_mod.store(Config.dir, install_id, (self.headers.get("X-OCM-App-Version") or "").strip(),
+                                                     serials, text, secrets=[Config.token])
+            except phonelogs_mod.LogError as e:
+                self._send(e.status, {"error": str(e)}, close=True)
+                return self._done("-", "-", t0)
+            self._send(200, {"stored": stored, "capped": capped})
+            self._done(f"{len(raw)} B gzip", f"{stored} B stored", t0)
+        finally:
+            phonelogs_mod.concurrency.release()
+
+    def _read_body_with_deadline(self, n, seconds):
+        """The whole body within an absolute deadline (a slow drip cannot hold a worker); None on timeout or short body."""
+        deadline = time.monotonic() + seconds
+        chunks = []
+        left = n
+        previous = self.connection.gettimeout()
+        try:
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.connection.settimeout(min(remaining, 5.0))
+                try:
+                    b = self.rfile.read1(min(65536, left))
+                except (TimeoutError, socket.timeout):
+                    continue
+                if not b:
+                    return None
+                chunks.append(b)
+                left -= len(b)
+        finally:
+            self.connection.settimeout(previous)
+        return b"".join(chunks)
 
     def do_PUT(self):
         t0 = time.monotonic()

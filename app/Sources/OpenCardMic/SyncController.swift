@@ -21,7 +21,12 @@ final class SyncController: ObservableObject {
 
     // MARK: published state
 
-    @Published private(set) var serverConfig: ServerConfig?
+    @Published private(set) var serverConfig: ServerConfig? {
+        didSet {
+            LogRedactor.secrets = serverConfig.map { [$0.token] } ?? []
+            if oldValue != serverConfig { logShipper.serverChanged() }
+        }
+    }
     @Published private(set) var serverStatus: ServerStatus
     @Published private(set) var setupError: String?
     @Published private(set) var cameraAccess: CameraAccess
@@ -331,6 +336,7 @@ final class SyncController: ObservableObject {
                                   name: name.isEmpty ? (URLComponents(string: url)?.host ?? url) : name)
         }
         self.serverConfig = config
+        LogRedactor.secrets = config.map { [$0.token] } ?? []
         self.serverStatus = config == nil ? .notConfigured : .checking
         self.cameraAccess = CameraAccess.current
 
@@ -363,7 +369,10 @@ final class SyncController: ObservableObject {
         liveStreamer.onLog = { [weak self] message in self?.log(message) }
         logShipper.config = { [weak self] in self?.serverConfig }
         logShipper.entries = { [weak self] in self?.logStore.entries(forShipping: true) ?? [] }
-        logShipper.serials = { [weak self] in self?.selectedSerial.map { [$0] } ?? [] }
+        logShipper.send = { [weak self] text, cfg in
+            let serials = self?.selectedSerial.map { [$0] } ?? []
+            try await LogUploadTransport.send(text: text, cfg: cfg, serials: serials)
+        }
         logShipper.onLog = { [weak self] message in self?.log(message) }
         shareLogs = defaults.bool(forKey: LogShipping.settingKey)
         logShipper.setEnabled(shareLogs)
