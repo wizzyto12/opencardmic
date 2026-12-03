@@ -28,7 +28,9 @@ extension SyncController {
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
         lowBatteryAlerts = d.object(forKey: "battery.alerts") as? Bool ?? true
-        liveAudioEnabled = d.object(forKey: "live.enabled") as? Bool ?? false
+        // Live audio is unavailable until realtime mode is verified on hardware: whatever was stored is switched off.
+        liveAudioEnabled = LiveAudio.available && (d.object(forKey: "live.enabled") as? Bool ?? false)
+        if !LiveAudio.available { d.removeObject(forKey: "live.enabled") }
         extendWake = d.bool(forKey: "diag.extendWake")
         wakeDiagnostics.extendWake = extendWake
         if let data = d.data(forKey: "battery.alertState"), let st = try? JSONDecoder().decode(BatteryAlertStore.self, from: data) {
@@ -101,7 +103,7 @@ extension SyncController {
 
     /// Hands the session what it needs to configure the device after every unlock.
     func configureDeviceFeatures(_ s: CardSession, serial: String) {
-        s.liveWanted = liveAudioEnabled
+        s.liveWanted = liveAudioEnabled && LiveAudio.available
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware
         heartbeatTracker.reset()
@@ -147,7 +149,8 @@ extension SyncController {
     /// The card is streaming (no file on the device) on this connection.
     var streamingNow: Bool { return liveAudioEnabled && cachedSession?.streamModeSet == true }
 
-    func setLiveAudioEnabled(_ value: Bool) {
+    func setLiveAudioEnabled(_ requested: Bool) {
+        let value = requested && LiveAudio.available
         liveAudioEnabled = value
         defaults.set(value, forKey: "live.enabled")
         cachedSession?.liveWanted = value

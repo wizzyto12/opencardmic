@@ -646,6 +646,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// running the change is deferred (`recording: true`) and the caller retries when it ends.
     @discardableResult
     func applyRecordMode(recording: Bool) async -> RecordModeFrame.Action {
+        guard LiveAudio.available else { return .none }
         let action = RecordModeFrame.action(enabled: liveWanted, streamModeSet: streamModeSet, recording: recording)
         guard isOpen, action == .setStream || action == .setLocal else { return action }
         let stream = action == .setStream

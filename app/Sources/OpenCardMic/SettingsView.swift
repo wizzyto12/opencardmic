@@ -131,12 +131,13 @@ struct SettingsView: View {
         } footer: {
             Text(Copy.Calls.settingsFooter)
         }
-        if controller.selectedSerial != nil, controller.serverConfig != nil {
+        if controller.selectedSerial != nil {
             Section {
                 Toggle(Copy.Live.toggle, isOn: Binding(get: { controller.liveAudioEnabled },
                                                        set: { controller.setLiveAudioEnabled($0) }))
+                    .disabled(!LiveAudio.available)
             } footer: {
-                Text(Copy.Live.footer)
+                Text(LiveAudio.available ? Copy.Live.footerWhenAvailable : Copy.Live.footer)
             }
         }
         if controller.selectedSerial != nil {

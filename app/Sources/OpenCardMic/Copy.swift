@@ -55,7 +55,8 @@ enum Copy {
 
     enum Live {
         static let toggle = "Live audio"
-        static let footer = "Streams recordings to your server while they record. The device then keeps no copy. Without internet the live audio is lost."
+        static let footer = "Coming soon."
+        static let footerWhenAvailable = "Streams recordings to your server while they record. The device then keeps no copy. Without internet the live audio is lost."
     }
 
     enum LowBattery {

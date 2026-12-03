@@ -104,7 +104,7 @@ enum CardProtocol {
     /// Firmware s7a: haptics mask (bit0 vibrate on record start, bit1 on stop) and the capability query.
     static let opHaptics: UInt8 = 0xB0
     static let opCapability: UInt8 = 0xB3
-    /// Record mode: `0D 10` streams the recording to the phone (the card writes no file), `0D 01` records locally.
+    /// Record mode: `0D 01` records locally, `0D 11` streams in realtime. `0D 10` is never sent (it hangs the firmware).
     static let opRecordMode: UInt8 = LiveAudio.opRecordMode
     /// Firmware s9a: reads the RTC back (reply `B6 e3 e2 e1 e0`).
     static let opRtcRead: UInt8 = 0xB6
@@ -119,7 +119,7 @@ enum CardProtocol {
     // below throws ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to characteristic
     // 6e400003. The only other write is the firmware installer's file data to 6e400005, through its own CardSession API.
     //
-    // Allowlist: 0D <01|10> | B0 [mask 00..03] | B3 | B6 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
+    // Allowlist: 0D <01|11> | B0 [mask 00..03] | B3 | B6 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are

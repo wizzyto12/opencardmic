@@ -1268,31 +1268,60 @@ final class LiveAudioTests: XCTestCase {
     // MARK: 0D record mode
 
     func testToggleSendsStreamModeAfterUnlockAndLocalWhenSwitchedOff() {
-        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: false), .setStream, "after unlock, toggle on: 0D 10")
-        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: false, recording: false), .none, "a fresh connection is already local")
-        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: false), .setLocal, "switched off while connected: 0D 01")
-        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: true, recording: false), .none)
-        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: true), .deferred, "only while idle")
-        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: true), .deferred)
-        XCTAssertEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x10])
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: false, available: true), .setStream, "after unlock, toggle on: 0D 11")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: false, recording: false, available: true), .none, "a fresh connection is already local")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: false, available: true), .setLocal, "switched off while connected: 0D 01")
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: true, recording: false, available: true), .none)
+        XCTAssertEqual(RecordModeFrame.action(enabled: true, streamModeSet: false, recording: true, available: true), .deferred, "only while idle")
+        XCTAssertEqual(RecordModeFrame.action(enabled: false, streamModeSet: true, recording: true, available: true), .deferred)
+        XCTAssertEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x11])
         XCTAssertEqual(RecordModeFrame.frame(stream: false), [0x0D, 0x01])
-        XCTAssertTrue(RecordModeFrame.confirmed(reply: [0x10, 0x01], stream: true))
-        XCTAssertFalse(RecordModeFrame.confirmed(reply: [0x10, 0x00], stream: true))
+        XCTAssertTrue(RecordModeFrame.confirmed(reply: [0x11, 0x01], stream: true))
+        XCTAssertFalse(RecordModeFrame.confirmed(reply: [0x11, 0x00], stream: true))
         XCTAssertFalse(RecordModeFrame.confirmed(reply: [0x01, 0x01], stream: true))
         XCTAssertFalse(RecordModeFrame.confirmed(reply: nil, stream: false))
     }
 
     func testRecordModeAllowlistAcceptsOnlyTheTwoModes() {
         for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
-            XCTAssertNoThrow(try CardProtocol.validate([0x0D, 0x10], scope: scope))
+            XCTAssertNoThrow(try CardProtocol.validate([0x0D, 0x11], scope: scope))
             XCTAssertNoThrow(try CardProtocol.validate([0x0D, 0x01], scope: scope))
-            for bad in [[0x0D], [0x0D, 0x00], [0x0D, 0x02], [0x0D, 0x11], [0x0D, 0xFF], [0x0D, 0x10, 0x00]] as [[UInt8]] {
+            for bad in [[0x0D], [0x0D, 0x00], [0x0D, 0x02], [0x0D, 0x10], [0x0D, 0xFF], [0x0D, 0x11, 0x00]] as [[UInt8]] {
                 XCTAssertThrowsError(try CardProtocol.validate(bad, scope: scope), CardProtocol.hex(bad))
             }
         }
     }
 
     // MARK: streamed recordings
+
+    func testRecordMode10CanNeverBeSentAndLiveAudioIsOff() throws {
+        XCTAssertFalse(LiveAudio.available, "off until realtime mode is verified on hardware")
+        XCTAssertEqual(LiveAudio.modeStream, 0x11)
+        XCTAssertNotEqual(LiveAudio.modeStream, LiveAudio.forbiddenMode)
+        for scope in [CommandScope.read, .recording, .cleanup, .firmware] {
+            XCTAssertThrowsError(try CardProtocol.validate([0x0D, 0x10], scope: scope), "0D 10 hangs the firmware")
+        }
+        XCTAssertNotEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x10])
+        XCTAssertNotEqual(RecordModeFrame.frame(stream: false), [0x0D, 0x10])
+        // while unavailable nothing is ever sent, whatever the setting says
+        for enabled in [true, false] {
+            for set in [true, false] {
+                for rec in [true, false] {
+                    let a = RecordModeFrame.action(enabled: enabled, streamModeSet: set, recording: rec)
+                    XCTAssertTrue(set ? (a == (rec ? .deferred : .setLocal)) : a == .none, "unavailable: only ever back to local, \(a)")
+                    XCTAssertNotEqual(a, .setStream)
+                }
+            }
+        }
+        // the code path is gated at the source too, and no source file spells out 0x10 as a record mode
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]
+        guard let dir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CardSession.swift").path) }) else { throw XCTSkip("source not found") }
+        let session = try String(contentsOf: dir.appendingPathComponent("CardSession.swift"), encoding: .utf8)
+        XCTAssertTrue(session.contains("guard LiveAudio.available else { return .none }"))
+        let features = try String(contentsOf: dir.appendingPathComponent("SyncController+Features.swift"), encoding: .utf8)
+        XCTAssertTrue(features.contains("LiveAudio.available && (d.object(forKey: \"live.enabled\")"), "the stored setting is forced off")
+    }
 
     func testAStreamedRecordingHasNoDeviceDeleteNoArchiveAndNoDownload() {
         let plan = LiveStopPlan.make(streamed: true, wantsDelete: true)

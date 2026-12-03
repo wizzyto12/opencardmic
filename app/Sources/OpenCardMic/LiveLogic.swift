@@ -12,7 +12,13 @@ enum LiveAudio {
     static let channels = 2
     static let frameMs = 20
     static let opRecordMode: UInt8 = 0x0D
-    static let modeStream: UInt8 = 0x10
+    /// Realtime mode is `0D 11`. `0D 10` left the card's firmware stuck on hardware (vendor commands stopped answering
+    /// until a physical reset) and must never be sent.
+    static let modeStream: UInt8 = 0x11
+    static let forbiddenMode: UInt8 = 0x10
+    /// Live audio stays off until mode 11 is verified on hardware: the toggle is greyed out, the stored setting is forced
+    /// off and no record-mode frame is ever sent. The streamer code is kept.
+    static let available = false
     static let modeLocal: UInt8 = 0x01
     static let endpointPath = ["v1", "phone", "live"]
 }
@@ -207,7 +213,8 @@ enum RecordModeFrame {
     }
 
     /// `streamModeSet`: this connection already put the card into stream mode.
-    static func action(enabled: Bool, streamModeSet: Bool, recording: Bool) -> Action {
+    static func action(enabled requested: Bool, streamModeSet: Bool, recording: Bool, available: Bool = LiveAudio.available) -> Action {
+        let enabled = requested && available
         if enabled == streamModeSet { return .none }
         if recording { return .deferred }
         return enabled ? .setStream : .setLocal
