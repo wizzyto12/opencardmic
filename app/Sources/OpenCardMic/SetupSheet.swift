@@ -91,8 +91,7 @@ struct SetupSheet: View {
         let colorSerial = chosenSerial ?? controller.selectedSerial
         return SetupFrame(title: title, cancelVisible: model.canCancel, onCancel: dismissAll, content: {
             VStack(spacing: 0) {
-                SetupDeviceView(model: model, color: controller.cardColors.effective(colorSerial),
-                                serverLine: SetupDeviceCopy.showsServerLine(entry: entry, serverConfigured: controller.serverConfig != nil, stage: stage))
+                SetupDeviceView(model: model, color: controller.cardColors.effective(colorSerial))
                 if stage == .found, candidates.count > 1, let current = resolve(candidates) {
                     Picker("Device", selection: Binding(get: { current.serial }, set: { chosenSerial = $0 })) {
                         ForEach(candidates) { item in Text("\(item.name) · SN \(item.serial)").tag(item.serial) }

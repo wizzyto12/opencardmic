@@ -207,25 +207,12 @@ extension View {
 struct SetupDeviceView: View {
     var model: SetupDeviceModel
     var color: CardColor?
-    var serverLine: Bool
     @ScaledMetric(relativeTo: .body) private var nameSize: CGFloat = 16.8
     @ScaledMetric(relativeTo: .footnote) private var statusSize: CGFloat = 13.4
-    @ScaledMetric(relativeTo: .footnote) private var lineSize: CGFloat = 12.3
     @ScaledMetric(relativeTo: .body) private var artHeight: CGFloat = SetupMetrics.artHeight
 
     var body: some View {
         VStack(spacing: 0) {
-            if serverLine {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark")
-                    Text(Copy.Setup.serverConnectedLine)
-                }
-                .font(.system(size: lineSize))
-                .foregroundColor(PairingMarkColors.green(dark: true))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 4)
-                .padding(.bottom, 12)
-            }
             CardArt(color: color, height: artHeight, tilted: true)
                 .padding(.top, 8)
                 .padding(.bottom, 20)

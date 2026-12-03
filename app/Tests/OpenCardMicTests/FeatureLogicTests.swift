@@ -2455,7 +2455,7 @@ final class SetupCopyTests: XCTestCase {
         }
     }
 
-    func testNavigationTitleBackAndServerLine() {
+    func testNavigationTitleAndBack() {
         XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .full, stage: .found), "Set Up OpenCardMic")
         XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .pairAgain, stage: .pairing), "Pair Device")
         XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .addDevice, stage: .searching), "Add Device")
@@ -2464,9 +2464,6 @@ final class SetupCopyTests: XCTestCase {
         XCTAssertTrue(SetupDeviceCopy.showsBack(stage: .confirmServer))
         XCTAssertFalse(SetupDeviceCopy.showsBack(stage: .chooseServer))
         XCTAssertFalse(SetupDeviceCopy.showsBack(stage: .serverDone))
-        XCTAssertTrue(SetupDeviceCopy.showsServerLine(entry: .full, serverConfigured: true, stage: .pairing))
-        XCTAssertFalse(SetupDeviceCopy.showsServerLine(entry: .addDevice, serverConfigured: true, stage: .pairing))
-        XCTAssertFalse(SetupDeviceCopy.showsServerLine(entry: .full, serverConfigured: true, stage: .chooseServer))
     }
 
     func testSheetHeightIsAtLeastTheBoardsShell() {

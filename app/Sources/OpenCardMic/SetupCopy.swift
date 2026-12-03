@@ -10,7 +10,6 @@ extension Copy {
         static let navPair = "Pair Device"
         static let back = "Back"
         static let cancel = "Cancel"
-        static let serverConnectedLine = "Server connected"
 
         static let chooseTitle = "Connect Server"
         static let scanQR = "Scan QR Code"
@@ -122,12 +121,6 @@ enum SetupDeviceCopy {
         case .scanServer, .manualServer, .confirmServer: return true
         default: return false
         }
-    }
-
-    /// The small green line above the device in a full setup.
-    static func showsServerLine(entry: SetupEntry, serverConfigured: Bool, stage: SetupStage) -> Bool {
-        guard entry == .full, serverConfigured else { return false }
-        return model(stage: stage, pairing: .intro, deviceName: "") != nil
     }
 }
 
