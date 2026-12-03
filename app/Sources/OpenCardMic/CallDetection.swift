@@ -48,6 +48,8 @@ struct DeviceCaps: Equatable {
     var heartbeat: Bool { return bits & 0x08 != 0 }
     /// The RTC holds exactly what E5 sends (firmware s9a and later): do not pre-shift the clock.
     var localClock: Bool { return bits & 0x10 != 0 }
+    /// Bit 5 (s9o+): the B7 diagnostic exists. Not used yet; unknown bits never change behaviour.
+    var diagnostic: Bool { return bits & 0x20 != 0 }
 
     /// Payload without the opcode.
     static func parse(_ payload: [UInt8]?) -> DeviceCaps? {

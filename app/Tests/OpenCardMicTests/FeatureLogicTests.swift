@@ -1661,3 +1661,23 @@ final class HeartbeatDeclinedTests: XCTestCase {
         XCTAssertEqual(Copy.Detection.heartbeatDeclined, "Device heartbeat unavailable. Calls won't be detected until the device reconnects.")
     }
 }
+
+final class CapsBit5Tests: XCTestCase {
+    func testCaps0x3fIsToleratedAndChangesNothing() async {
+        let caps = DeviceCaps.parse([1, 0x3F, 4, 0x96])
+        XCTAssertEqual(caps?.bits, 0x3F)
+        XCTAssertEqual(caps?.haptics, true); XCTAssertEqual(caps?.heartbeat, true); XCTAssertEqual(caps?.localClock, true)
+        XCTAssertEqual(caps?.diagnostic, true)
+        XCTAssertEqual(DeviceCaps.parse([1, 0x1F, 4, 0x96])?.diagnostic, false)
+        let v = FirmwareVersion(major: 99, minor: 29, patch: 28)
+        XCTAssertTrue(HeartbeatPolicy.supported(knowledge: .lockCapable, capabilityBits: 0x3F, version: v), "bit 5 must not break the heartbeat gate")
+        XCTAssertTrue(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x3F, version: v))
+        XCTAssertFalse(HeartbeatPolicy.supported(knowledge: .lockCapable, capabilityBits: 0x20, version: v), "bit 5 alone is not the heartbeat")
+        final class Dev { var sent: [[UInt8]] = [] }
+        let d = Dev()
+        let cfg = HeartbeatConfigurator(exchange: { f, _ in d.sent.append(f); return [f[1], 1] })
+        let o = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v, wanted: 5)
+        XCTAssertEqual(o, .confirmed(5))
+        XCTAssertEqual(d.sent, [[0xB4, 5]])
+    }
+}
