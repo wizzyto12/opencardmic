@@ -18,22 +18,38 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  XCODEGEN_VERSION: "2.49.0"
+
 jobs:
-  build:
+  ipa:
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+      - name: Cache XcodeGen
+        id: xcodegen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/xcodegen-bin
+          key: xcodegen-${{ env.XCODEGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install XcodeGen (pinned release)
+        if: steps.xcodegen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/xcodegen-bin
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-unzipped
+          cp -R /tmp/xcodegen-unzipped/xcodegen/. ~/xcodegen-bin/
 
       - name: Generate Xcode project
         run: |
           set -euo pipefail
           cd app
-          xcodegen generate
+          ~/xcodegen-bin/bin/xcodegen generate
           echo "CFBundleVersion for this build: ${{ github.run_number }}"
 
       - name: Build unsigned Release for device
@@ -71,12 +87,48 @@ jobs:
           name: OpenCardMic-ipa
           path: app/OpenCardMic.ipa
 
-      - name: Unit tests (simulator)
-        if: ${{ inputs.tests }}
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCardMic-build-log
+          path: app/build.log
+          if-no-files-found: ignore
+
+  tests:
+    if: ${{ inputs.tests }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache XcodeGen
+        id: xcodegen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/xcodegen-bin
+          key: xcodegen-${{ env.XCODEGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install XcodeGen (pinned release)
+        if: steps.xcodegen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/xcodegen-bin
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-unzipped
+          cp -R /tmp/xcodegen-unzipped/xcodegen/. ~/xcodegen-bin/
+
+      - name: Generate Xcode project
         run: |
           set -euo pipefail
           cd app
-          xcrun simctl list devices available
+          ~/xcodegen-bin/bin/xcodegen generate
+
+      - name: Unit tests (simulator)
+        run: |
+          set -euo pipefail
+          cd app
           UDID=$(xcrun simctl list devices available | grep -E 'iPhone 16 \(' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
           if [ -z "$UDID" ]; then
             UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
@@ -92,12 +144,10 @@ jobs:
             -destination "id=$UDID" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
 
-      - name: Upload logs
+      - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: OpenCardMic-logs
-          path: |
-            app/test.log
-            app/build.log
+          path: app/test.log
           if-no-files-found: ignore
