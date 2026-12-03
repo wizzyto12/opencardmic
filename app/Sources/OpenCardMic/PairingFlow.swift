@@ -11,6 +11,8 @@ enum PairingPhase: Equatable {
     case success
     case timedOut
     case refused
+    /// The attempt could not start (the device link is in use). Offers a retry instead of waiting on nothing.
+    case busy
 }
 
 /// `firmwareInstalled`: the device restarted locked after a firmware install, so the same step reads "Update installed".
@@ -31,6 +33,21 @@ enum PairingFlow {
         return c >= requiredPresses ? .authenticating : .waiting(presses: c)
     }
 
+    /// Phase for one A8 report. An open window means all five presses were seen (the device resets its counter when it
+    /// opens the window), so it never reads as 0 of 5.
+    static func phase(forStatus status: CardPairingState) -> PairingPhase {
+        return status.windowOpen ? .authenticating : phase(forPresses: status.presses)
+    }
+
+    /// The phase after one more A8 report. Once the window opened the dots stay full and the phase stays on provisioning
+    /// until the attempt ends: a later or reordered report can never take the marks back.
+    static func advance(_ current: PairingPhase, with status: CardPairingState) -> PairingPhase {
+        switch current {
+        case .authenticating, .success: return current
+        default: return phase(forStatus: status)
+        }
+    }
+
     /// Phase after a pairing attempt ended in the lock failure `status`. A refusal is distinct; anything else
     /// (window never opened, link problem) reads as a timeout.
     static func phase(afterFailure status: CardLockStatus?) -> PairingPhase {
@@ -42,7 +59,7 @@ enum PairingFlow {
         switch phase {
         case .waiting(let n): return clamp(n ?? 0)
         case .authenticating, .success: return requiredPresses
-        case .intro, .timedOut, .refused: return 0
+        case .intro, .timedOut, .refused, .busy: return 0
         }
     }
 
@@ -51,6 +68,12 @@ enum PairingFlow {
     /// is already running or a firmware install in progress owns its own screen.
     static func shouldPresent(old: CardLockStatus, new: CardLockStatus, suppressed: Bool) -> Bool {
         return !old.isLocked && new == .needsPairing && !suppressed
+    }
+
+    /// Whether the press counter is usable: only once the device answered A8. Before that the sheet is connecting.
+    static func countsPresses(_ phase: PairingPhase) -> Bool {
+        if case .waiting(let n) = phase { return n != nil }
+        return false
     }
 
     static func progressValue(_ presses: Int?) -> String? {
@@ -103,4 +126,57 @@ enum DeviceRowText {
         guard battery != nil, let indicator = indicator else { return base }
         return "\(base) · \(indicator.text)"
     }
+}
+
+/// Why a pairing attempt was asked for. Logged with the attempt id so a second attempt can be traced to its source.
+enum PairingSource: String, Equatable {
+    /// The device reported a lock it has no key for.
+    case lockDetected
+    /// The user tapped Pair.
+    case userPair
+    /// The user tapped Try Again.
+    case retry
+    /// A firmware install restarted the device locked.
+    case firmwareInstalled
+}
+
+/// One consent to run the pairing procedure on one device. It is consumed once; a finished or abandoned attempt leaves
+/// nothing behind that a later view appearance could start again.
+struct PairingRequest: Equatable {
+    let id: Int
+    let serial: String
+    let source: PairingSource
+    let context: PairingContext
+}
+
+enum PairingAdmission: Equatable {
+    case start(PairingRequest)
+    case none
+    /// The request was for another device than the selected one.
+    case wrongDevice(PairingRequest)
+    /// The device is already unlocked and the request came from a lock report that is out of date.
+    case stale(PairingRequest)
+}
+
+struct PairingRequests: Equatable {
+    private(set) var pending: PairingRequest?
+    private var counter = 0
+
+    mutating func open(serial: String, source: PairingSource, context: PairingContext) -> PairingRequest {
+        counter += 1
+        let request = PairingRequest(id: counter, serial: serial, source: source, context: context)
+        pending = request
+        return request
+    }
+
+    /// Hands the request out exactly once, or rejects it. Either way it is gone afterwards.
+    mutating func consume(selectedSerial: String?, lock: CardLockStatus) -> PairingAdmission {
+        guard let request = pending else { return .none }
+        pending = nil
+        if request.serial != selectedSerial { return .wrongDevice(request) }
+        if request.source == .lockDetected && lock == .unlocked { return .stale(request) }
+        return .start(request)
+    }
+
+    mutating func clear() { pending = nil }
 }

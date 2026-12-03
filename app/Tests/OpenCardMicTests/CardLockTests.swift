@@ -34,6 +34,8 @@ private final class FakeCard: CardLockTransport {
     var presses = 0
     /// Presses added per A8 poll; the window opens when 5 is reached.
     var pressesPerPoll = 0
+    /// Exact A8 replies, in order, used before the press counter (the trace from a real device).
+    var statusScript: [[UInt8]] = []
     var statusPayload: [UInt8] = [0, 0, 0, 0x21, 0, 2, 4] + Array("v19.29.26224/60802528".utf8)
 
     func restart() { locked = true; ramKey = nil; windowOpen = false; presses = 0 }
@@ -44,8 +46,13 @@ private final class FakeCard: CardLockTransport {
         switch op {
         case 0xA3:
             if noA3 { return nil }
-            return [2, locked ? 0x01 : 0x00] + [UInt8](repeating: 0, count: 17)
+            return [2, (locked ? 0x01 : 0x00) | (ramKey != nil ? 0x02 : 0x00)] + [UInt8](repeating: 0, count: 17)
         case 0xA8:
+            if !statusScript.isEmpty {
+                let reply = statusScript.removeFirst()
+                if reply[1] != 0 { windowOpen = true }
+                return reply
+            }
             presses = min(5, presses + pressesPerPoll)
             if presses >= 5 { windowOpen = true }
             return [UInt8(presses), windowOpen ? 1 : 0]
@@ -156,10 +163,11 @@ final class CardLockTests: XCTestCase {
         let card = FakeCard()
         card.pressesPerPoll = 1
         let store = MemoryKeyStore()
-        var seen: [Int] = []
+        var seen: [CardPairingState] = []
         let r = try await unlocker(card, store).unlock(pairing: true, progress: { seen.append($0) })
         XCTAssertEqual(r, .unlocked(.paired))
-        XCTAssertEqual(seen, [1, 2, 3, 4, 5])
+        XCTAssertEqual(seen.map { $0.presses }, [1, 2, 3, 4, 5])
+        XCTAssertEqual(seen.last?.windowOpen, true)
         XCTAssertEqual(store.key?.count, 32)
         XCTAssertEqual(card.ramKey, store.key)
         XCTAssertFalse(card.locked)
@@ -230,6 +238,94 @@ final class CardLockTests: XCTestCase {
         XCTAssertEqual(store.key, key)
         XCTAssertEqual(store.saves, 1)
         XCTAssertTrue(card.locked)
+    }
+
+    /// The real-device trace: A8 02 00, 03 00, 04 00, 00 01 (the window opens and the counter resets), A5 01.
+    func testA8TraceFromTheDeviceMapsToTwoThreeFourFiveThenProvisioningThenSuccess() async throws {
+        let card = FakeCard()
+        card.statusScript = [[2, 0], [3, 0], [4, 0], [0, 1]]
+        var phase = PairingPhase.waiting(presses: nil)
+        var dots: [Int] = []
+        var phases: [PairingPhase] = []
+        let r = try await unlocker(card, MemoryKeyStore()).unlock(pairing: true, progress: {
+            phase = PairingFlow.advance(phase, with: $0)
+            phases.append(phase)
+            dots.append(PairingFlow.filledDots(phase))
+        })
+        XCTAssertEqual(r, .unlocked(.paired))
+        XCTAssertEqual(dots, [2, 3, 4, 5])
+        XCTAssertEqual(phases, [.waiting(presses: 2), .waiting(presses: 3), .waiting(presses: 4), .authenticating])
+        XCTAssertEqual(PairingFlow.filledDots(.success), 5)
+        XCTAssertEqual(PairingFlow.advance(.authenticating, with: CardPairingState(presses: 0, windowOpen: false)), .authenticating,
+                       "once the window opened a later report can't take the dots back")
+        XCTAssertEqual(card.sent.map { $0[0] }.suffix(2), [0xA8, 0xA5])
+    }
+
+    /// The double pairing seen on the phone: after A5 and a first sync the app reconnected with a stale pairing request,
+    /// A3 said locked+provisioned, and it went back to A8/A5.
+    func testReconnectAfterAPairingWithAStalePairingRequestAuthenticatesWithTheSavedKey() async throws {
+        let card = FakeCard()
+        card.statusScript = [[2, 0], [3, 0], [4, 0], [0, 1]]
+        let store = MemoryKeyStore()
+        let u = unlocker(card, store)
+        let first = try await u.unlock(pairing: true)
+        XCTAssertEqual(first, .unlocked(.paired))
+        XCTAssertEqual(store.saves, 1)
+        let key = store.key
+
+        card.locked = true
+        card.sent = []
+        let again = try await u.unlock(pairing: true)
+        XCTAssertEqual(again, .unlocked(.authenticated))
+        XCTAssertEqual(card.sent.map { $0[0] }, [0xA3, 0xE1, 0xA6, 0xA7], "A6/A7 only: no A8, no A5")
+        XCTAssertEqual(store.saves, 1, "one key saved in total")
+        XCTAssertEqual(store.key, key)
+    }
+
+    func testPairingIsEnteredOnlyAfterTheStoredKeyWasRefusedForCertain() async throws {
+        let card = FakeCard()
+        card.ramKey = (0..<32).map { UInt8($0 + 80) }
+        card.pressesPerPoll = 5
+        let store = MemoryKeyStore((0..<32).map { UInt8($0 + 1) })
+        let r = try await unlocker(card, store).unlock(pairing: true)
+        XCTAssertEqual(r, .unlocked(.paired))
+        XCTAssertEqual(card.sent.map { $0[0] }.prefix(4), [0xA3, 0xE1, 0xA6, 0xA7])
+        XCTAssertTrue(card.sent.contains { $0[0] == 0xA8 })
+        XCTAssertEqual(card.sent.last?.first, 0xA5)
+    }
+
+    func testPairingWithALostLinkDuringAuthIsNotTurnedIntoANewPairing() async throws {
+        final class DropsA7: CardLockTransport {
+            let inner: FakeCard
+            init(_ c: FakeCard) { inner = c }
+            func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+                let r = try await inner.exchange(frame, reply: reply, timeout: timeout)
+                return frame[0] == 0xA7 ? nil : r
+            }
+        }
+        let card = FakeCard()
+        card.ramKey = (0..<32).map { UInt8($0 + 7) }
+        let r = try await CardUnlocker(transport: DropsA7(card), store: MemoryKeyStore(card.ramKey)).unlock(pairing: true)
+        XCTAssertEqual(r, .noResponse)
+        XCTAssertFalse(card.sent.contains { $0[0] == 0xA5 || $0[0] == 0xA8 })
+    }
+
+    func testARefusedA5KeepsTheOldKey() async throws {
+        final class Refusing: CardLockTransport {
+            let inner: FakeCard
+            init(_ c: FakeCard) { inner = c }
+            func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+                if frame[0] == 0xA5 { return [0x00] }
+                return try await inner.exchange(frame, reply: reply, timeout: timeout)
+            }
+        }
+        let card = FakeCard()
+        card.windowOpen = true
+        let old = (0..<32).map { UInt8($0 + 3) }
+        let store = MemoryKeyStore(old)
+        let r = try await CardUnlocker(transport: Refusing(card), store: store).unlock(pairing: true)
+        XCTAssertEqual(r, .pairRejected)
+        XCTAssertEqual(store.key, old, "the refusal means the card took nothing: the old key stays")
     }
 
     func testSequenceIsA3ChallengeAuthWithOneA7PerA6() async throws {
@@ -388,12 +484,12 @@ final class CardLockTests: XCTestCase {
 
         // Pairing: the sheet's dots follow the device's press count, then the new key is accepted.
         card.pressesPerPoll = 1
-        var seen: [Int] = []
+        var seen: [CardPairingState] = []
         var u = unlocker(card, store)
         let outcome = try await u.unlock(pairing: true, progress: { seen.append($0) })
         XCTAssertEqual(outcome, .unlocked(.paired))
-        XCTAssertEqual(seen, [1, 2, 3, 4, 5])
-        XCTAssertEqual(seen.map { PairingFlow.phase(forPresses: $0) },
+        XCTAssertEqual(seen.map { $0.presses }, [1, 2, 3, 4, 5])
+        XCTAssertEqual(seen.map { PairingFlow.phase(forStatus: $0) },
                        [.waiting(presses: 1), .waiting(presses: 2), .waiting(presses: 3), .waiting(presses: 4), .authenticating])
 
         // After pairing: 24 is read, shows 99.29.13, the pending install resolves to updated and is cleared.
@@ -678,6 +774,8 @@ final class CardLockTimingTests: XCTestCase {
         guard case .ready = result else { return XCTFail("\(result)") }
         XCTAssertEqual(card.sent.map { $0[0] }.prefix(4), [0xA3, 0xE1, 0xA6, 0xA7], "A6/A7 with the stored key, no pairing")
         XCTAssertFalse(card.sent.contains { $0[0] == 0xA5 })
+        let a3 = try await card.exchange([0xA3], reply: 0xA3, timeout: 1)
+        XCTAssertEqual(CardLockDiagnostics.parse(a3 ?? [])?.provisioned, true, "the fake A3 reports bit 1 for a card that holds a key")
         // [A7,00] (key refused, or unprovisioned): only now the pairing sheet
         let other = FakeCard()
         other.ramKey = (0..<32).map { UInt8($0 + 50) }

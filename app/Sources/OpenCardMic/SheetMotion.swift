@@ -84,6 +84,10 @@ enum PairingMarksMath {
 
     static func strokeWidth(morph m: Double) -> Double { return 14 - 9 * m }
 
+    /// A dot is drawn as a filled ellipse; a zero-length stroke with round caps is not reliably drawn by Core Graphics.
+    static let dotRadius = 7.0
+    static func isDot(morph m: Double) -> Bool { return m <= 0.001 }
+
     /// Segment of mark `index` at morph `m`: a dot (zero length) turning into one stroke of the check.
     static func segment(index: Int, morph m: Double) -> (x1: Double, y1: Double, x2: Double, y2: Double) {
         let x = xs[index]

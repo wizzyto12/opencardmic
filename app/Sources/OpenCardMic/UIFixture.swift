@@ -20,6 +20,8 @@ enum UIFixtureName: String, CaseIterable {
     case setupFound = "setup-found"
     case setupConnecting = "setup-connecting"
     case setupPairing = "setup-pairing-2of5"
+    case setupConnectingActivity = "setup-connecting-activity"
+    case setupProvisioning = "setup-provisioning"
     case setupAuthenticating = "setup-authenticating"
     case setupPaired = "setup-paired"
     case setupTimeout = "setup-timeout"
@@ -74,7 +76,8 @@ enum UIFixture {
         case .setupChoose, .setupScan, .setupManual, .setupConnected: return .setup(.serverOnly)
         case .setupConfirm: return .setup(.full)
         case .setupLooking, .setupNone, .setupFound, .setupConnecting, .setupDone: return .setup(.addDevice)
-        case .setupPairing, .setupAuthenticating, .setupPaired, .setupTimeout, .setupRefused: return .setup(.full)
+        case .setupPairing, .setupConnectingActivity, .setupProvisioning, .setupAuthenticating, .setupPaired, .setupTimeout,
+             .setupRefused: return .setup(.full)
         case .updateReady, .updateInstalling, .updateDone, .updateDownloading, .updateRestarting, .updatePairing,
              .updateVerifying, .updateFailed, .updateBlocked: return .firmware
         case .settings, .settingsDeviceInfo, .logs, .settingsServer, .settingsDetection: return .settings

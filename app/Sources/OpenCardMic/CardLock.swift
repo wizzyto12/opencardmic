@@ -295,7 +295,7 @@ struct CardUnlocker {
     /// Locked with a stored key: one A6, one A7. [A7, 01] unlocks; [A7, 00] means the card lost its RAM key and
     /// the user has to pair again. With `pairing` set (the user tapped "Pair this device") the auth round is
     /// skipped and the pairing procedure runs. Nothing is retried and no key is ever sent outside a pairing.
-    func unlock(pairing: Bool = false, progress: ((Int) -> Void)? = nil) async throws -> UnlockOutcome {
+    func unlock(pairing: Bool = false, progress: ((CardPairingState) -> Void)? = nil) async throws -> UnlockOutcome {
         let a3Wait: Double
         switch knowledge {
         case .lockCapable: a3Wait = LinkTimeouts.a3LockCapable
@@ -348,9 +348,18 @@ struct CardUnlocker {
             return .noResponse
         }
         if !d.locked { return .unlocked(.notLocked) }
+        let key = store.loadKey().flatMap { $0.count == CardLock.keyLength ? $0 : nil }
         if !pairing {
-            guard let key = store.loadKey(), key.count == CardLock.keyLength else { return .needsPairing }
+            guard let key = key else { return .needsPairing }
             return try await authenticate(key: key)
+        }
+        // A pairing request is consent to pair, not proof that pairing is needed. A device that reports a key and a phone
+        // that holds one authenticate first; the pairing window is entered only when that is refused for certain.
+        if d.provisioned, let key = key {
+            log("Pairing was requested but the device reports a key and this phone has one: authenticating first")
+            let outcome = try await authenticate(key: key)
+            if outcome != .needsPairing { return outcome }
+            log("The stored key was refused: starting the pairing")
         }
         return try await pair(progress: progress)
     }
@@ -387,25 +396,31 @@ struct CardUnlocker {
 
     /// Polls A8 until the pairing window is open, then sends A5 with a NEW random key (stored first, so a lost
     /// reply does not lose the key). Gives up after `pairWindow` seconds.
-    private func pair(progress: ((Int) -> Void)?) async throws -> UnlockOutcome {
+    private func pair(progress: ((CardPairingState) -> Void)?) async throws -> UnlockOutcome {
         let deadline = now().addingTimeInterval(pairWindow)
         while true {
             guard let reply = try await transport.exchangeRetrying(CardLock.encodePairStatus(), reply: CardLock.opPairStatus, total: replyTimeout).reply,
                   let st = CardPairingState.parse(reply) else {
                 return .noResponse
             }
-            progress?(st.presses)
+            progress?(st)
             if st.windowOpen { break }
             if now() >= deadline { return .pairTimedOut }
             try await sleep(pollInterval)
         }
+        let previous = store.loadKey().flatMap { $0.count == CardLock.keyLength ? $0 : nil }
         let key = makeKey()
         guard store.saveKey(key) else {
             log("Couldn't save the new key to the Keychain; not sending it to the device")
             return .pairRejected
         }
+        // A definitive refusal means the device did not take the new key: the key it may still hold is the old one.
+        func refused() -> UnlockOutcome {
+            if let old = previous, store.saveKey(old) { log("A5 was refused: the previous key is kept") }
+            return .pairRejected
+        }
         let provision = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout)
-        if let r = provision { return r == [0x01] ? .unlocked(.paired) : .pairRejected }
+        if let r = provision { return r == [0x01] ? .unlocked(.paired) : refused() }
         // The reply was lost. The key may have been stored on the device: ask A3, which reports this connection's state.
         log("A5 got no reply: checking with A3 whether the device took the key")
         let check = try await transport.exchangeRetrying(CardLock.encodeDiagnostics(), reply: CardLock.opDiagnostics, total: replyTimeout).reply
@@ -413,7 +428,7 @@ struct CardUnlocker {
         if !d.locked { return .unlocked(.paired) }
         // Still locked: the device did not take it. Once more, inside the same window.
         if let r = try await transport.exchange(CardLock.encodeProvision(key: key), reply: CardLock.opProvision, timeout: replyTimeout) {
-            return r == [0x01] ? .unlocked(.paired) : .pairRejected
+            return r == [0x01] ? .unlocked(.paired) : refused()
         }
         return .noResponse
     }

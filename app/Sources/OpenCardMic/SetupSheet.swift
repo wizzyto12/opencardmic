@@ -12,6 +12,8 @@ struct SetupSheet: View {
     @State private var serverJustConnected = UIFixture.setupServerJustConnected
     @State private var deviceJustAdded = UIFixture.setupDeviceJustAdded
     @State private var chosenSerial: String?
+    /// The candidate the user connected to. Its name and colour stay on screen through connecting, pairing and the result.
+    @State private var connectedCandidate: Candidate?
     @State private var url = ""
     @State private var token = ""
     @State private var cardsAtOpen = 0
@@ -28,7 +30,17 @@ struct SetupSheet: View {
     }
 
     private var stage: SetupStage { return SetupFlow.stage(inputs) }
-    private var deviceName: String { return controller.selectedCard?.name ?? "Device" }
+
+    /// The one device this sheet is about: the candidate being added (before Add commits it to the selection), else the
+    /// selected device. Name and colour both come from it, so they never disagree.
+    private var subject: (serial: String?, name: String) {
+        if let candidate = connectedCandidate ?? (stage == .found ? resolve(candidateList) : nil) {
+            return (candidate.serial, candidate.name)
+        }
+        if stage == .searching || stage == .noneFound { return (nil, "Device") }
+        return (controller.selectedSerial, controller.selectedCard?.name ?? "Device")
+    }
+    private var deviceName: String { return subject.name }
 
     var body: some View {
         stageView
@@ -59,7 +71,7 @@ struct SetupSheet: View {
             .onChange(of: controller.addPhase) { phase in adoptFirstCandidate(phase) }
             .onChange(of: stage) { newStage in
                 announce(newStage)
-                startPairingIfNeeded()
+                startSearchIfNeeded()
             }
             .onChange(of: controller.pairingPhase) { announce(pairing: $0) }
     }
@@ -81,7 +93,8 @@ struct SetupSheet: View {
 
     private var title: String { return SetupDeviceCopy.navTitle(entry: entry, stage: stage) }
     private var deviceModel: SetupDeviceModel? {
-        return SetupDeviceCopy.model(stage: stage, pairing: controller.pairingPhase, deviceName: deviceName)
+        return SetupDeviceCopy.model(stage: stage, pairing: controller.pairingPhase, deviceName: deviceName,
+                                     scanSettled: controller.addScanSettled, syncing: controller.running)
     }
 
     /// One branch for every device stage keeps the art and the five marks mounted from the search to the result; the server
@@ -103,7 +116,7 @@ struct SetupSheet: View {
 
     private func deviceStage(_ model: SetupDeviceModel) -> some View {
         let candidates = candidateList
-        let colorSerial = chosenSerial ?? controller.selectedSerial
+        let colorSerial = subject.serial
         return SetupFrame(title: title, cancelVisible: model.canCancel, onCancel: dismissAll, content: {
             VStack(spacing: 0) {
                 SetupDeviceView(model: model, color: controller.cardColors.effective(colorSerial))
@@ -126,7 +139,6 @@ struct SetupSheet: View {
             .frame(minHeight: SetupMetrics.actionsMinHeight)
             .padding(.top, 24)
         })
-        .onAppear { startPairingIfNeeded() }
     }
 
     private var chooseServer: some View {
@@ -320,24 +332,26 @@ struct SetupSheet: View {
         case .connect:
             guard let candidate = resolve(candidateList) else { return }
             chosenSerial = candidate.serial
+            connectedCandidate = candidate
             controller.confirmCandidate(candidate)
         case .done:
             dismissAll()
         case .searchAgain:
+            connectedCandidate = nil
             controller.startAddCard()
         case .tryAgain:
             switch stage {
-            case .pairing: controller.pairDevice(context: controller.pairingContext)
-            default: controller.startAddCard()
+            case .pairing: controller.pairDevice(context: controller.pairingContext, source: .retry)
+            default:
+                connectedCandidate = nil
+                controller.startAddCard()
             }
         }
     }
 
-    /// The pairing attempt starts at once when the stage appears (Pair or the finished Add was the consent).
-    private func startPairingIfNeeded() {
-        if stage == .pairing && controller.pairingPhase == .intro {
-            controller.pairDevice(context: controller.pairingContext)
-        }
+    /// Only the device search starts from the view. A pairing attempt is started by the controller, from a request it
+    /// holds, never because this sheet appeared.
+    private func startSearchIfNeeded() {
         if stage == .searching && controller.addPhase == nil { controller.startAddCard() }
     }
 
@@ -376,7 +390,10 @@ struct SetupSheet: View {
     }
 
     /// Cancel, Close, drag away: whatever is running for this sheet stops with it.
-    private func dismissAll() { close() }
+    private func dismissAll() {
+        if controller.pairingPresented || entry == .pairAgain { controller.pairingSheetDismissed() }
+        close()
+    }
 
     private func finish() {
         token = ""

@@ -207,12 +207,18 @@ struct SetupDeviceView: View {
                 .frame(maxWidth: SetupMetrics.marksWidth)
                 .padding(.top, 10)
                 .padding(.bottom, 2)
-            Text(model.status)
-                .font(.system(size: statusSize))
-                .foregroundColor(BoardColor.secondaryText)
-                .multilineTextAlignment(.center)
-                .frame(minHeight: 22)
-                .accessibilityAddTraits(.updatesFrequently)
+            HStack(spacing: 6) {
+                if model.activity {
+                    ProgressView().controlSize(.small)
+                }
+                Text(model.status)
+                    .font(.system(size: statusSize))
+                    .foregroundColor(BoardColor.secondaryText)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(minHeight: 22)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.updatesFrequently)
         }
         .frame(maxWidth: .infinity)
     }

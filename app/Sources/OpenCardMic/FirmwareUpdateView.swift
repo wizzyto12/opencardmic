@@ -163,7 +163,7 @@ struct FirmwareUpdateSheet: View {
                     SetupPrimaryButton(title: action.title) {
                         switch action {
                         case .done: close()
-                        default: controller.pairDevice(context: .firmwareInstalled)
+                        default: controller.pairDevice(context: .firmwareInstalled, source: .retry)
                         }
                     }
                 }

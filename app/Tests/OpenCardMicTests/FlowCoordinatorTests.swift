@@ -35,6 +35,24 @@ final class FlowCoordinatorTests: XCTestCase {
         XCTAssertFalse(FlowCoordinator.setupShouldOpenForPairing(inputs { $0.pairingRequested = true; $0.setupOpen = true }),
                        "an open setup sheet shows pairing in place: no second presentation")
     }
+    /// Done clears the sheet's entry before the sheet's own teardown runs. If the pairing request were still open in that
+    /// gap, the coordinator would open a second pairing sheet; the controller therefore withdraws it first.
+    func testDoneWithdrawsThePairingRequestBeforeTheSheetIsGone() {
+        var stale = FlowInputs(accessLimited: false, pairingRequested: true, firmwareRequested: false, firmwareRunning: false,
+                               firmwarePairing: false, settingsOpen: false, setupOpen: true)
+        stale.setupOpen = false
+        XCTAssertTrue(FlowCoordinator.setupShouldOpenForPairing(stale), "the gap that reopened the sheet on the phone")
+
+        var inOrder = stale
+        inOrder.pairingRequested = false
+        XCTAssertFalse(FlowCoordinator.setupShouldOpenForPairing(inOrder))
+        XCTAssertEqual(FlowCoordinator.resolve(inOrder), .none)
+
+        var requests = PairingRequests()
+        _ = requests.open(serial: "S1", source: .lockDetected, context: .normal)
+        requests.clear()
+        XCTAssertNil(requests.pending, "clearing is synchronous: nothing remains for a later appearance to start")
+    }
 }
 
 final class SetupFlowTests: XCTestCase {

@@ -1,14 +1,14 @@
 import Foundation
 
-/// Who wants the single link to the device. Higher rank wins: firmware > call > pair > probe/diagnostics/snapshot > sync.
+/// Who wants the single link to the device. Higher rank wins: firmware > call > pair/add > probe/diagnostics/snapshot > sync.
 enum DeviceOp: Equatable {
-    case sync, probe, diagnostics, snapshot, pair, call, firmware
+    case sync, probe, diagnostics, snapshot, pair, add, call, firmware
 
     var rank: Int {
         switch self {
         case .sync: return 1
         case .probe, .diagnostics, .snapshot: return 2
-        case .pair: return 3
+        case .pair, .add: return 3
         case .call: return 4
         case .firmware: return 5
         }
@@ -42,13 +42,18 @@ final class DeviceLease {
     }
 
     /// Waits for a lower-ranked holder after asking it to stop. Nil when the holder ranks the same or higher, or on timeout.
-    func acquire(_ op: DeviceOp, timeout: TimeInterval = 15, onPreempt: @escaping (DeviceOp) -> Void = { _ in }) async -> Token? {
+    /// `waitForSame`: a holder of the very same operation (a cancelled add still tearing its link down) is waited for
+    /// without being asked to stop again, so a retry starts only after the old link is confirmed closed.
+    func acquire(_ op: DeviceOp, timeout: TimeInterval = 15, waitForSame: Bool = false,
+                 onPreempt: @escaping (DeviceOp) -> Void = { _ in }) async -> Token? {
         let deadline = Date().addingTimeInterval(timeout)
         var asked = false
         while true {
             if let t = tryAcquire(op, onPreempt: onPreempt) { return t }
-            guard let h = holder, h.op.rank < op.rank else { return nil }
-            if !asked {
+            guard let h = holder else { continue }
+            let same = waitForSame && h.op == op
+            guard h.op.rank < op.rank || same else { return nil }
+            if !asked && !same {
                 asked = true
                 self.onPreempt?(op)
             }

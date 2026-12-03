@@ -2436,6 +2436,64 @@ final class SetupCopyTests: XCTestCase {
         XCTAssertFalse(paired?.canCancel ?? true, "Cancel goes away on success")
     }
 
+    func testOneActivityIndicatorFollowsEveryWaitTheUserSits() {
+        XCTAssertEqual(model(.searching)?.activity, true)
+        XCTAssertEqual(model(.connectingDevice)?.activity, true)
+        XCTAssertEqual(model(.pairing, .intro)?.activity, true)
+        XCTAssertEqual(model(.pairing, .waiting(presses: nil))?.activity, true)
+        XCTAssertEqual(model(.pairing, .waiting(presses: 2))?.activity, true)
+        XCTAssertEqual(model(.pairing, .authenticating)?.activity, true, "provisioning")
+        for settled in [model(.noneFound), model(.deviceError("x")), model(.deviceDone),
+                        model(.pairing, .success), model(.pairing, .timedOut), model(.pairing, .refused), model(.pairing, .busy)] {
+            XCTAssertEqual(settled?.activity, false, "\(String(describing: settled?.title))")
+        }
+    }
+
+    func testNoPressCounterUntilTheDeviceAnswered() {
+        for phase in [PairingPhase.intro, .waiting(presses: nil)] {
+            let m = model(.pairing, phase)
+            XCTAssertEqual(m?.title, "Connecting…")
+            XCTAssertEqual(m?.status, "Opening a secure connection")
+            XCTAssertEqual(m?.presses, 0)
+        }
+        XCTAssertEqual(model(.pairing, .waiting(presses: 0))?.status, "0 of 5 presses")
+    }
+
+    func testDeviceFoundOnlyOnceTheScanSettled() {
+        let running = SetupDeviceCopy.model(stage: .found, pairing: .intro, deviceName: "N", scanSettled: false)
+        XCTAssertEqual(running?.status, "Searching nearby")
+        XCTAssertEqual(running?.activity, true)
+        XCTAssertEqual(running?.action, .connect, "a found device can be connected while the search finishes")
+        let settled = SetupDeviceCopy.model(stage: .found, pairing: .intro, deviceName: "N", scanSettled: true)
+        XCTAssertEqual(settled?.status, "Device found")
+        XCTAssertEqual(settled?.activity, false)
+    }
+
+    func testTheFirstSyncIsShownWithoutRemovingTheSuccessMark() {
+        for (stage, phase) in [(SetupStage.pairing, PairingPhase.success), (.deviceDone, .intro)] {
+            let m = SetupDeviceCopy.model(stage: stage, pairing: phase, deviceName: "N", syncing: true)
+            XCTAssertEqual(m?.succeeded, true)
+            XCTAssertEqual(m?.presses, 5)
+            XCTAssertEqual(m?.activity, true)
+            XCTAssertEqual(m?.status, "Syncing…")
+            XCTAssertEqual(m?.action, .done)
+        }
+        XCTAssertEqual(SetupDeviceCopy.model(stage: .pairing, pairing: .timedOut, deviceName: "N", syncing: true)?.activity, false)
+    }
+
+    func testBusyOffersARetryNotASilentIntro() {
+        let m = model(.pairing, .busy)
+        XCTAssertEqual(m?.action, .tryAgain)
+        XCTAssertEqual(m?.title, "Couldn’t start pairing.")
+        XCTAssertEqual(m?.presses, 0)
+    }
+
+    func testDotsAreFilledEllipsesNotZeroLengthStrokes() {
+        XCTAssertTrue(PairingMarksMath.isDot(morph: 0))
+        XCTAssertFalse(PairingMarksMath.isDot(morph: 0.2))
+        XCTAssertEqual(PairingMarksMath.dotRadius * 2, PairingMarksMath.strokeWidth(morph: 0), "same size as the old round-cap dot")
+    }
+
     func testFailuresKeepTheDeviceAndOfferTryAgain() {
         for (phase, title) in [(PairingPhase.timedOut, "Pairing timed out."), (.refused, "Pairing declined.")] {
             let m = model(.pairing, phase)

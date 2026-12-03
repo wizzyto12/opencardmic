@@ -146,11 +146,18 @@ struct PairingMarks: View {
             let outline = Path(ellipseIn: CGRect(x: cx - 7, y: cy - 7, width: 14, height: 14))
             ctx.stroke(outline, with: .color(outlineColor.opacity(1 - m)), lineWidth: 1.7)
             guard fill > 0 || m > 0 else { continue }
+            let alpha = max(fill, m)
+            if PairingMarksMath.isDot(morph: m) {
+                let r = PairingMarksMath.dotRadius
+                let dot = Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r))
+                ctx.fill(dot, with: .color(ink.opacity(alpha * (1 - green))))
+                ctx.fill(dot, with: .color(greenColor.opacity(alpha * green)))
+                continue
+            }
             var line = Path()
             line.move(to: CGPoint(x: seg.x1, y: seg.y1))
             line.addLine(to: CGPoint(x: seg.x2, y: seg.y2))
             let style = StrokeStyle(lineWidth: PairingMarksMath.strokeWidth(morph: m), lineCap: .round, lineJoin: .round)
-            let alpha = max(fill, m)
             ctx.stroke(line, with: .color(ink.opacity(alpha * (1 - green))), style: style)
             ctx.stroke(line, with: .color(greenColor.opacity(alpha * green)), style: style)
         }
