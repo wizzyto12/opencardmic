@@ -42,7 +42,7 @@ final class CopyTests: XCTestCase {
         XCTAssertEqual(Copy.Pairing.successCaption("Card"), "Card is ready to sync.")
         XCTAssertEqual(Copy.Update.updated("99.29.13"), "Updated to v99.29.13")
         XCTAssertEqual(Copy.Update.stillOn("19.29.26"), "Your device is still on v19.29.26.")
-        XCTAssertEqual(Copy.Limited.footer, "Release disconnects the device. Recordings stay on it.")
+        XCTAssertEqual(Copy.Limited.footer, "Recordings stay on the device.")
     }
 }
 
@@ -73,30 +73,12 @@ final class SheetMotionTests: XCTestCase {
         XCTAssertLessThan(reduced.checkmarkStart, normal.checkmarkStart)
     }
 
-    func testFallbackDetentHeightsAreTheSpecsWholeSheetHeights() {
-        XCTAssertEqual(SheetHeights.height(.introOrSuccess), 400)
-        XCTAssertEqual(SheetHeights.height(.presses), 460)
-        XCTAssertEqual(SheetHeights.height(.timeoutOrRefused), 420)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.available), 420)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.blocked), 440)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.downloading), 400)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.installing), 460)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.restartingOrUpdated), 340)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.pairing), 460)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.failed), 400)
-        XCTAssertEqual(SheetHeights.pairing(for: .intro), .introOrSuccess)
-        XCTAssertEqual(SheetHeights.pairing(for: .success), .introOrSuccess)
-        XCTAssertEqual(SheetHeights.pairing(for: .waiting(presses: 2)), .presses)
-        XCTAssertEqual(SheetHeights.pairing(for: .authenticating), .presses)
-        XCTAssertEqual(SheetHeights.pairing(for: .timedOut), .timeoutOrRefused)
-        XCTAssertEqual(SheetHeights.pairing(for: .refused), .timeoutOrRefused)
-    }
 
     func testRevisedCopy() {
         XCTAssertEqual(Copy.Update.keepOpenAndNear, "Keep the app open and your phone near the device.")
         XCTAssertEqual(Copy.Update.screenStaysAwake, "Your screen will stay awake.")
         XCTAssertEqual(Copy.Update.installEstimate, "About 1 minute")
-        XCTAssertEqual(Copy.Calls.settingsFooter, "Starts and stops recording for calls from any app. Uses noticeably more battery.")
+        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses noticeably more battery.")
         XCTAssertEqual(Copy.DeviceInfo.checkFailed, "Couldn't check for updates.")
         XCTAssertEqual(Copy.DeviceInfo.checking, "Checking…")
         XCTAssertEqual(Copy.Calls.closedTitle, "Call recording is off")

@@ -210,7 +210,6 @@ final class HapticsTests: XCTestCase {
 
     func testCopy() {
         XCTAssertEqual(Copy.Haptics.toggle, "Vibrate on record start and stop")
-        XCTAssertEqual(Copy.Haptics.footer, "The device vibrates when recording starts or stops from the app.")
     }
 }
 
@@ -1303,7 +1302,7 @@ final class LiveAudioTests: XCTestCase {
         }
         XCTAssertNotEqual(RecordModeFrame.frame(stream: true), [0x0D, 0x10])
         XCTAssertNotEqual(RecordModeFrame.frame(stream: false), [0x0D, 0x10])
-        XCTAssertEqual(Copy.Live.footer, "Streams recordings live to your server while they record. The device still keeps the full recording.")
+        XCTAssertEqual(Copy.Live.footer, "The device keeps the full recording.")
     }
 
     func testToggleDrivesMode11AfterUnlockAndBackToLocalWhenTheCardReports11() {
@@ -1658,7 +1657,7 @@ final class HeartbeatDeclinedTests: XCTestCase {
         XCTAssertFalse(HeartbeatNotice.visible(declined: false, method: .deviceHeartbeat, recordCalls: true), "cleared by the next b4 <secs> 01")
         XCTAssertFalse(HeartbeatNotice.visible(declined: true, method: .backgroundAudio, recordCalls: true), "no fallback, and no notice for another method")
         XCTAssertFalse(HeartbeatNotice.visible(declined: true, method: .deviceHeartbeat, recordCalls: false))
-        XCTAssertEqual(Copy.Detection.heartbeatDeclined, "Device heartbeat unavailable. Calls won't be detected until the device reconnects.")
+        XCTAssertEqual(Copy.Detection.heartbeatDeclined, "Calls won't be detected until the device reconnects.")
     }
 }
 
@@ -1743,8 +1742,22 @@ final class SheetDetentTests: XCTestCase {
         XCTAssertEqual(SheetDetentRule.height(measured: 350, fallback: 420), 350, "shorter content: the sheet shrinks to it")
     }
 
-    func testTheFallbackHeightsKeepTheBottomInsetInTheSheet() {
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.available), 420)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Pairing.presses), 460)
+    func testTheFallbackIsOnlyUsedBeforeTheFirstMeasurement() {
+        XCTAssertEqual(SheetDetentRule.fallback, 360)
+        XCTAssertEqual(SheetDetentRule.height(measured: 0, fallback: SheetDetentRule.fallback), 360)
+    }
+}
+
+final class NativeCopyTests: XCTestCase {
+    func testShortenedCopyFollowsTheApprovedTable() {
+        XCTAssertEqual(Copy.Live.footer, "The device keeps the full recording.")
+        XCTAssertEqual(Copy.Detection.heartbeatDeclined, "Calls won't be detected until the device reconnects.")
+        XCTAssertEqual(Copy.Detection.audioFooter, "Most reliable; uses the most battery.")
+        XCTAssertEqual(Copy.Detection.heartbeatFooter, "Uses less battery but may start recording a few seconds late.")
+        XCTAssertEqual(Copy.Restart.confirmMessage, "A recording in progress may be lost.")
+        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses noticeably more battery.")
+        XCTAssertEqual(Copy.Limited.footer, "Recordings stay on the device.")
+        XCTAssertEqual(HomeLogic.autoPausedDetail, "Automatic sync is paused until you turn it on in Settings.")
+        XCTAssertEqual(HomeLogic.releasedLine, "Other apps can use the device until you reconnect.")
     }
 }

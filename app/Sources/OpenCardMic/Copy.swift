@@ -3,7 +3,6 @@ import Foundation
 /// User-facing strings of the pairing and update flows, in one place so they are consistent and testable.
 enum Copy {
     enum Pairing {
-        static let introCaption = "Pair this device with your iPhone."
         static let pressTitle = "Press the button on your device 5 times"
         static let pressCaption = "Press quickly, one after another."
         static let installedTitle = "Update installed"
@@ -61,12 +60,11 @@ enum Copy {
 
     enum Live {
         static let toggle = "Live audio"
-        static let footer = "Streams recordings live to your server while they record. The device still keeps the full recording."
+        static let footer = "The device keeps the full recording."
     }
 
     enum LowBattery {
         static let toggle = "Low battery alerts"
-        static let footer = "Notifies you when the recording device is almost empty."
         static let title = "Recording device battery low"
         static func body(_ level: Int) -> String { return "Your recording device is at \(level)%. Charge it soon so calls keep recording." }
         static func urgentBody(_ level: Int) -> String { return "Your recording device is at \(level)%. Charge it now so calls keep recording." }
@@ -74,12 +72,12 @@ enum Copy {
 
     enum Detection {
         static let row = "Detection"
-        static let heartbeatDeclined = "Device heartbeat unavailable. Calls won't be detected until the device reconnects."
+        static let heartbeatDeclined = "Calls won't be detected until the device reconnects."
         static let audioTitle = "Background audio"
         static let heartbeatTitle = "Device heartbeat"
         static let ancsTitle = "Incoming-call alerts (ANCS)"
-        static let audioFooter = "Most reliable, uses the most battery."
-        static let heartbeatFooter = "Uses less battery, a call may start recording a few seconds late."
+        static let audioFooter = "Most reliable; uses the most battery."
+        static let heartbeatFooter = "Uses less battery but may start recording a few seconds late."
         static let ancsFooter = "Uses the least battery."
         static let needsFirmware = "Needs newer device firmware"
         static let comingLater = "Coming later"
@@ -88,7 +86,6 @@ enum Copy {
 
     enum Haptics {
         static let toggle = "Vibrate on record start and stop"
-        static let footer = "The device vibrates when recording starts or stops from the app."
     }
 
     enum Restart {
@@ -96,11 +93,10 @@ enum Copy {
         static let button = "Restart device"
         static let holdButton = "Restart it by holding its button for 10 seconds."
         static let confirmTitle = "Restart your device?"
-        static let confirmMessage = "A recording in progress may be lost. The device reconnects by itself in a moment."
+        static let confirmMessage = "A recording in progress may be lost."
         static let restarting = "Restarting…"
         static let failed = "The device didn't restart. Hold its button for 10 seconds."
         static let updateOpen = "A firmware update is still open on the device. Hold its button for 10 seconds."
-        static let rowFooter = "Restarts the device if it stops responding."
     }
 
     enum Link {
@@ -111,16 +107,15 @@ enum Copy {
     }
 
     enum Calls {
-        static let settingsFooter = "Starts and stops recording for calls from any app. Uses noticeably more battery."
+        static let settingsFooter = "Uses noticeably more battery."
         static let closedTitle = "Call recording is off"
         static let closedBody = "OpenCardMic was closed. Open it to keep recording calls."
     }
 
     enum Limited {
         static let title = "Pair to continue"
-        static let body = "Connect this iPhone to your device."
         static let release = "Release Device"
         static let forget = "Forget This Device"
-        static let footer = "Release disconnects the device. Recordings stay on it."
+        static let footer = "Recordings stay on the device."
     }
 }

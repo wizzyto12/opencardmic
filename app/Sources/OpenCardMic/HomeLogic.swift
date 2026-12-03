@@ -204,9 +204,9 @@ enum HomeLogic {
     }
 
     static let stoppedDetail = "Completed recordings were kept."
-    static let autoPausedDetail = "Automatic sync is paused. Turn it on in Settings."
+    static let autoPausedDetail = "Automatic sync is paused until you turn it on in Settings."
     static let releasedTitle = "Device released"
-    static let releasedLine = "The app won't connect to this device, so other apps can use it."
+    static let releasedLine = "Other apps can use the device until you reconnect."
 
     static func resolveHomeState(addPhase: AddPhase?,
                                  bluetooth: BluetoothStatus,
