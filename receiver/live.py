@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import socket
 import struct
 import threading
@@ -33,7 +34,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB5DC85B11"
 PACKET_BYTES = 80
 RECORD = 4 + PACKET_BYTES
 DEFAULT_TOC = 0xBC
-LIVE_BASE_RE = re.compile(r"^[0-9]{8}_[0-9]{6}$")
+LIVE_BASE_RE = re.compile(r"[0-9]{8}_[0-9]{6}")
 HOOKS = None  # injected by server.py: parse_call_meta(raw), name_taken(name), publish(session)
 SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CARD_NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
@@ -59,6 +60,11 @@ class Limits:
     consumer_write_timeout = 15.0
     consumer_sndbuf = 256 * 1024
     max_lag_packets = 6000
+    retention_days = 7.0
+    purge_interval = 3600.0
+    publish_retries = 12
+    publish_retry_base = 5.0
+    publish_retry_max = 300.0
     max_streams_total = 64
     max_streams_per_consumer = 8
     fsync_interval = 1.0
@@ -101,6 +107,10 @@ def _unmask(data: bytes, mask: bytes) -> bytes:
         return b""
     m = (mask * (n // 4 + 1))[:n]
     return (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+
+
+def _valid_close_code(code: int) -> bool:
+    return 1000 <= code <= 1003 or 1007 <= code <= 1014 or 3000 <= code <= 4999
 
 
 class WebSocket:
@@ -211,8 +221,17 @@ class WebSocket:
                 if op == 0xA:
                     continue
                 if op == 0x8:
-                    code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1000
-                    self.close(code)
+                    if len(payload) == 1:
+                        raise WsProtocol(1002, "close payload of 1 byte")
+                    code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                    if len(payload) >= 2:
+                        if not _valid_close_code(code):
+                            raise WsProtocol(1002, "reserved close code")
+                        try:
+                            payload[2:].decode("utf-8")
+                        except UnicodeDecodeError:
+                            raise WsProtocol(1007, "close reason is not UTF-8") from None
+                    self.close(code if len(payload) >= 2 else 1000)
                     raise WsClosed(code, "peer closed")
                 if op == 0x0:
                     if self._frag_op is None:
@@ -227,6 +246,11 @@ class WebSocket:
                 if fin:
                     kind = "text" if self._frag_op == 1 else "binary"
                     data, self._frag_op, self._frag = bytes(self._frag), None, bytearray()
+                    if kind == "text":
+                        try:
+                            data.decode("utf-8")
+                        except UnicodeDecodeError:
+                            raise WsProtocol(1007, "text frame is not UTF-8") from None
                     return kind, data
                 continue
             left = max(0.0, deadline - time.monotonic())
@@ -299,7 +323,11 @@ class OggOpusStream:
 
 
 def fill_packet(toc: int) -> bytes:
-    """80-byte Opus packet (code 3, one zero-length frame, padding) that decoders conceal as lost."""
+    """80-byte Opus packet that decodes to silence. CELT frames (the card's TOC 0xBC): all-ones payload,
+    which sets CELT's silence flag. SILK and hybrid frames: a code-3 packet whose single frame has zero
+    length (padding fills the rest), which decoders conceal as a lost frame."""
+    if (toc >> 3) >= 16:
+        return bytes([toc & 0xFC]) + b"\xff" * 79
     return bytes([(toc & 0xFC) | 3, 0x81, 77]) + bytes(77)
 
 
@@ -344,11 +372,17 @@ def recording_base(msg_name, started: str) -> str:
             raise LiveError("bad_start", "recording_name must be YYYYMMDD_HHMMSS")
         base = msg_name[:-4] if msg_name.endswith(".asr") else msg_name
         try:
+            if not LIVE_BASE_RE.fullmatch(base):
+                raise ValueError
             datetime.strptime(base, "%Y%m%d_%H%M%S")
         except ValueError:
             raise LiveError("bad_start", "recording_name must be YYYYMMDD_HHMMSS") from None
         return base
-    return datetime.fromisoformat(started.replace("Z", "+00:00")).strftime("%Y%m%d_%H%M%S")
+    try:
+        base = datetime.fromisoformat(started.replace("Z", "+00:00")).strftime("%Y%m%d_%H%M%S")
+    except ValueError:
+        base = ""
+    return base if LIVE_BASE_RE.fullmatch(base) else time.strftime("%Y%m%d_%H%M%S")
 
 
 def iso_now():
@@ -387,17 +421,33 @@ class LiveSession:
         self.fh = None
         self.last_fsync = self.last_persist = self.last_used = time.monotonic()
         self.readers = 0
+        self.deleted = row.get("deleted_at") is not None
+
+    def add_reader(self, delta: int):
+        with self.cond:
+            self.readers += delta
 
     def _scan_tail(self):
+        """(valid record count, next seq). After a crash the tail may be torn, zero-filled or out of
+        order: walk back to the last record whose seq increases and whose packet is not all zeros."""
         try:
             n = os.path.getsize(self.path) // RECORD
         except OSError:
             return 0, 0
-        if not n:
-            return 0, 0
+        zero = bytes(RECORD)
         with open(self.path, "rb") as f:
-            f.seek((n - 1) * RECORD)
-            return n, struct.unpack(">I", f.read(4))[0] + 1
+            def rec(i):
+                f.seek(i * RECORD)
+                return f.read(RECORD)
+
+            while n > 0:
+                last = rec(n - 1)
+                if len(last) == RECORD and last != zero and last[4:] != zero[4:]:
+                    seq = struct.unpack(">I", last[:4])[0]
+                    if n == 1 or seq > struct.unpack(">I", rec(n - 2)[:4])[0]:
+                        return n, seq + 1
+                n -= 1
+        return 0, 0
 
     def open_for_write(self):
         os.makedirs(self.dir, exist_ok=True)
@@ -406,10 +456,13 @@ class LiveSession:
         self.fh.seek(0, os.SEEK_END)
         OGG.fsync_dir(self.dir)
 
-    def append(self, seq: int, payload: bytes) -> tuple:
-        """Store the packets of one binary frame. -> (stored, duplicates, limit_hit)."""
+    def append(self, seq: int, payload: bytes, writer=None) -> tuple:
+        """Store the packets of one binary frame. -> (stored, duplicates, limit_hit). With `writer`, only
+        the connection that owns the session may append (a superseded one gets LiveError)."""
         n = len(payload) // PACKET_BYTES
         with self.cond:
+            if writer is not None and self.writer is not writer:
+                raise LiveError("superseded", "a newer connection owns this session")
             exp = self.next_seq
             skip = gap = 0
             if seq > exp:
@@ -552,9 +605,13 @@ class LiveHub:
         self.fcv = threading.Condition()
         self.fbusy = None
         self.threads = []
+        self.retries = {}
+        self.last_purge = time.monotonic()
 
     def start(self):
         self.recover()
+        if L.retention_days:
+            self.purge_expired()
         for target, name in ((self._janitor, "live-janitor"), (self._finalizer, "live-finalizer")):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -659,24 +716,26 @@ class LiveHub:
         with self.mu:
             row = self.cat.live_get(sid)
             resumed = row is not None
-            if resumed:
-                s = self._load(row)
-                with s.cond:
+            if not resumed:
+                if self.ingest >= L.max_ingest:
+                    raise LiveError("busy", "too many live sessions")
+                row = self.cat.live_create(sid, serial, started, 16000, 2, 20, PACKET_BYTES, card,
+                                           self._reserve_name(base), call)
+            s = self._load(row)
+            with s.cond:
+                if resumed:
+                    if s.deleted:
+                        raise LiveError("session_gone", "this session was deleted")
                     if s.status == "ended":
                         raise LiveError("session_ended", "this session has ended")
                     if s.closed:
                         raise LiveError("session_finalized", "the resume window passed; start a new session")
                     if s.serial != serial:
                         raise LiveError("serial_mismatch", "session belongs to another device")
-            old = self.sessions[sid].writer if resumed else None
-            if old is None and self.ingest >= L.max_ingest:
-                raise LiveError("busy", "too many live sessions")
-            if not resumed:
-                row = self.cat.live_create(sid, serial, started, 16000, 2, 20, PACKET_BYTES, card,
-                                           self._reserve_name(base), call)
-                s = self._load(row)
-            with s.cond:
-                s.writer, s.status, s.closed = ws, "live", False
+                    if s.writer is None and self.ingest >= L.max_ingest:
+                        raise LiveError("busy", "too many live sessions")
+                old = s.writer
+                s.writer, s.status = ws, "live"
                 s.disconnected_at, s.end_reason = None, None
                 s.connections = s.connections + 1 if resumed else 1
                 if card and not s.card_filename:
@@ -688,9 +747,13 @@ class LiveHub:
                 self.ingest += 1
         if old is not None:
             old.close(4009, "superseded by a newer connection")
-        with s.cond:
-            if s.fh is None:
-                s.open_for_write()
+        try:
+            with s.cond:
+                if s.fh is None:
+                    s.open_for_write()
+        except OSError as e:
+            self.release(s, ws, False, "server_error")
+            raise LiveError("server_error", f"cannot open the spool: {e.strerror}") from None
         self.persist(s)
         return s, resumed
 
@@ -733,9 +796,16 @@ class LiveHub:
         if ended:
             self._close_and_queue(s)
 
-    def _close_and_queue(self, s: LiveSession):
+    def _close_and_queue(self, s: LiveSession, require_timeout=False):
+        """Close a session whose connection is gone and queue it for finalization. With require_timeout
+        the resume window is checked again inside the same critical section that closes the session, so a
+        resume that arrived meanwhile wins."""
         with s.cond:
-            if s.writer is not None:
+            if s.writer is not None or s.closed:
+                return
+            if require_timeout and not (
+                    s.status == "interrupted" and s.disconnected_at is not None
+                    and time.monotonic() - s.disconnected_at >= L.resume_window):
                 return
             s.closed = True
             s.file_state = "pending"
@@ -760,7 +830,7 @@ class LiveHub:
                                      and now - s.disconnected_at >= L.resume_window)
                         attached = s.writer is not None
                     if timed_out:
-                        self._close_and_queue(s)
+                        self._close_and_queue(s, require_timeout=True)
                     elif attached and now - s.last_persist >= L.persist_interval:
                         self.persist(s)
                     elif (s.closed and s.file_state in ("ready", "empty", "failed") and s.readers == 0
@@ -768,6 +838,9 @@ class LiveHub:
                         with self.mu:
                             if s.readers == 0 and s.writer is None:
                                 self.sessions.pop(s.id, None)
+                self._requeue_due_retries(now)
+                if L.retention_days and time.monotonic() - self.last_purge >= L.purge_interval:
+                    self.purge_expired()
             except Exception:
                 log.exception("live janitor failed")
 
@@ -839,12 +912,76 @@ class LiveHub:
                 s.cond.notify_all()
             self.persist(s)
         if s.file_state == "ready" and s.published_at is None and HOOKS is not None:
-            HOOKS.publish(s)
-            self.persist(s)
             try:
-                os.unlink(os.path.join(s.dir, ASR_FILE))
-            except OSError:
-                pass
+                done = HOOKS.publish(s)
+            except Exception:
+                log.exception("publishing live session %s failed", s.id)
+                self._schedule_retry(s.id)
+                return
+            self.retries.pop(s.id, None)
+            if done:
+                self.persist(s)
+                try:
+                    os.unlink(os.path.join(s.dir, ASR_FILE))
+                except OSError:
+                    pass
+
+    def _schedule_retry(self, sid: str):
+        attempt = self.retries.get(sid, (0, 0))[0] + 1
+        if attempt > L.publish_retries:
+            log.error("giving up publishing live session %s until the next restart", sid)
+            self.retries.pop(sid, None)
+            return
+        delay = min(L.publish_retry_max, L.publish_retry_base * 2 ** (attempt - 1))
+        self.retries[sid] = (attempt, time.monotonic() + delay)
+
+    def _requeue_due_retries(self, now):
+        due = [sid for sid, (_, at) in list(self.retries.items()) if at <= now]
+        for sid in due:
+            self.retries[sid] = (self.retries[sid][0], float("inf"))
+            with self.fcv:
+                if sid not in self.fq and self.fbusy != sid:
+                    self.fq.append(sid)
+                self.fcv.notify_all()
+
+    def discard(self, sid: str):
+        """The recording made from this session was deleted by the phone: drop the spool, the saved
+        Ogg and any open streams' source; the live endpoints answer 410 from now on."""
+        s = self.get(sid)
+        if s is None:
+            return
+        with s.cond:
+            s.deleted, s.closed = True, True
+            s.file_state, s.file_size, s.file_sha256 = "expired", None, None
+            s.cond.notify_all()
+        s.close_file()
+        self.cat.live_mark_deleted(sid)
+        self.persist(s)
+        shutil.rmtree(s.dir, ignore_errors=True)
+
+    def purge_expired(self):
+        """Delete the spool of sessions published (or finalized without audio) more than retention_days ago.
+        The metadata row stays; its file state becomes `expired`."""
+        self.last_purge = time.monotonic()
+        if not L.retention_days:
+            return 0
+        cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - L.retention_days * 86400))
+        n = 0
+        for row in self.cat.live_expired(cutoff):
+            sid = row["id"]
+            with self.mu:
+                s = self.sessions.get(sid)
+            if s is not None:
+                with s.cond:
+                    if s.readers or s.writer is not None or not s.closed:
+                        continue
+                    s.file_state, s.file_size, s.file_sha256 = "expired", None, None
+                self.persist(s)
+            else:
+                self.cat.live_update(sid, file_state="expired", file_size=None, file_sha256=None)
+            shutil.rmtree(os.path.join(self.root, sid), ignore_errors=True)
+            n += 1
+        return n
 
     def _write_audio(self, s, total, tmp, asr_tmp):
         muxer = OggOpusStream(s.channels, s.sample_rate)
@@ -909,10 +1046,14 @@ class LiveHub:
 def _json_msg(data: bytes):
     try:
         msg = json.loads(data.decode())
-    except (ValueError, UnicodeDecodeError):
-        raise LiveError("bad_message", "text frames must be JSON") from None
-    if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
-        raise LiveError("bad_message", "expected an object with a type")
+    except UnicodeDecodeError:
+        raise LiveError("bad_message", "text frame is not valid UTF-8") from None
+    except ValueError:
+        raise LiveError("bad_message", "text frame is not valid JSON") from None
+    if not isinstance(msg, dict):
+        raise LiveError("bad_message", "message must be a JSON object")
+    if not isinstance(msg.get("type"), str):
+        raise LiveError("bad_message", "message needs a string `type`")
     return msg
 
 
@@ -961,7 +1102,7 @@ def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
                 allowed = L.max_rate_x * (1000 / s.frame_ms) * (now - t_conn + L.rate_burst_sec)
                 if received > allowed:
                     raise LiveError("rate_limited", "sending faster than real time allows")
-                _, _, limit_hit = s.append(struct.unpack(">I", data[:4])[0], data[4:])
+                _, _, limit_hit = s.append(struct.unpack(">I", data[:4])[0], data[4:], ws)
                 if limit_hit:
                     ended, reason = True, "limit"
                     break
@@ -979,8 +1120,10 @@ def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
                 card = m.get("card_filename")
                 if card is not None and (not isinstance(card, str) or not CARD_NAME_RE.match(card)):
                     raise LiveError("bad_meta", "card_filename must look like YYYYMMDD_HHMMSS.asr")
-                if card:
-                    with s.cond:
+                with s.cond:
+                    if s.writer is not ws:
+                        raise LiveError("superseded", "a newer connection owns this session")
+                    if card:
                         s.card_filename = card
                 if m.get("call") is not None:
                     s.set_call(check_call(m["call"]))
@@ -991,12 +1134,13 @@ def run_ingest(hub: LiveHub, ws: WebSocket) -> None:
             raise LiveError("bad_message", f"unknown message type {t!r}")
     except LiveError as e:
         reason = e.code
-        try:
-            ws.send_json({"type": "error", "code": e.code, "detail": e.detail})
-        except WsClosed:
-            pass
+        if e.code != "superseded":
+            try:
+                ws.send_json({"type": "error", "code": e.code, "detail": e.detail})
+            except WsClosed:
+                pass
+            ws.close(1008, e.code)
         ended = e.code in ("session_too_long",)
-        ws.close(1008, e.code)
     except WsProtocol as e:
         reason = "protocol_error"
         ws.close(e.code, e.reason)
@@ -1045,7 +1189,7 @@ def _start_pos(s: LiveSession, from_start: bool) -> int:
 
 def stream_ws(hub: LiveHub, s: LiveSession, ws: WebSocket, from_start: bool, active=lambda: True) -> None:
     """Relay raw packets to a consumer WebSocket: binary frames are u32 seq (BE) + N x 80-byte packets."""
-    s.readers += 1
+    s.add_reader(1)
     try:
         pos = _start_pos(s, from_start)
         snap = s.snapshot()
@@ -1088,7 +1232,7 @@ def stream_ws(hub: LiveHub, s: LiveSession, ws: WebSocket, from_start: bool, act
     except WsClosed:
         pass
     finally:
-        s.readers -= 1
+        s.add_reader(-1)
         ws.close(1000, "bye")
 
 
@@ -1113,7 +1257,7 @@ def _chunk(data: bytes) -> bytes:
 def stream_ogg(hub: LiveHub, s: LiveSession, sock, from_start: bool, active=lambda: True) -> None:
     """Chunked Ogg Opus body for an already sent response header. Raises OSError when the client is gone
     or too slow; the caller just drops the connection."""
-    s.readers += 1
+    s.add_reader(1)
     try:
         pos = _start_pos(s, from_start)
         muxer = OggOpusStream(s.channels, s.sample_rate)
@@ -1143,4 +1287,4 @@ def stream_ogg(hub: LiveHub, s: LiveSession, sock, from_start: bool, active=lamb
                     raise OSError("client closed")
         sock.sendall(_chunk(muxer.eos_page()) + b"0\r\n\r\n")
     finally:
-        s.readers -= 1
+        s.add_reader(-1)

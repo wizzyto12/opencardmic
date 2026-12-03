@@ -60,6 +60,55 @@ def real_packets():
     return _PACKETS
 
 
+_CELT = []
+
+
+def celt_packets():
+    """80-byte CELT packets with the card's TOC 0xBC (libopus, low-delay, 8 kHz cutoff), if ffmpeg is there."""
+    if _CELT or not HAVE_FFMPEG:
+        return _CELT
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "gen.ogg")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "aevalsrc=0.4*sin(2*PI*440*t)+0.2*sin(2*PI*1330*t)|0.4*sin(2*PI*550*t):d=3:s=48000",
+                        "-c:a", "libopus", "-b:a", "32k", "-vbr", "off", "-frame_duration", "20",
+                        "-application", "lowdelay", "-cutoff", "8000", "-f", "ogg", out], check=True)
+        data = open(out, "rb").read()
+    pos, cur, got = 0, b"", []
+    while pos < len(data):
+        nseg = data[pos + 26]
+        segs = data[pos + 27:pos + 27 + nseg]
+        p = pos + 27 + nseg
+        for ln in segs:
+            cur += data[p:p + ln]
+            p += ln
+            if ln < 255:
+                got.append(cur)
+                cur = b""
+        pos = p
+    _CELT.extend(x for x in got[2:] if len(x) == 80)
+    return _CELT
+
+
+def decode_f32(ogg_bytes, decoder="libopus"):
+    import array
+    with tempfile.NamedTemporaryFile(suffix=".ogg") as f:
+        f.write(ogg_bytes)
+        f.flush()
+        r = subprocess.run(["ffmpeg", "-v", "error", "-c:a", decoder, "-i", f.name, "-f", "f32le", "-ac", "2",
+                            "-ar", "48000", "-"], capture_output=True)
+    assert r.returncode == 0 and not r.stderr.strip(), r.stderr
+    a = array.array("f")
+    a.frombytes(r.stdout)
+    return a
+
+
+def window_rms(a, i):
+    import math
+    w = a[i * 1920:(i + 1) * 1920]
+    return math.sqrt(sum(x * x for x in w) / max(1, len(w)))
+
+
 def pk(a, b):
     """Packets a..b-1 of the sample stream, concatenated."""
     p = real_packets()
@@ -1337,11 +1386,45 @@ class Publication(LiveBase):
 class Structure(LiveBase):
     def test_fill_packet_and_fill_lost(self):
         p = live_mod.fill_packet(0xBC)
-        self.assertEqual((len(p), p[0]), (80, 0xBF))
+        self.assertEqual((len(p), p[0], set(p[1:])), (80, 0xBC, {0xFF}))
         self.assertEqual(server.packet_samples_48k(p), 960)
+        h = live_mod.fill_packet(0x7C)
+        self.assertEqual((len(h), h[:3]), (80, bytes([0x7F, 0x81, 77])))
+        self.assertEqual(server.packet_samples_48k(h), 960)
         pkts, nxt, toc = live_mod.fill_lost([(5, b"a" * 80), (6, b"b" * 80), (9, b"c" * 80)], 0, 0x7C)
         self.assertEqual((len(pkts), nxt, toc), (5 + 1 + 1 + 2 + 1, 10, ord("c")))
         self.assertEqual(pkts[0][0], 0x7F)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+    def test_fill_packet_decodes_to_silence(self):
+        for packets, label in ((celt_packets(), "celt"), (real_packets(), "hybrid")):
+            pkts = packets[:20] + [live_mod.fill_packet(packets[19][0])] * 30 + packets[20:40]
+            ogg = server.build_ogg_opus(pkts)
+            for decoder in ("libopus", "opus"):
+                a = decode_f32(ogg, decoder)
+                self.assertAlmostEqual(len(a) / 2 / 48000, 1.4, delta=0.03, msg=label)
+                self.assertGreater(window_rms(a, 10), 0.03, label)
+                quiet = [window_rms(a, i) for i in range(23, 49)]
+                self.assertLess(max(quiet), 0.006, f"{label}/{decoder}: {max(quiet)}")
+                self.assertGreater(window_rms(a, 60), 0.03, label)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+    def test_gap_in_a_published_celt_session_is_silent(self):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        pkts = celt_packets()
+        self.assertEqual(pkts[0][0], 0xBC)
+        ws, _ = self.connect(sid=sid)
+        ws.send_binary(struct.pack(">I", 0) + b"".join(pkts[:40]))
+        ws.send_binary(struct.pack(">I", 80) + b"".join(pkts[40:80]))
+        ws.send_json({"type": "end"})
+        ws.json()
+        self.wait_published(sid, tok)
+        ogg = self.req("GET", f"/v1/live/sessions/{sid}/audio", tok)[2]
+        a = decode_f32(ogg)
+        self.assertGreater(window_rms(a, 30), 0.03)
+        self.assertLess(max(window_rms(a, i) for i in range(42, 78)), 0.006)
+        self.assertGreater(window_rms(a, 100), 0.03)
 
     def test_ogg_stream_matches_the_existing_writer_structure(self):
         packets = [real_packets()[i] for i in range(120)]
@@ -1371,6 +1454,497 @@ class Structure(LiveBase):
         b.close()
         with self.assertRaises(live_mod.WsClosed):
             ws.recv(1)
+
+
+class Lifecycle(LiveBase):
+    def published(self, **kw):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        self.run_session(frames=2, sid=sid, **kw)
+        self.wait_published(sid, tok)
+        return sid, tok
+
+    def test_deleting_the_recording_removes_the_live_copy(self):
+        sid, tok = self.published()
+        rec = self.recordings(self.consumer()[1])[0]
+        spool = os.path.join(self.hub.root, sid)
+        self.assertTrue(os.path.isdir(spool))
+        self.assertEqual(self.req("DELETE", f"/v1/phone/recordings/{rec['id']}", UPLOAD_TOKEN)[0], 200)
+        self.assertFalse(os.path.exists(spool))
+        for path in (f"/v1/live/sessions/{sid}", f"/v1/live/sessions/{sid}/audio",
+                     f"/v1/live/sessions/{sid}/stream?from=start", f"/v1/live/sessions/{sid}/ws"):
+            self.assertEqual(self.req("GET", path, tok)[:3:2], (410, {"error": "gone"}), path)
+        self.assertEqual(self.req("GET", "/v1/live/sessions", tok)[2]["items"], [])
+        self.assertIsNotNone(self.cat.live_get(sid)["deleted_at"])
+        ws = WsClient(self.port, "/v1/phone/live")
+        ws.send_json(self.start_msg(sid=sid))
+        self.assertEqual(ws.json()["code"], "session_gone")
+        st, _, body = self.req("PUT", "/v1/recordings/20261202_103000-live.asr/call", UPLOAD_TOKEN,
+                               json.dumps(CALL))
+        self.assertEqual(st, 410)
+
+    def test_deleting_a_card_recording_does_not_touch_live_sessions(self):
+        sid, tok = self.published()
+        body = b"".join(bytes([0xBC]) + bytes(79) for _ in range(5))
+        self.req("PUT", f"/v1/recordings/20261202_103000.asr?size={len(body)}", UPLOAD_TOKEN, body,
+                 {"Content-Length": str(len(body))})
+        self.assertTrue(server.wait_idle(20))
+        card = [i for i in self.recordings(self.consumer()[1]) if i["source"] == "card"][0]
+        self.assertEqual(self.req("DELETE", f"/v1/phone/recordings/{card['id']}", UPLOAD_TOKEN)[0], 200)
+        self.assertEqual(self.detail(sid, tok)[0], 200)
+
+    def age(self, sid, days):
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        with self.cat._tx() as db:
+            db.execute("UPDATE live_sessions SET published_at=?, finalized_at=? WHERE id=?", (old, old, sid))
+
+    def test_retention_removes_old_spools_but_keeps_the_recording(self):
+        old, tok = self.published()
+        new_sid = str(uuid.uuid4())
+        self.run_session(sid=new_sid, recording_name="20261203_090000")
+        self.wait_published(new_sid, tok)
+        self.age(old, 8)
+        self.age(new_sid, 2)
+        self.assertEqual(self.hub.purge_expired(), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.hub.root, old)))
+        self.assertTrue(os.path.isdir(os.path.join(self.hub.root, new_sid)))
+        d = self.detail(old, tok)
+        self.assertEqual((d[0], d[2]["file"]["state"], d[2]["recording"]["published"]), (200, "expired", True))
+        self.assertEqual(self.req("GET", f"/v1/live/sessions/{old}/audio", tok)[0], 410)
+        self.assertEqual(self.req("GET", f"/v1/live/sessions/{old}/ws?from=start", tok)[0], 410)
+        items = {i["name"]: i for i in self.recordings(self.consumer()[1])}
+        rec = items["20261202_103000-live.asr"]
+        self.assertEqual(self.req("GET", f"/v1/recordings/{rec['id']}/files/ogg", self.consumer()[1])[0], 200)
+        self.assertEqual(self.hub.purge_expired(), 0)
+
+    def test_retention_runs_on_startup_and_can_be_switched_off(self):
+        sid, tok = self.published()
+        self.age(sid, 30)
+        live_mod.L.retention_days = 0
+        self.restart()
+        self.assertTrue(os.path.isdir(os.path.join(self.hub.root, sid)))
+        live_mod.L.retention_days = 7
+        self.restart()
+        self.assertFalse(os.path.exists(os.path.join(self.hub.root, sid)))
+        self.assertEqual(self.detail(sid, tok)[2]["file"]["state"], "expired")
+
+    def test_janitor_purges_on_its_own(self):
+        sid, tok = self.published()
+        self.age(sid, 30)
+        live_mod.L.purge_interval = 0.1
+        self.hub.last_purge = 0
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and os.path.exists(os.path.join(self.hub.root, sid)):
+            time.sleep(0.1)
+        self.assertFalse(os.path.exists(os.path.join(self.hub.root, sid)))
+
+    def test_unpublished_sessions_are_not_purged_while_open(self):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        ws, _ = self.connect(sid=sid)
+        ws.send_binary(frame(0, 0, 10))
+        self.age(sid, 30)
+        self.assertEqual(self.hub.purge_expired(), 0)
+        ws.drop()
+
+
+class RecordingName(unittest.TestCase):
+    def test_names_must_fully_match(self):
+        for bad in ("20261202_103000\n", "2026120_1030000", "20261202-103000", "20261202_10300",
+                    "x20261202_103000", "20261202_103000 ", "20261202_103000.asr.asr", "20261340_103000",
+                    "20261202_256000", "", "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0662_103000"):
+            with self.assertRaises(live_mod.LiveError, msg=repr(bad)):
+                live_mod.recording_base(bad, "2026-12-02T10:30:00Z")
+        for bad in (5, ["20261202_103000"], {"a": 1}, True):
+            with self.assertRaises(live_mod.LiveError):
+                live_mod.recording_base(bad, "2026-12-02T10:30:00Z")
+        self.assertEqual(live_mod.recording_base("20261202_103000", "x"), "20261202_103000")
+        self.assertEqual(live_mod.recording_base("20261202_103000.asr", "x"), "20261202_103000")
+
+    def test_started_at_fallback_and_server_time_when_unusable(self):
+        self.assertEqual(live_mod.recording_base(None, "2026-12-02T10:30:00+02:00"), "20261202_103000")
+        for weird in ("0001-01-01T00:00:00Z", "2026-12-02", "99-1-1T00:00:00"):
+            base = live_mod.recording_base(None, weird)
+            self.assertTrue(live_mod.LIVE_BASE_RE.fullmatch(base), (weird, base))
+        self.assertTrue(live_mod.recording_base(None, "0001-01-01T00:00:00Z")
+                        .startswith(time.strftime("%Y")))
+
+
+
+class RecordingNameWire(LiveBase):
+    def test_bad_names_are_refused_and_weird_started_at_uses_server_time(self):
+        for bad in ("20261202_103000\n", "2026120_1030000", "../etc/passwd", "20261202_103000-live"):
+            ws = WsClient(self.port, "/v1/phone/live")
+            ws.send_json(self.start_msg(recording_name=bad))
+            self.assertEqual(ws.json()["code"], "bad_start", bad)
+        self.assertEqual(self.cat.live_head(), 0)
+        _, ready = self.run_session(recording_name=None, started_at="0001-01-01T00:00:00Z")
+        self.assertRegex(ready["recording_name"], r"^[0-9]{8}_[0-9]{6}-live\.asr$")
+        self.assertTrue(ready["recording_name"].startswith(time.strftime("%Y")))
+
+
+class Races(LiveBase):
+    def test_a_resume_wins_over_the_janitor(self):
+        live_mod.L.resume_window = 0.05
+        live_mod.L.janitor_interval = 0.01
+        tok = self.live_consumer()
+        wins = lost = 0
+        for i in range(25):
+            sid = str(uuid.uuid4())
+            ws, _ = self.connect(sid=sid, recording_name=f"20261202_1030{i:02d}")
+            ws.send_binary(frame(0, 0, 5))
+            ws.drop()
+            time.sleep(0.04 + (i % 5) * 0.01)
+            ws2 = WsClient(self.port, "/v1/phone/live")
+            ws2.send_json(self.start_msg(sid=sid, recording_name=f"20261202_1030{i:02d}"))
+            first = ws2.json()
+            s = self.hub.get(sid)
+            with s.cond:
+                self.assertFalse(s.closed and s.writer is not None, "closed session still has a writer")
+            if first["type"] == "ready":
+                wins += 1
+                ws2.send_binary(frame(first["next_seq"], first["next_seq"], first["next_seq"] + 5))
+                ws2.send_json({"type": "end"})
+                ws2.json()
+                d = self.wait_published(sid, tok)
+                self.assertEqual(d["packets"], 10)
+            else:
+                lost += 1
+                self.assertEqual(first["code"], "session_finalized")
+                d = self.wait_published(sid, tok)
+                self.assertEqual(d["packets"], 5)
+        self.assertEqual(wins + lost, 25)
+
+    def test_close_rechecks_the_resume_window(self):
+        sid = str(uuid.uuid4())
+        ws, _ = self.connect(sid=sid)
+        ws.drop()
+        deadline = time.monotonic() + 5
+        s = self.hub.get(sid)
+        while time.monotonic() < deadline and s.status != "interrupted":
+            time.sleep(0.02)
+        live_mod.L.resume_window = 60
+        s.disconnected_at = time.monotonic()
+        self.hub._close_and_queue(s, require_timeout=True)
+        self.assertFalse(s.closed)
+        s.disconnected_at = time.monotonic() - 100
+        sentinel = object()
+        s.writer = sentinel
+        self.hub._close_and_queue(s, require_timeout=True)
+        self.assertFalse(s.closed)
+        s.writer = None
+        self.hub._close_and_queue(s, require_timeout=True)
+        self.assertTrue(s.closed)
+
+    def test_failed_spool_open_releases_the_slot(self):
+        sid = str(uuid.uuid4())
+        original = live_mod.LiveSession.open_for_write
+        calls = []
+
+        def boom(self_):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError(28, "No space left on device")
+            return original(self_)
+
+        live_mod.LiveSession.open_for_write = boom
+        try:
+            ws = WsClient(self.port, "/v1/phone/live")
+            ws.send_json(self.start_msg(sid=sid))
+            err = ws.json()
+            self.assertEqual((err["type"], err["code"]), ("error", "server_error"))
+            self.assertTrue(ws.closed())
+            time.sleep(0.2)
+            s = self.hub.get(sid)
+            self.assertEqual((self.hub.ingest, s.writer, s.status), (0, None, "interrupted"))
+            ws2, ready = self.connect(self.start_msg(sid=sid))
+            self.assertTrue(ready["resumed"])
+            self.assertEqual(self.hub.ingest, 1)
+            ws2.send_binary(frame(0, 0, 5))
+            ws2.send_json({"type": "end"})
+            ws2.json()
+        finally:
+            live_mod.LiveSession.open_for_write = original
+        self.wait_published(sid, self.live_consumer())
+
+    def test_superseded_connection_cannot_append(self):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        old, _ = self.connect(sid=sid)
+        old.send_binary(frame(0, 0, 10))
+        time.sleep(0.1)
+        new, _ = self.connect(self.start_msg(sid=sid))
+        self.assertTrue(old.closed())
+        try:
+            old.send_binary(frame(10, 10, 20))
+        except OSError:
+            pass
+        time.sleep(0.3)
+        self.assertEqual(self.detail(sid, tok)[2]["packets"], 10)
+        s = self.hub.get(sid)
+        with self.assertRaises(live_mod.LiveError) as cm:
+            s.append(10, pk(10, 11), writer=object())
+        self.assertEqual(cm.exception.code, "superseded")
+        new.send_binary(frame(10, 10, 15))
+        new.send_json({"type": "end"})
+        new.json()
+        self.assertEqual(self.wait_published(sid, tok)["packets"], 15)
+
+    def test_readers_counter_is_atomic(self):
+        sid = str(uuid.uuid4())
+        ws, _ = self.connect(sid=sid)
+        s = self.hub.get(sid)
+
+        def spin():
+            for _ in range(5000):
+                s.add_reader(1)
+                s.add_reader(-1)
+
+        threads = [threading.Thread(target=spin) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(s.readers, 0)
+        ws.drop()
+
+
+class TailRecovery(LiveBase):
+    def spool(self, sid, records, tail=b""):
+        name = "20261202_103000-live.asr" if not self.cat.live_get_by_name(
+            "20261202_103000-live.asr") else f"20261202_1030{len(sid) % 7:02d}-live{sid[:3]}.asr"
+        row = self.cat.live_create(sid, SERIAL, "2026-12-02T10:30:00Z", 16000, 2, 20, 80, None, name)
+        os.makedirs(os.path.join(self.hub.root, sid))
+        with open(os.path.join(self.hub.root, sid, live_mod.SPOOL), "wb") as f:
+            for seq in records:
+                f.write(struct.pack(">I", seq) + pk(seq, seq + 1))
+            f.write(tail)
+        return row
+
+    def count(self, sid):
+        s = self.hub.get(sid)
+        return s.count, s.next_seq
+
+    def test_zero_filled_tail_is_ignored(self):
+        sid = str(uuid.uuid4())
+        self.spool(sid, range(10), bytes(live_mod.RECORD * 6 + 40))
+        self.assertEqual(self.count(sid), (10, 10))
+
+    def test_torn_record_is_ignored(self):
+        sid = str(uuid.uuid4())
+        self.spool(sid, range(7), struct.pack(">I", 7) + pk(7, 8)[:30])
+        self.assertEqual(self.count(sid), (7, 7))
+
+    def test_out_of_order_tail_is_walked_back(self):
+        sid = str(uuid.uuid4())
+        self.spool(sid, [0, 1, 2, 3, 4, 3, 2, 1])
+        self.assertEqual(self.count(sid), (5, 5))
+
+    def test_garbage_everywhere_gives_an_empty_session(self):
+        sid = str(uuid.uuid4())
+        self.spool(sid, [], bytes(live_mod.RECORD * 3))
+        self.assertEqual(self.count(sid), (0, 0))
+        sid2 = str(uuid.uuid4())
+        self.spool(sid2, [])
+        self.assertEqual(self.count(sid2), (0, 0))
+
+    def test_resume_truncates_the_bad_tail_and_continues(self):
+        sid = str(uuid.uuid4())
+        self.spool(sid, range(10), bytes(live_mod.RECORD * 3 + 11))
+        ws, ready = self.connect(self.start_msg(sid=sid))
+        self.assertEqual((ready["resumed"], ready["next_seq"]), (True, 10))
+        ws.send_binary(frame(10, 10, 20))
+        ws.send_json({"type": "end"})
+        ws.json()
+        d = self.wait_published(sid, self.live_consumer())
+        self.assertEqual((d["packets"], d["gaps"]["count"]), (20, 0))
+        size = os.path.getsize(os.path.join(self.hub.root, sid, live_mod.SPOOL))
+        self.assertEqual(size, 20 * live_mod.RECORD)
+        asr = open(os.path.join(self.dir, "20261202_103000-live.asr"), "rb").read()
+        self.assertEqual(asr, pk(0, 20))
+
+
+class CallRace(LiveBase):
+    def test_call_attached_while_publishing_is_not_lost(self):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        real_publish = server.publish
+        name = "20261202_103000-live.asr"
+        seen = {}
+
+        def publish_with_attach(n, asr_sha=None):
+            seen["r"] = self.req("PUT", f"/v1/recordings/{name}/call", UPLOAD_TOKEN, json.dumps(CALL))
+            return real_publish(n, asr_sha)
+
+        server.publish = publish_with_attach
+        try:
+            self.run_session(sid=sid)
+            self.wait_published(sid, tok)
+        finally:
+            server.publish = real_publish
+        self.assertEqual(seen["r"][:3:2], (200, {"status": "attached"}))
+        self.assertEqual(self.recordings(self.consumer()[1])[0]["call"]["duration_sec"], 278)
+
+    def test_call_attached_after_the_final_read_is_applied_by_the_endpoint(self):
+        tok = self.live_consumer()
+        sid = str(uuid.uuid4())
+        self.run_session(sid=sid)
+        self.wait_published(sid, tok)
+        st, _, body = self.req("PUT", "/v1/recordings/20261202_103000-live.asr/call", UPLOAD_TOKEN,
+                               json.dumps(CALL))
+        self.assertEqual((st, body), (200, {"status": "attached"}))
+        self.assertEqual(self.recordings(self.consumer()[1])[0]["call"]["direction"], "incoming")
+        self.restart()
+        self.assertEqual(self.recordings(self.consumer()[1])[0]["call"]["direction"], "incoming")
+
+
+class PublishRetry(LiveBase):
+    def test_failed_publication_is_retried_with_backoff(self):
+        live_mod.L.publish_retry_base = 0.05
+        tok = self.live_consumer()
+        real = server.publish_live_recording
+        calls = []
+
+        def flaky(s):
+            calls.append(time.monotonic())
+            if len(calls) < 3:
+                raise OSError("disk hiccup")
+            return real(s)
+
+        server.publish_live_recording = flaky
+        try:
+            sid = str(uuid.uuid4())
+            self.run_session(sid=sid)
+            d = self.wait_published(sid, tok, timeout=20)
+        finally:
+            server.publish_live_recording = real
+        self.assertEqual(len(calls), 3)
+        self.assertGreaterEqual(calls[1] - calls[0], 0.05)
+        self.assertGreaterEqual(calls[2] - calls[1], 0.1)
+        self.assertEqual(len(self.recordings(self.consumer()[1])), 1)
+        self.assertEqual(self.hub.retries, {})
+        self.assertTrue(d["recording"]["published"])
+
+    def test_gives_up_after_the_retry_limit_and_restart_publishes(self):
+        live_mod.L.publish_retry_base = 0.02
+        live_mod.L.publish_retries = 2
+        tok = self.live_consumer()
+        real = server.publish_live_recording
+        calls = []
+
+        def broken(s):
+            calls.append(1)
+            raise OSError("always")
+
+        server.publish_live_recording = broken
+        try:
+            sid = str(uuid.uuid4())
+            self.run_session(sid=sid)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and len(calls) < 3:
+                time.sleep(0.05)
+            time.sleep(0.5)
+        finally:
+            server.publish_live_recording = real
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(self.detail(sid, tok)[2]["recording"]["published"])
+        self.restart()
+        self.wait_published(sid, tok)
+
+    def test_ogg_disabled_does_not_mark_the_session_published(self):
+        tok = self.live_consumer()
+        server.Config.ogg = False
+        sid = str(uuid.uuid4())
+        self.run_session(sid=sid)
+        self.settle()
+        time.sleep(0.5)
+        d = self.detail(sid, tok)[2]
+        self.assertEqual((d["file"]["state"], d["recording"]["published"]), ("ready", False))
+        self.assertEqual(self.hub.retries, {})
+        self.assertEqual(self.recordings(self.consumer()[1]), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "20261202_103000-live.asr")))
+        self.restart()
+        self.wait_published(sid, tok)
+        self.assertEqual(len(self.recordings(self.consumer()[1])), 1)
+
+
+class WsHardening(LiveBase):
+    def close_code(self, ws):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            fr = ws.recv(0.3)
+            if fr and fr[0] == 0x8:
+                return struct.unpack(">H", fr[1][:2])[0]
+            if fr and fr[0] == "eof":
+                return None
+        return None
+
+    def raw(self, ws, op, payload, fin=True):
+        ws.sock.sendall(ws._frame(op, payload, fin=fin))
+
+    def test_invalid_utf8_text_frame_closes_with_1007(self):
+        ws, _ = self.connect()
+        self.raw(ws, 0x1, b'{"type":"meta","x":"\xff\xfe"}')
+        self.assertEqual(self.close_code(ws), 1007)
+
+    def test_invalid_utf8_across_fragments_closes_with_1007(self):
+        ws, _ = self.connect()
+        self.raw(ws, 0x1, b'{"type":"me\xc3', fin=False)
+        self.raw(ws, 0x0, b'(")}')
+        self.assertEqual(self.close_code(ws), 1007)
+
+    def test_one_byte_close_payload_is_a_protocol_error(self):
+        ws, _ = self.connect()
+        self.raw(ws, 0x8, b"\x03")
+        self.assertEqual(self.close_code(ws), 1002)
+
+    def test_reserved_close_codes_are_protocol_errors(self):
+        for code in (0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000):
+            ws, _ = self.connect()
+            self.raw(ws, 0x8, struct.pack(">H", code))
+            self.assertEqual(self.close_code(ws), 1002, code)
+
+    def test_valid_close_codes_and_reason(self):
+        for code in (1000, 1001, 1011, 3000, 4999):
+            ws, _ = self.connect()
+            self.raw(ws, 0x8, struct.pack(">H", code) + "bye".encode())
+            self.assertEqual(self.close_code(ws), code)
+        ws, _ = self.connect()
+        self.raw(ws, 0x8, b"")
+        self.assertEqual(self.close_code(ws), 1000)
+
+    def test_close_reason_must_be_utf8(self):
+        ws, _ = self.connect()
+        self.raw(ws, 0x8, struct.pack(">H", 1000) + b"\xff")
+        self.assertEqual(self.close_code(ws), 1007)
+
+    def test_distinct_errors_for_bad_text_messages(self):
+        cases = [(b"{not json", "not valid JSON"), (b"[1, 2]", "must be a JSON object"),
+                 (b'"just a string"', "must be a JSON object"), (b'{"x": 1}', "needs a string `type`"),
+                 (b'{"type": 5}', "needs a string `type`")]
+        for payload, expect in cases:
+            ws = WsClient(self.port, "/v1/phone/live")
+            self.raw(ws, 0x1, payload)
+            err = ws.json()
+            self.assertEqual(err["code"], "bad_message")
+            self.assertIn(expect, err["detail"], payload)
+
+    def test_parser_unit_checks(self):
+        a, b = socket.socketpair()
+        ws = live_mod.WebSocket(a)
+        key = bytes(4)
+        b.sendall(bytes([0x81, 0x80 | 2]) + key + b"\xff\xfe")
+        with self.assertRaises(live_mod.WsProtocol) as cm:
+            ws.recv(1)
+        self.assertEqual(cm.exception.code, 1007)
+        for payload, code in ((b"\x03", 1002), (struct.pack(">H", 1006), 1002),
+                              (struct.pack(">H", 1000) + b"\xc3", 1007)):
+            a, b = socket.socketpair()
+            ws = live_mod.WebSocket(a)
+            b.sendall(bytes([0x88, 0x80 | len(payload)]) + key + payload)
+            with self.assertRaises(live_mod.WsProtocol) as cm:
+                ws.recv(1)
+            self.assertEqual(cm.exception.code, code)
 
 
 if __name__ == "__main__":

@@ -930,6 +930,9 @@ def publish_live_recording(s):
     """Publish a finalized live session as a normal recording (source "live"): the catalog row and its
     live metadata first, then the .asr/.ogg files, then the usual conversion/publish step that makes it
     visible to consumers. Safe to repeat after a crash."""
+    if not Config.ogg:
+        log.info("live session %s stays unpublished: Ogg conversion is disabled", s.id)
+        return False
     cat = Config.catalog
     asr_src = os.path.join(s.dir, live_mod.ASR_FILE)
     ogg_src = os.path.join(s.dir, live_mod.AUDIO)
@@ -955,9 +958,16 @@ def publish_live_recording(s):
             if not ogg_valid(dst[:-4] + ".ogg"):
                 _link_or_copy(ogg_src, dst[:-4] + ".ogg")
             fsync_dir(Config.dir)
-    publish(name)
+    ready, err = publish(name)
+    if not ready:
+        raise RuntimeError(err or "recording is not ready")
+    with s.cond:
+        call = s.call_meta
+    if call:
+        cat.set_call_meta(name, call)
     with s.cond:
         s.published_at = live_mod.iso_now()
+    return True
 
 
 live_mod.HOOKS = type("Hooks", (), {
@@ -1450,6 +1460,8 @@ class Handler(BaseHTTPRequestHandler):
                     except FileNotFoundError:
                         pass
                 fsync_dir(Config.dir)
+        if row.get("source") == "live" and row.get("live_session_id") and Config.live is not None:
+            Config.live.discard(row["live_session_id"])
         self._send(200, {"status": "deleted", "id": rid})
 
     def _int_param(self, q, key, default, lo, hi):
@@ -1590,6 +1602,8 @@ class Handler(BaseHTTPRequestHandler):
         row = Config.catalog.live_get(sid)
         if row is None:
             return self._send(404, {"error": "not_found"})
+        if row["deleted_at"] is not None:
+            return self._send(410, {"error": "gone"})
         self._send(200, live_mod.session_json(Config.live.snapshot_rows([row])[0]))
 
     def _live_sub(self, consumer, sid, what, parts):
@@ -1597,6 +1611,8 @@ class Handler(BaseHTTPRequestHandler):
         s = hub.get(sid)
         if s is None:
             return self._send(404, {"error": "not_found"})
+        if s.deleted or s.snapshot()["file_state"] == "expired":
+            return self._send(410, {"error": "gone"})
         if what == "audio":
             return self._live_audio(s)
         origin = parse_qs(parts.query).get("from", ["live"])[0]
@@ -1895,15 +1911,16 @@ class Handler(BaseHTTPRequestHandler):
         row = cat.live_get_by_name(name)
         if row is None:
             return self._send(404, {"error": "not_found"})
-        rec = cat.get_by_name(name)
+        if row["deleted_at"] is not None:
+            return self._send(410, {"error": "gone"})
+        sess = Config.live.get(row["id"])
+        stored = sess.set_call(meta)
+        Config.live.persist(sess)
+        snap = sess.snapshot()
+        rec = cat.get_by_name(snap["recording_name"])
         if rec is not None and rec.get("source") == "live":
-            kept = bool(rec.get("call_meta"))
-            cat.set_call_meta(name, meta)
-        else:
-            s = Config.live.get(row["id"])
-            kept = not s.set_call(meta)
-            Config.live.persist(s)
-        self._send(200, {"status": "kept" if kept else "attached"})
+            cat.set_call_meta(rec["name"], snap["call_meta"])
+        self._send(200, {"status": "attached" if stored else "kept"})
 
     def _schedule(self, name):
         """Hand a durable raw recording to the background converter (best effort:
@@ -2075,6 +2092,10 @@ def main():
                          "(env OCM_READ_TIMEOUT, default 60)")
     ap.add_argument("--scopes", help="consumer add: comma-separated scopes (default recordings:read,"
                     "recordings:ack; also live:read)")
+    ap.add_argument("--live-retention-days", type=float,
+                    default=float(os.environ.get("OCM_LIVE_RETENTION_DAYS", live_mod.L.retention_days)),
+                    help="days the live spool and saved Ogg are kept after publication; 0 keeps them forever "
+                         "(env OCM_LIVE_RETENTION_DAYS, default 7)")
     ap.add_argument("--id", help="firmware add: release id")
     ap.add_argument("--model", help="firmware add: device model")
     ap.add_argument("--serial-prefix", action="append", default=[], help="firmware add: serial prefix (repeatable)")
@@ -2102,6 +2123,7 @@ def main():
              "min_supported": a.min_supported, "parts": fw_parts}, sys.stdout, sys.stderr))
     os.makedirs(a.dir, exist_ok=True)
     configure(a.dir, a.token or load_or_create_token(os.path.abspath(a.dir)), a.name, not a.no_ogg)
+    live_mod.L.retention_days = a.live_retention_days
     Config.max_body = int(a.max_upload_mb * 1024 * 1024)
     Config.read_timeout = a.read_timeout
     Config.public_url = resolve_public_url(a.public_url, a.host, a.port)
