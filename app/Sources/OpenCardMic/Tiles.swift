@@ -7,48 +7,44 @@ enum TileIcon {
     case errorSymbol
 }
 
-/// A status in grouped-list rows: the icon with the title and line as one row, the actions as ordinary button rows.
+/// A recovery or empty state of the device card. When a device is known its identity stays as the anchor and only the
+/// status and actions change; with no device it is an honest empty state with no invented values.
 struct RecoveryTile<Actions: View>: View {
+    @ObservedObject var controller: SyncController
     var icon: TileIcon
     var title: String
     var line: String?
+    var showsIdentity: Bool = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        Group {
-            HStack(spacing: 12) {
-                iconView
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                    if let line = line {
-                        Text(line)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
+        HomeCard {
+            if showsIdentity, controller.selectedCard != nil {
+                DeviceIdentityView(controller: controller, metrics: false)
+                CardStatusLine(icon: statusIcon, text: title, detail: line)
+            } else {
+                HStack(alignment: .center, spacing: 14) {
+                    if case .device = icon { CardArt(color: nil, height: 64) }
+                    CardStatusLine(icon: otherIcon, text: title, detail: line)
                 }
             }
-            .accessibilityElement(children: .combine)
             actions()
         }
     }
 
-    @ViewBuilder
-    private var iconView: some View {
+    private var statusIcon: CardStatusLine.Icon {
         switch icon {
-        case .device:
-            CardArt(color: nil, height: 34)
-        case .spinner:
-            ProgressView()
-        case .symbol(let name):
-            Image(systemName: name)
-                .imageScale(.large)
-                .foregroundColor(.secondary)
-                .accessibilityHidden(true)
-        case .errorSymbol:
-            Image(systemName: "exclamationmark.circle")
-                .imageScale(.large)
-                .foregroundColor(.red)
-                .accessibilityHidden(true)
+        case .device: return .none
+        case .spinner: return .spinner
+        case .symbol(let name): return .symbol(name, .secondary)
+        case .errorSymbol: return .symbol("exclamationmark.circle", .red)
+        }
+    }
+
+    private var otherIcon: CardStatusLine.Icon {
+        switch icon {
+        case .device: return .none
+        default: return statusIcon
         }
     }
 }
@@ -60,20 +56,24 @@ struct AddingTile: View {
     var body: some View {
         switch phase {
         case .scanning, .candidates:
-            RecoveryTile(icon: .spinner, title: "Looking for devices…", line: nil) {
+            RecoveryTile(controller: controller, icon: .spinner, title: "Looking for devices…", line: nil,
+                         showsIdentity: false) {
                 cancelButton
             }
         case .connecting:
-            RecoveryTile(icon: .spinner, title: Copy.Link.connecting, line: nil) {
+            RecoveryTile(controller: controller, icon: .spinner, title: Copy.Link.connecting, line: nil,
+                         showsIdentity: false) {
                 cancelButton
             }
         case .noneFound:
-            RecoveryTile(icon: .device, title: "No devices found", line: nil) {
+            RecoveryTile(controller: controller, icon: .device, title: "No devices found", line: nil,
+                         showsIdentity: false) {
                 searchAgainButton
                 cancelButton
             }
         case .error(let message):
-            RecoveryTile(icon: .errorSymbol, title: "Couldn't connect to device", line: message) {
+            RecoveryTile(controller: controller, icon: .errorSymbol, title: "Couldn't connect to device",
+                         line: message, showsIdentity: false) {
                 searchAgainButton
                 cancelButton
             }
@@ -81,14 +81,15 @@ struct AddingTile: View {
     }
 
     private var searchAgainButton: some View {
-        Button("Search Again") { controller.startAddCard() }
+        Button("Search Again") { controller.startAddCard() }.cardAction(prominent: true)
     }
 
     private var cancelButton: some View {
-        Button("Cancel") { controller.cancelAddCard() }
+        Button("Cancel") { controller.cancelAddCard() }.cardAction()
     }
 }
 
+/// One compact contextual status with its action. It sits below the device and never outranks it.
 struct ServerBanner: View {
     var kind: BannerKind
     @ObservedObject var controller: SyncController
@@ -99,30 +100,50 @@ struct ServerBanner: View {
     }
 
     var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(HomeSurface.card)
+        .clipShape(RoundedRectangle(cornerRadius: HomeSurface.radius, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch kind {
         case .connectServer:
-            Button { openSetup() } label: {
-                Label("Connect Server", systemImage: "qrcode")
-            }
+            Label("Connect Server", systemImage: "qrcode")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Connect") { openSetup() }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Connect Server")
+                .accessibilityHint("Opens server setup")
         case .wrongKey:
             Label("Wrong server key", systemImage: "key")
                 .foregroundColor(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
             Button("Change Server") { openSetup() }
+                .buttonStyle(.bordered)
                 .accessibilityHint("Opens server setup")
         case .waiting(let count):
             Label(HomeLogic.waitingText(count), systemImage: "externaldrive")
+                .frame(maxWidth: .infinity, alignment: .leading)
             Button("Retry") { controller.retryUploads() }
+                .buttonStyle(.bordered)
                 .disabled(retryDisabled)
         case .unavailable:
             Label("Server unavailable", systemImage: "externaldrive")
+                .frame(maxWidth: .infinity, alignment: .leading)
             Button("Retry") { controller.recheckServer() }
+                .buttonStyle(.bordered)
                 .disabled(retryDisabled)
         case .checking:
-            HStack(spacing: 10) {
-                ProgressView()
-                Text("Checking server…").foregroundColor(.secondary)
-            }
-            .accessibilityElement(children: .combine)
+            ProgressView()
+            Text("Checking server…")
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
