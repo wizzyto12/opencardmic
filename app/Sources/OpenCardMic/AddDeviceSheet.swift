@@ -2,24 +2,24 @@ import SwiftUI
 
 struct AddDeviceSheet: View {
     @ObservedObject var controller: SyncController
-    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var chosenSerial: String?
-
-    private var detents: Set<PresentationDetent> {
-        return typeSize.isAccessibilitySize ? [.large] : [.medium, .large]
-    }
+    @State private var measured: CGFloat = 0
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                content
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 20) {
+                    content
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 26)
+                .padding(.top, 36)
+                .padding(.bottom, 24)
+                .reportsSheetHeight(bottomInset: proxy.safeAreaInsets.bottom)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 26)
-            .padding(.top, 36)
-            .padding(.bottom, 24)
         }
-        .presentationDetents(detents)
+        .onPreferenceChange(SheetContentHeight.self) { measured = $0 }
+        .presentationDetents([.height(SheetDetentRule.height(measured: measured, fallback: 420)), .large])
         .presentationDragIndicator(.visible)
         .onAppear { adoptFirstCandidate(controller.addPhase) }
         .onChange(of: controller.addPhase) { phase in

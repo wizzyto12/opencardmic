@@ -1734,3 +1734,17 @@ final class WakeLogTests: XCTestCase {
         XCTAssertEqual(WakeLines.scene(from: "active", to: "background"), "Scene phase: active -> background")
     }
 }
+
+final class SheetDetentTests: XCTestCase {
+    func testTheMeasuredHeightWinsOnceItIsKnown() {
+        XCTAssertEqual(SheetDetentRule.height(measured: 0, fallback: 420), 420, "not laid out yet: the fallback")
+        XCTAssertEqual(SheetDetentRule.height(measured: 40, fallback: 420), 420, "a tiny first measurement is ignored")
+        XCTAssertEqual(SheetDetentRule.height(measured: 512, fallback: 420), 512, "taller than the fallback: the sheet grows, nothing is cut")
+        XCTAssertEqual(SheetDetentRule.height(measured: 350, fallback: 420), 350, "shorter content: the sheet shrinks to it")
+    }
+
+    func testTheFallbackHeightsKeepTheBottomInsetInTheSheet() {
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.available), 420)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Pairing.presses), 460)
+    }
+}

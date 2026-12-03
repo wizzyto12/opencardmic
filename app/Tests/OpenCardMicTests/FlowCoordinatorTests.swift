@@ -73,17 +73,17 @@ final class SheetMotionTests: XCTestCase {
         XCTAssertLessThan(reduced.checkmarkStart, normal.checkmarkStart)
     }
 
-    func testCompactDetentHeightsAreTheSpecsTableMinusTheReferenceInset() {
-        XCTAssertEqual(SheetHeights.height(.introOrSuccess), 366)
-        XCTAssertEqual(SheetHeights.height(.presses), 426)
-        XCTAssertEqual(SheetHeights.height(.timeoutOrRefused), 386)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.available), 386)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.blocked), 406)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.downloading), 366)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.installing), 426)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.restartingOrUpdated), 306)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.pairing), 426)
-        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.failed), 366)
+    func testFallbackDetentHeightsAreTheSpecsWholeSheetHeights() {
+        XCTAssertEqual(SheetHeights.height(.introOrSuccess), 400)
+        XCTAssertEqual(SheetHeights.height(.presses), 460)
+        XCTAssertEqual(SheetHeights.height(.timeoutOrRefused), 420)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.available), 420)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.blocked), 440)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.downloading), 400)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.installing), 460)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.restartingOrUpdated), 340)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.pairing), 460)
+        XCTAssertEqual(SheetHeights.height(SheetHeights.Update.failed), 400)
         XCTAssertEqual(SheetHeights.pairing(for: .intro), .introOrSuccess)
         XCTAssertEqual(SheetHeights.pairing(for: .success), .introOrSuccess)
         XCTAssertEqual(SheetHeights.pairing(for: .waiting(presses: 2)), .presses)

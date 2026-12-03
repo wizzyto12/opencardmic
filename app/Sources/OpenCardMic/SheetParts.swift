@@ -3,6 +3,21 @@ import UIKit
 
 /// Shared frame of the pairing and firmware sheets: 26 pt side insets, a close control, safe-area bottom spacing.
 /// Scrolls instead of clipping at large accessibility sizes.
+/// The content height of a sheet including the bottom safe-area inset, published by `SheetFrame` and read by `SheetStyle`.
+struct SheetContentHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+extension View {
+    /// Reports this view's height plus the bottom safe-area inset as the sheet's natural height.
+    func reportsSheetHeight(bottomInset: CGFloat) -> some View {
+        background(GeometryReader { g in
+            Color.clear.preference(key: SheetContentHeight.self, value: (g.size.height + bottomInset).rounded(.up))
+        })
+    }
+}
+
 struct SheetFrame<Content: View, Actions: View>: View {
     var closeLabel: String?
     var onClose: () -> Void
@@ -10,6 +25,12 @@ struct SheetFrame<Content: View, Actions: View>: View {
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
+        GeometryReader { proxy in
+            frame(bottomInset: proxy.safeAreaInsets.bottom)
+        }
+    }
+
+    private func frame(bottomInset: CGFloat) -> some View {
         ZStack(alignment: .topTrailing) {
             ScrollView {
                 VStack(spacing: 14) {
@@ -22,6 +43,7 @@ struct SheetFrame<Content: View, Actions: View>: View {
                 .padding(.top, 52)
                 .padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
+                .reportsSheetHeight(bottomInset: bottomInset)
             }
             if let label = closeLabel {
                 Button(action: onClose) {
@@ -49,14 +71,17 @@ extension SheetFrame where Actions == EmptyView {
 }
 
 struct SheetStyle: ViewModifier {
+    /// Fallback until the content has been measured.
     var height: CGFloat
     var dismissable: Bool
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var measured: CGFloat = 0
 
     func body(content: Content) -> some View {
-        // One selected content-sized detent per state; larger text sizes use the full sheet so nothing is clipped.
+        // The detent is the measured content height (plus the bottom inset), so nothing is cut off at any text size; the
+        // sheet's own scroll view covers content taller than the screen, and `.large` stays available.
         let styled = content
-            .presentationDetents(typeSize >= .xxxLarge ? [.large] : [.height(height), .large])
+            .onPreferenceChange(SheetContentHeight.self) { measured = $0 }
+            .presentationDetents([.height(SheetDetentRule.height(measured: measured, fallback: height)), .large])
             .presentationDragIndicator(dismissable ? .visible : .hidden)
             .interactiveDismissDisabled(!dismissable)
         if #available(iOS 16.4, *) {

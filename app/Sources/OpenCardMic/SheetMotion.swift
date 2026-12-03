@@ -45,7 +45,8 @@ enum PairingMotion {
 enum SheetHeights {
     static let bottomInsetReference: CGFloat = 34
 
-    private static func ref(_ visible: CGFloat) -> CGFloat { return visible - bottomInsetReference }
+    /// Fallback until a sheet is measured: the detent includes the bottom inset, so the spec's whole-sheet height is used as is.
+    private static func ref(_ visible: CGFloat) -> CGFloat { return visible }
 
     enum Pairing {
         case introOrSuccess, presses, timeoutOrRefused
@@ -81,5 +82,13 @@ enum SheetHeights {
         case .waiting, .authenticating: return .presses
         case .timedOut, .refused: return .timeoutOrRefused
         }
+    }
+}
+
+enum SheetDetentRule {
+    /// The detent height: the measured natural height once known, the fallback before that. Never below the fallback
+    /// minus nothing: a zero or tiny measurement (not laid out yet) is ignored.
+    static func height(measured: CGFloat, fallback: CGFloat) -> CGFloat {
+        return measured >= 100 ? measured : fallback
     }
 }
