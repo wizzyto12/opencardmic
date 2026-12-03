@@ -27,6 +27,10 @@ extension SyncController {
         call.normalize()
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
+        lowBatteryAlerts = d.object(forKey: "battery.alerts") as? Bool ?? true
+        if let data = d.data(forKey: "battery.alertState"), let st = try? JSONDecoder().decode(BatteryAlertStore.self, from: data) {
+            batteryAlertStore = st
+        }
         if let raw = d.string(forKey: "call.method"), let m = CallDetectionMethod(rawValue: raw) { callSettings.method = m }
         if d.object(forKey: "call.heartbeatSeconds") != nil { callSettings.heartbeatSeconds = d.integer(forKey: "call.heartbeatSeconds") }
         callSettings.normalize()
@@ -126,6 +130,63 @@ extension SyncController {
             await s.applyHeartbeat(firmware: firmware)
             self?.deviceLease.release(token)
         }
+    }
+
+    // MARK: low battery alerts
+
+    func setLowBatteryAlerts(_ value: Bool) {
+        lowBatteryAlerts = value
+        defaults.set(value, forKey: "battery.alerts")
+        // Asks only while the permission is undetermined; the same flow as the call-recording notices.
+        if value { Notifier.requestPermission() }
+        updateBatteryPolling()
+    }
+
+    /// Every battery reading the app gets (the 24 read on connect/sync/poll, the heartbeat byte) ends here.
+    func feedBattery(serial: String?, level: Int, charging: Bool, usb: Bool) {
+        guard lowBatteryAlerts, let serial = serial else { return }
+        let old = batteryAlertStore.state(serial)
+        let (new, alert) = LowBatteryPolicy.evaluate(old, level: level, charging: charging, usb: usb)
+        if new != old {
+            batteryAlertStore.states[serial] = new
+            if let data = try? JSONEncoder().encode(batteryAlertStore) { defaults.set(data, forKey: "battery.alertState") }
+        }
+        guard let alert = alert else { return }
+        log("Low battery alert: \(level)%")
+        Notifier.post(title: LowBatteryPolicy.title(alert), body: LowBatteryPolicy.body(alert))
+    }
+
+    var batteryPollWanted: Bool {
+        return callSettings.enabled && callSettings.method == .backgroundAudio && lowBatteryAlerts
+    }
+
+    /// Starts or stops the 5-minute battery poll (background-audio mode only).
+    func updateBatteryPolling() {
+        guard batteryPollWanted else {
+            batteryPollTask?.cancel()
+            batteryPollTask = nil
+            return
+        }
+        guard batteryPollTask == nil else { return }
+        batteryPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(BatteryPollPolicy.interval * 1_000_000_000))
+                guard let self = self, !Task.isCancelled else { return }
+                await self.pollBatteryOnce()
+            }
+        }
+    }
+
+    private func pollBatteryOnce() async {
+        let s = cachedSession
+        guard BatteryPollPolicy.shouldPoll(callRecording: callSettings.enabled, method: callSettings.method,
+                                           alertsOn: lowBatteryAlerts, linkOpen: s?.isOpen == true,
+                                           leaseFree: deviceLease.isFree, firmwareBusy: firmwareBusy,
+                                           limited: accessLimited, callActive: callMonitor.activeCallCount > 0),
+              let session = s, let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        defer { deviceLease.release(token) }
+        // The 24 read reports battery, charging and USB; it lands in recordMeta, which feeds the alert logic.
+        _ = try? await session.deviceInfo()
     }
 
     // MARK: wakes and telemetry
@@ -230,6 +291,7 @@ extension SyncController {
 
     /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
     func refreshFeatures() {
+        updateBatteryPolling()
         if callSettings.keepAlive {
             silentAudio.start()
         } else {

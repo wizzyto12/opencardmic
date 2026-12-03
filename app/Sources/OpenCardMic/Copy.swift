@@ -53,6 +53,14 @@ enum Copy {
         static let tryAgain = "Try again"
     }
 
+    enum LowBattery {
+        static let toggle = "Low battery alerts"
+        static let footer = "Notifies you when the recording device is almost empty."
+        static let title = "Recording device battery low"
+        static func body(_ level: Int) -> String { return "Your recording device is at \(level)%. Charge it soon so calls keep recording." }
+        static func urgentBody(_ level: Int) -> String { return "Your recording device is at \(level)%. Charge it now so calls keep recording." }
+    }
+
     enum Detection {
         static let row = "Detection"
         static let audioTitle = "Background audio"

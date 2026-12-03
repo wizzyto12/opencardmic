@@ -1018,3 +1018,124 @@ final class DangerousOpcodeTests: XCTestCase {
         XCTAssertEqual(src.components(separatedBy: "chars[CardProtocol.char(3)]").count - 1, 1)
     }
 }
+
+final class LowBatteryTests: XCTestCase {
+    private func run(_ levels: [Int], charging: Bool = false, usb: Bool = false, from start: BatteryAlertState = BatteryAlertState()) -> (BatteryAlertState, [LowBatteryAlert]) {
+        var st = start
+        var out: [LowBatteryAlert] = []
+        for l in levels {
+            let (n, a) = LowBatteryPolicy.evaluate(st, level: l, charging: charging, usb: usb)
+            st = n
+            if let a = a { out.append(a) }
+        }
+        return (st, out)
+    }
+
+    func testFiresOnceBelow20AndOnceMoreBelow10() {
+        let (_, alerts) = run([30, 21, 19, 18, 17, 12, 11, 9, 8, 5, 4])
+        XCTAssertEqual(alerts, [LowBatteryAlert(level: 19, urgent: false), LowBatteryAlert(level: 9, urgent: true)])
+        XCTAssertEqual(LowBatteryPolicy.body(alerts[0]), "Your recording device is at 19%. Charge it soon so calls keep recording.")
+        XCTAssertEqual(LowBatteryPolicy.body(alerts[1]), "Your recording device is at 9%. Charge it now so calls keep recording.")
+        XCTAssertEqual(LowBatteryPolicy.title(alerts[0]), "Recording device battery low")
+    }
+
+    func testExactlyTwentyDoesNotFireAndAFirstReadingUnderTenFiresOnlyTheUrgentOne() {
+        XCTAssertTrue(run([20, 25]).1.isEmpty)
+        let (st, a) = run([8, 7, 18])
+        XCTAssertEqual(a, [LowBatteryAlert(level: 8, urgent: true)], "no second, softer alert after the urgent one")
+        XCTAssertTrue(st.firedBelow10 && st.firedBelow20)
+    }
+
+    func testRearmsOnlyAfterTheBatteryWasAbove25() {
+        var (st, a) = run([19])
+        XCTAssertEqual(a.count, 1)
+        (st, a) = run([25, 22, 19], from: st)
+        XCTAssertTrue(a.isEmpty, "25 is not above 25: still fired")
+        (st, a) = run([26, 19], from: st)
+        XCTAssertEqual(a, [LowBatteryAlert(level: 19, urgent: false)], "re-armed after >25")
+        (st, a) = run([60, 9, 19, 9], from: st)
+        XCTAssertEqual(a, [LowBatteryAlert(level: 9, urgent: true)])
+    }
+
+    func testChargingUsbAndImplausibleReadingsNeverAlert() {
+        XCTAssertTrue(run([15, 8], charging: true).1.isEmpty)
+        XCTAssertTrue(run([15, 8], usb: true).1.isEmpty)
+        XCTAssertTrue(run([0, 101, 255, -1]).1.isEmpty, "0 is no reading")
+        XCTAssertFalse(LowBatteryPolicy.plausible(0))
+        XCTAssertTrue(LowBatteryPolicy.plausible(1))
+        XCTAssertTrue(LowBatteryPolicy.plausible(100))
+        // a reading while charging above 25 still re-arms
+        let fired = BatteryAlertState(firedBelow20: true, firedBelow10: true)
+        let (n, _) = LowBatteryPolicy.evaluate(fired, level: 40, charging: true, usb: false)
+        XCTAssertEqual(n, BatteryAlertState())
+        // low while charging leaves the state alone
+        let (m, _) = LowBatteryPolicy.evaluate(fired, level: 12, charging: true, usb: false)
+        XCTAssertEqual(m, fired)
+    }
+
+    func testStatePersistsPerSerialAndSurvivesEncoding() throws {
+        var store = BatteryAlertStore()
+        store.states["A"] = BatteryAlertState(firedBelow20: true, firedBelow10: false)
+        let data = try JSONEncoder().encode(store)
+        let back = try JSONDecoder().decode(BatteryAlertStore.self, from: data)
+        XCTAssertEqual(back.state("A").firedBelow20, true)
+        XCTAssertEqual(back.state("B"), BatteryAlertState(), "another device is independent")
+        // a relaunch with A's state does not repeat the alert
+        let (_, a) = LowBatteryPolicy.evaluate(back.state("A"), level: 17, charging: false, usb: false)
+        XCTAssertNil(a)
+        let (_, b) = LowBatteryPolicy.evaluate(back.state("B"), level: 17, charging: false, usb: false)
+        XCTAssertNotNil(b)
+    }
+
+    func testHeartbeatAndInfoReadingsFeedTheLogic() {
+        // B5 b5 <seq> <rec> <batt>
+        let beat = HeartbeatFrame.parse([3, 1, 17])
+        XCTAssertEqual(beat?.battery, 17)
+        let (_, a) = LowBatteryPolicy.evaluate(BatteryAlertState(), level: Int(beat!.battery), charging: false, usb: false)
+        XCTAssertEqual(a, LowBatteryAlert(level: 17, urgent: false))
+        // 24: [wifi][usb][rec][batt][charging]...
+        let info = CardProtocol.parseDeviceInfo([0, 0, 0, 18, 0, 2, 4] + Array("v99.29.20".utf8))
+        XCTAssertEqual(info?.battery, 18)
+        XCTAssertEqual(info?.isCharging, false)
+        let onCharger = CardProtocol.parseDeviceInfo([0, 0, 0, 18, 1, 2, 4] + Array("v99.29.20".utf8))
+        XCTAssertEqual(onCharger?.isCharging, true)
+        let usb = CardProtocol.parseDeviceInfo([0, 1, 0, 18, 0, 2, 4] + Array("v99.29.20".utf8))
+        XCTAssertEqual(usb?.usbOn, true)
+        let (_, none) = LowBatteryPolicy.evaluate(BatteryAlertState(), level: info!.battery, charging: onCharger!.isCharging, usb: usb!.usbOn)
+        XCTAssertNil(none)
+    }
+
+    func testChargeMemoryCoversHeartbeatsForFifteenMinutes() {
+        var m = ChargeMemory()
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(m.chargingNow(at: t))
+        m.note(charging: true, at: t)
+        XCTAssertTrue(m.chargingNow(at: t.addingTimeInterval(600)))
+        XCTAssertFalse(m.chargingNow(at: t.addingTimeInterval(901)))
+        m.note(charging: false, at: t)
+        XCTAssertFalse(m.chargingNow(at: t.addingTimeInterval(10)))
+    }
+
+    func testPollingOnlyInBackgroundAudioModeAndOnlyWhenIdle() {
+        func poll(rec: Bool = true, _ method: CallDetectionMethod = .backgroundAudio, alerts: Bool = true, open: Bool = true,
+                  free: Bool = true, fw: Bool = false, limited: Bool = false, call: Bool = false) -> Bool {
+            return BatteryPollPolicy.shouldPoll(callRecording: rec, method: method, alertsOn: alerts, linkOpen: open, leaseFree: free,
+                                                firmwareBusy: fw, limited: limited, callActive: call)
+        }
+        XCTAssertTrue(poll())
+        XCTAssertFalse(poll(.deviceHeartbeat), "the heartbeat carries the battery already")
+        XCTAssertFalse(poll(.ancs))
+        XCTAssertFalse(poll(rec: false))
+        XCTAssertFalse(poll(alerts: false))
+        XCTAssertFalse(poll(open: false))
+        XCTAssertFalse(poll(free: false), "never interrupts a sync, a call or a transfer")
+        XCTAssertFalse(poll(fw: true), "never during an update")
+        XCTAssertFalse(poll(limited: true))
+        XCTAssertFalse(poll(call: true))
+        XCTAssertEqual(BatteryPollPolicy.interval, 300)
+    }
+
+    func testCopy() {
+        XCTAssertEqual(Copy.LowBattery.toggle, "Low battery alerts")
+    }
+}

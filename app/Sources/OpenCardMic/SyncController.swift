@@ -101,6 +101,10 @@ final class SyncController: ObservableObject {
     @Published var hapticsEnabled = true
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
+    @Published var lowBatteryAlerts = true
+    var batteryAlertStore = BatteryAlertStore()
+    var chargeMemory = ChargeMemory()
+    var batteryPollTask: Task<Void, Never>?
     var lastBatterySample: Date?
     var lastWakeHandled = Date.distantPast
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
@@ -233,6 +237,7 @@ final class SyncController: ObservableObject {
             guard let me = self else { return }
             let missed = me.heartbeatTracker.observe(frame)
             if missed > 0 { me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)") }
+            me.feedBattery(serial: me.selectedSerial, level: Int(frame.battery), charging: me.chargeMemory.chargingNow(at: Date()), usb: false)
             me.deviceWoke(heartbeat: true)
         }
         s.onAnyUpdate = { [weak self] in self?.deviceWoke(heartbeat: false) }
@@ -981,6 +986,8 @@ final class SyncController: ObservableObject {
                                         release: nil, releaseServer: nil, currentServer: nil, lastCheckOK: false)
         cardMeta[serial] = r.meta
         saveMeta()
+        chargeMemory.note(charging: info.isCharging, at: Date())
+        feedBattery(serial: serial, level: info.battery, charging: info.isCharging, usb: info.usbOn)
         if let st = storage { log("Storage: \(Fmt.storageFreeText(st))") }
         if r.pending != pending { storePendingInstall(r.pending) }
         if serial == selectedSerial {

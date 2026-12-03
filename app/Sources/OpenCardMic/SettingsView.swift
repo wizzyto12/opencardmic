@@ -131,6 +131,14 @@ struct SettingsView: View {
         } footer: {
             Text(Copy.Calls.settingsFooter)
         }
+        if controller.selectedSerial != nil {
+            Section {
+                Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
+                                                             set: { controller.setLowBatteryAlerts($0) }))
+            } footer: {
+                Text(Copy.LowBattery.footer)
+            }
+        }
         if controller.hapticsRowVisible {
             Section {
                 Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
