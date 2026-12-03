@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="240" height="378" viewBox="0 0 240 378">
  <title>Plain graphite recording card, original vector illustration</title>
  <defs>
-  <linearGradient id="face" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#77727f"/><stop offset=".38" stop-color="#57525f"/><stop offset="1" stop-color="#37333e"/></linearGradient>
+  <linearGradient id="face" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4a4650"/><stop offset=".38" stop-color="#2e2b33"/><stop offset="1" stop-color="#1c1a20"/></linearGradient>
   <linearGradient id="rim" x1="0" y1="0" x2="1" y2=".7"><stop stop-color="#e1dce5"/><stop offset=".22" stop-color="#57535e"/><stop offset=".58" stop-color="#b2acba"/><stop offset="1" stop-color="#403d47"/></linearGradient>
   <linearGradient id="button" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e4dfe8"/><stop offset=".43" stop-color="#9a94a3"/><stop offset=".54" stop-color="#77717f"/><stop offset="1" stop-color="#cbc5d2"/></linearGradient>
   <linearGradient id="shine" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#fff" stop-opacity=".12"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/></linearGradient>
  </defs>
- <rect x="7" y="9" width="228" height="363" rx="18" fill="#25222b"/>
+ <rect x="7" y="9" width="228" height="363" rx="18" fill="#121116"/>
  <rect x="5" y="5" width="229" height="363" rx="18" fill="url(#rim)"/>
- <rect x="7.5" y="7.5" width="224" height="358" rx="15.5" fill="url(#face)" stroke="#3a3642" stroke-width=".8"/>
+ <rect x="7.5" y="7.5" width="224" height="358" rx="15.5" fill="url(#face)" stroke="#0d0c10" stroke-width=".8"/>
  <rect x="9" y="9" width="221" height="355" rx="14" fill="url(#shine)" stroke="#e5e0eb" stroke-opacity=".4" stroke-width=".7"/>
  <path d="M25 7h3m5 0h3m5 0h3" stroke="#57515e" stroke-width="1.7" stroke-linecap="round"/>
  <rect x="192" y="25" width="30" height="30" rx="6" fill="url(#button)" stroke="#4e4856" stroke-width="1"/>
