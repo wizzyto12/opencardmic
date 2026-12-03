@@ -369,6 +369,11 @@ final class SyncController: ObservableObject {
         liveStreamer.onLog = { [weak self] message in self?.log(message) }
         logShipper.config = { [weak self] in self?.serverConfig }
         logShipper.entries = { [weak self] in self?.logStore.entries(forShipping: true) ?? [] }
+        if logStore.persistent != nil {
+            logShipper.fileChunk = { [weak self] cursor, maxBytes in await self?.logStore.chunk(after: cursor, maxBytes: maxBytes) }
+            logShipper.loadCursor = { [weak self] in LogCursor.decode(self?.defaults.string(forKey: LogShipping.fileCursorKey)) }
+            logShipper.saveCursor = { [weak self] c in self?.defaults.set(c.encoded, forKey: LogShipping.fileCursorKey) }
+        }
         logShipper.send = { [weak self] text, cfg in
             let serials = self?.selectedSerial.map { [$0] } ?? []
             try await LogUploadTransport.send(text: text, cfg: cfg, serials: serials)
@@ -459,7 +464,7 @@ final class SyncController: ObservableObject {
         let old = appPhase
         appPhase = new
         if old != new { log(WakeLines.scene(from: "\(old)", to: "\(new)")) }
-        if new == .background, old != .background { backgroundBeats.enteredBackground(at: Date()) }
+        if new == .background, old != .background { backgroundBeats.enteredBackground(at: Date()); logStore.flushNow() }
         if new == .active, old != .active,
            let line = backgroundBeats.foreground(at: Date(), linkOpen: cachedSession?.isOpen == true) {
             log(line)

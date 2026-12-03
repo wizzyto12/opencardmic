@@ -8,6 +8,7 @@ enum LogShipping {
     static let retryAfterFailure: TimeInterval = 120
     static let settingKey = "diag.shareLogs"
     static let cursorKey = "diag.shippedLogID"
+    static let fileCursorKey = "diag.logFileCursor"
     static let installKey = "diag.installID"
     static let uploadLinePrefix = "Log upload"
 

@@ -17,10 +17,16 @@ final class LogShipper {
     var config: () -> ServerConfig? = { nil }
     var entries: () -> [LogEntry] = { [] }
     var onLog: (String) -> Void = { _ in }
+    /// Disk-backed source: the next block after a cursor (flushes pending lines first), and the persisted cursor.
+    var fileChunk: ((_ after: LogCursor?, _ maxBytes: Int) async -> LogChunk?)?
+    var loadCursor: () -> LogCursor? = { nil }
+    var saveCursor: (LogCursor) -> Void = { _ in }
     var send: (_ text: String, _ cfg: ServerConfig) async throws -> Void = { _, _ in }
 
     private(set) var enabled = false
     private var lastID = 0
+    private var fileCursor: LogCursor?
+    private var fileCursorLoaded = false
     private var lastAttempt: Date?
     private var lastFailed = false
     private var inFlight = false
@@ -94,12 +100,30 @@ final class LogShipper {
         lastAttempt = now
         defer { inFlight = false }
         var sentLines = 0
-        for _ in 0..<4 {
+        for _ in 0..<(fileChunk == nil ? 4 : 16) {
             guard ShipGate.mayContinue(cancelled: Task.isCancelled, force: force, enabled: enabled, captured: cfg, current: config(),
                                        generation: gen, currentGeneration: generation) else {
                 return "Stopped"
             }
-            guard let batch = LogShipping.nextBatch(entries: entries(), after: lastID) else { break }
+            let batch: LogShipping.Batch
+            var newCursor: LogCursor?
+            if let fileChunk = fileChunk {
+                if !fileCursorLoaded { fileCursor = loadCursor(); fileCursorLoaded = true }
+                guard let chunk = await fileChunk(fileCursor, LogShipping.maxBatchBytes) else { break }
+                let lines = chunk.text.split(separator: "\n", omittingEmptySubsequences: true)
+                let meaningful = lines.contains { !LogShipping.isShipperLine(String($0)) }
+                let body = chunk.dropped ? "# older lines were rotated away on the phone before they could be sent\n" + chunk.text : chunk.text
+                batch = LogShipping.Batch(text: body, lastID: 0, lines: chunk.lines)
+                newCursor = chunk.next
+                if !meaningful {
+                    fileCursor = chunk.next
+                    saveCursor(chunk.next)
+                    continue
+                }
+            } else {
+                guard let b = LogShipping.nextBatch(entries: entries(), after: lastID) else { break }
+                batch = b
+            }
             let text = LogShipping.redacted(batch.text, secrets: [cfg.token])
             do {
                 try await send(text, cfg)
@@ -107,7 +131,12 @@ final class LogShipper {
                                        generation: gen, currentGeneration: generation) else {
                     return "Stopped"
                 }
-                lastID = batch.lastID
+                if let c = newCursor {
+                    fileCursor = c
+                    saveCursor(c)
+                } else {
+                    lastID = batch.lastID
+                }
                 sentLines += batch.lines
                 if lastFailed { onLog("\(LogShipping.uploadLinePrefix): sending again") }
                 lastFailed = false

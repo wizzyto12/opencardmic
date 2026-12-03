@@ -1085,6 +1085,7 @@ extension SyncController {
     /// The app is being terminated (applicationWillTerminate). Posts the "call recording is off" notice at once when
     /// that is the case; a normal suspension never reaches this.
     func appWillTerminate() {
+        logStore.flushSync()
         guard AppClosedWarning.shouldPost(callRecordingEnabled: callSettings.enabled,
                                           keepAliveRunning: silentAudio.isRunning || callSettings.backgroundServiceActive, terminating: true) else { return }
         Notifier.postNow(id: AppClosedWarning.identifier, title: Copy.Calls.closedTitle, body: Copy.Calls.closedBody)
