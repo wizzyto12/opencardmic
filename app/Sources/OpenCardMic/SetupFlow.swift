@@ -22,10 +22,10 @@ enum SetupStage: Equatable {
     case pairing
     case deviceDone
 
-    /// Stages that need the whole sheet (camera, keyboard); the rest hug their content.
+    /// Stages that need the whole sheet (the keyboard); the rest hug their content, at least the board's 490 pt.
     var needsLargeSheet: Bool {
         switch self {
-        case .scanServer, .manualServer: return true
+        case .manualServer: return true
         default: return false
         }
     }

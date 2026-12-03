@@ -43,10 +43,20 @@ final class ScreenshotTests: XCTestCase {
     func testHomeLocked() throws { try shoot("home-locked") }
     func testHomeOffline() throws { try shoot("home-offline") }
     func testHomeUpdate() throws { try shoot("home-update") }
+    func testSetupChoose() throws { try shoot("setup-choose") }
     func testSetupScan() throws { try shoot("setup-scan") }
+    func testSetupManual() throws { try shoot("setup-manual") }
     func testSetupConfirm() throws { try shoot("setup-confirm") }
+    func testSetupConnected() throws { try shoot("setup-connected") }
+    func testSetupLooking() throws { try shoot("setup-looking") }
+    func testSetupNone() throws { try shoot("setup-none") }
     func testSetupFound() throws { try shoot("setup-found") }
+    func testSetupConnecting() throws { try shoot("setup-connecting") }
     func testSetupPairing() throws { try shoot("setup-pairing-2of5") }
+    func testSetupAuthenticating() throws { try shoot("setup-authenticating") }
+    func testSetupPaired() throws { try shoot("setup-paired") }
+    func testSetupTimeout() throws { try shoot("setup-timeout") }
+    func testSetupRefused() throws { try shoot("setup-refused") }
     func testSetupDone() throws { try shoot("setup-done") }
     func testUpdateReady() throws { try shoot("update-ready") }
     func testUpdateInstalling() throws { try shoot("update-installing") }

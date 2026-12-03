@@ -56,7 +56,7 @@ enum SheetDetentRule {
 /// Neutral marks fill from device presses; green and the check come only from authenticated success.
 enum PairingMarksMath {
     static let width = 240.0
-    static let height = 100.0
+    static let height = 104.0
     static let baseline = 52.0
     static let xs: [Double] = [46, 83, 120, 157, 194]
     /// The check polyline the five segments morph into (6 points, 5 segments).
@@ -70,9 +70,13 @@ enum PairingMarksMath {
     static let morphStart = 0.48
     static let morphSeconds = 0.57
     static let reducedSeconds = 0.20
+    /// Reduce Motion: the green and the check arrive at once (board: 90 ms), the whole result is over in 180 ms.
+    static let reducedSweep = 0.09
+    static let reducedTotal = 0.18
 
     static func clamp(_ v: Double) -> Double { return min(1, max(0, v)) }
-    static func ease(_ t: Double) -> Double { return t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2 }
+    /// The board's ease-out cubic.
+    static func ease(_ t: Double) -> Double { return 1 - pow(1 - t, 3) }
 
     /// How much a mark is filled, `elapsed` seconds after its press (negative: not pressed yet).
     static func fill(elapsed: Double, reduceMotion: Bool) -> Double {
@@ -89,14 +93,14 @@ enum PairingMarksMath {
     /// 0 neutral ... 1 green, for mark `index`, `elapsed` seconds after authenticated success.
     static func green(index: Int, elapsed: Double, reduceMotion: Bool) -> Double {
         guard elapsed >= 0 else { return 0 }
-        if reduceMotion { return clamp(elapsed / reducedSeconds) }
+        if reduceMotion { return clamp(elapsed / reducedSweep) }
         return clamp((elapsed - Double(index) * sweepStagger) / sweepSeconds)
     }
 
     /// 0 dots ... 1 check.
     static func morph(elapsed: Double, reduceMotion: Bool) -> Double {
         guard elapsed >= 0 else { return 0 }
-        if reduceMotion { return elapsed >= reducedSeconds ? 1 : 0 }
+        if reduceMotion { return elapsed >= reducedSweep ? 1 : 0 }
         return ease(clamp((elapsed - morphStart) / morphSeconds))
     }
 
@@ -111,7 +115,7 @@ enum PairingMarksMath {
 
     /// Seconds until the check has fully formed after success.
     static func total(reduceMotion: Bool) -> Double {
-        return reduceMotion ? reducedSeconds : morphStart + morphSeconds
+        return reduceMotion ? reducedTotal : morphStart + morphSeconds
     }
 
     /// New press times for a reported count: only marks that are new get a time; a repeated or lower count keeps what is

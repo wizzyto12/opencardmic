@@ -10,10 +10,20 @@ enum UIFixtureName: String, CaseIterable {
     case homeLocked = "home-locked"
     case homeOffline = "home-offline"
     case homeUpdate = "home-update"
+    case setupChoose = "setup-choose"
     case setupScan = "setup-scan"
+    case setupManual = "setup-manual"
     case setupConfirm = "setup-confirm"
+    case setupConnected = "setup-connected"
+    case setupLooking = "setup-looking"
+    case setupNone = "setup-none"
     case setupFound = "setup-found"
+    case setupConnecting = "setup-connecting"
     case setupPairing = "setup-pairing-2of5"
+    case setupAuthenticating = "setup-authenticating"
+    case setupPaired = "setup-paired"
+    case setupTimeout = "setup-timeout"
+    case setupRefused = "setup-refused"
     case setupDone = "setup-done"
     case updateReady = "update-ready"
     case updateInstalling = "update-installing"
@@ -53,10 +63,10 @@ enum UIFixture {
 
     static var presentation: UIFixturePresentation {
         switch current {
-        case .setupScan: return .setup(.serverOnly)
+        case .setupChoose, .setupScan, .setupManual, .setupConnected: return .setup(.serverOnly)
         case .setupConfirm: return .setup(.full)
-        case .setupFound, .setupDone: return .setup(.addDevice)
-        case .setupPairing: return .setup(.pairAgain)
+        case .setupLooking, .setupNone, .setupFound, .setupConnecting, .setupDone: return .setup(.addDevice)
+        case .setupPairing, .setupAuthenticating, .setupPaired, .setupTimeout, .setupRefused: return .setup(.full)
         case .updateReady, .updateInstalling, .updateDone: return .firmware
         case .settings, .settingsDeviceInfo, .logs: return .settings
         default: return .home
@@ -64,7 +74,16 @@ enum UIFixture {
     }
 
     /// Setup sheet: the server step the fixture starts on.
-    static var setupRoute: SetupRoute { return current == .setupScan ? .scan : .choose }
+    static var setupRoute: SetupRoute {
+        switch current {
+        case .setupScan: return .scan
+        case .setupManual: return .manual
+        default: return .choose
+        }
+    }
+
+    /// Setup sheet: a server was just confirmed (the "Server connected" result).
+    static var setupServerJustConnected: Bool { return current == .setupConnected }
 
     /// Setup sheet: the device was just added (the result step).
     static var setupDeviceJustAdded: Bool { return current == .setupDone }

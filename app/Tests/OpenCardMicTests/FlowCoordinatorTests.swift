@@ -76,10 +76,9 @@ final class SetupFlowTests: XCTestCase {
         XCTAssertEqual(stage(.serverOnly) { $0.pairingActive = true }, .pairing)
     }
 
-    func testLargeSheetOnlyForCameraAndKeyboard() {
-        XCTAssertTrue(SetupStage.scanServer.needsLargeSheet)
+    func testLargeSheetOnlyForTheKeyboard() {
         XCTAssertTrue(SetupStage.manualServer.needsLargeSheet)
-        for s in [SetupStage.chooseServer, .confirmServer, .serverDone, .searching, .found, .pairing, .deviceDone] {
+        for s in [SetupStage.chooseServer, .scanServer, .confirmServer, .serverDone, .searching, .found, .pairing, .deviceDone] {
             XCTAssertFalse(s.needsLargeSheet)
         }
     }

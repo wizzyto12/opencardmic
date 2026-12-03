@@ -9,13 +9,14 @@ struct SetupSheet: View {
     var close: () -> Void
 
     @State private var route: SetupRoute = UIFixture.setupRoute
-    @State private var serverJustConnected = false
+    @State private var serverJustConnected = UIFixture.setupServerJustConnected
     @State private var deviceJustAdded = UIFixture.setupDeviceJustAdded
     @State private var chosenSerial: String?
     @State private var url = ""
     @State private var token = ""
     @State private var cardsAtOpen = 0
     @State private var measured: CGFloat = 0
+    @State private var showFullAddress = false
 
     private var inputs: SetupInputs {
         return SetupInputs(entry: entry, route: route, hasProposal: controller.proposedSetup != nil,
@@ -30,9 +31,7 @@ struct SetupSheet: View {
     var body: some View {
         stageView
             .environment(\.sheetHeightSink, { (h: CGFloat) in measured = h })
-            .presentationDetents(stage.needsLargeSheet
-                                 ? [.large]
-                                 : [.height(SheetDetentRule.height(measured: measured, fallback: SheetDetentRule.fallback)), .large])
+            .presentationDetents(stage.needsLargeSheet ? [.large] : [.height(SetupSheetHeight.detent(measured: measured)), .large])
             .presentationDragIndicator(dismissable ? .visible : .hidden)
             .interactiveDismissDisabled(!dismissable)
             .onAppear {
@@ -53,7 +52,10 @@ struct SetupSheet: View {
                 if count > cardsAtOpen { deviceJustAdded = true }
             }
             .onChange(of: controller.addPhase) { phase in adoptFirstCandidate(phase) }
-            .onChange(of: stage) { announce($0) }
+            .onChange(of: stage) { newStage in
+                announce(newStage)
+                startPairingIfNeeded()
+            }
             .onChange(of: controller.pairingPhase) { announce(pairing: $0) }
     }
 
@@ -62,214 +64,219 @@ struct SetupSheet: View {
 
     // MARK: stages
 
+    private var title: String { return SetupDeviceCopy.navTitle(entry: entry, stage: stage) }
+    private var deviceModel: SetupDeviceModel? {
+        return SetupDeviceCopy.model(stage: stage, pairing: controller.pairingPhase, deviceName: deviceName)
+    }
+
+    /// One branch for every device stage keeps the art and the five marks mounted from the search to the result; the server
+    /// steps are their own views.
     @ViewBuilder
     private var stageView: some View {
-        switch stage {
-        case .chooseServer: chooseServer
-        case .scanServer: scanServer
-        case .manualServer: manualServer
-        case .confirmServer: confirmServer
-        case .serverDone:
-            ResultStep(kind: .success, deviceName: nil, title: "Server connected", caption: "Ready to upload recordings.",
-                       closeLabel: nil, onClose: close, primaryTitle: Copy.Pairing.done, primary: close)
-        case .searching: searching
-        case .noneFound:
-            ResultStep(kind: .neutral, deviceName: nil, title: "No device found",
-                       caption: "Keep it nearby and make sure it is on.", closeLabel: Copy.Pairing.cancel, onClose: dismissAll,
-                       primaryTitle: "Search Again", primary: { controller.startAddCard() })
-        case .found: found
-        case .connectingDevice:
-            SheetFrame(closeLabel: nil, onClose: dismissAll, content: {
-                VStack(spacing: 12) {
-                    SheetDeviceArt(small: true, color: controller.cardColors.effective(chosenSerial))
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text(Copy.Link.connecting).foregroundColor(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            })
-        case .deviceError(let message):
-            ResultStep(kind: .failure, deviceName: nil, title: "Couldn't connect to device", caption: message,
-                       closeLabel: Copy.Pairing.cancel, onClose: dismissAll, primaryTitle: "Search Again",
-                       primary: { controller.startAddCard() })
-        case .pairing: pairing
-        case .deviceDone:
-            ResultStep(kind: .success, deviceName: nil, title: "Device added", caption: Copy.Pairing.successCaption(deviceName),
-                       closeLabel: nil, onClose: close, primaryTitle: Copy.Pairing.done, primary: close)
+        if let model = deviceModel {
+            deviceStage(model)
+        } else {
+            switch stage {
+            case .chooseServer: chooseServer
+            case .scanServer: scanServer
+            case .manualServer: manualServer
+            case .confirmServer: confirmServer
+            default: serverDone
+            }
         }
     }
 
-    private var chooseServer: some View {
-        SheetFrame(closeLabel: Copy.Pairing.cancel, onClose: dismissAll, content: {
-            VStack(spacing: 12) {
-                Image(systemName: "externaldrive.badge.icloud")
-                    .font(.largeTitle)
-                    .foregroundColor(.secondary)
-                    .accessibilityHidden(true)
-                SheetTitle(text: "Connect Server")
-                SheetCaption(text: "Recordings are uploaded to a server you set up yourself.")
-                errorLine
+    private func deviceStage(_ model: SetupDeviceModel) -> some View {
+        let candidates = candidateList
+        let colorSerial = chosenSerial ?? controller.selectedSerial
+        return SetupFrame(title: title, cancelVisible: model.canCancel, onCancel: dismissAll, content: {
+            VStack(spacing: 0) {
+                SetupDeviceView(model: model, color: controller.cardColors.effective(colorSerial),
+                                serverLine: SetupDeviceCopy.showsServerLine(entry: entry, serverConfigured: controller.serverConfig != nil, stage: stage))
+                if stage == .found, candidates.count > 1, let current = resolve(candidates) {
+                    Picker("Device", selection: Binding(get: { current.serial }, set: { chosenSerial = $0 })) {
+                        ForEach(candidates) { item in Text("\(item.name) · SN \(item.serial)").tag(item.serial) }
+                    }
+                    .pickerStyle(.menu)
+                    .padding(.top, 8)
+                }
             }
         }, actions: {
-            PrimaryActionButton(title: "Scan QR Code") {
-                controller.clearSetupError()
-                controller.setCameraAccess(CameraAccess.current)
-                route = .scan
+            Group {
+                if let action = model.action {
+                    SetupPrimaryButton(title: action.title) { perform(action) }
+                } else {
+                    Color.clear
+                }
             }
-            SecondaryActionButton(title: "Enter Manually") {
-                controller.clearSetupError()
-                route = .manual
+            .frame(minHeight: SetupMetrics.actionsMinHeight)
+            .padding(.top, 24)
+        })
+        .onAppear { startPairingIfNeeded() }
+    }
+
+    private var chooseServer: some View {
+        SetupFrame(title: title, onCancel: dismissAll, content: {
+            VStack(spacing: 0) {
+                SetupServerSymbol()
+                SetupTitle(text: Copy.Setup.chooseTitle, centered: true)
+                errorLine.padding(.top, 12)
             }
+        }, actions: {
+            VStack(spacing: 10) {
+                SetupPrimaryButton(title: Copy.Setup.scanQR) {
+                    controller.clearSetupError()
+                    controller.setCameraAccess(CameraAccess.current)
+                    route = .scan
+                }
+                SetupSecondaryButton(title: Copy.Setup.enterManually) {
+                    controller.clearSetupError()
+                    route = .manual
+                }
+            }
+            .padding(.top, 24)
         })
     }
 
     private var scanServer: some View {
-        SheetFrame(closeLabel: Copy.Pairing.cancel, onClose: dismissAll, content: {
-            VStack(spacing: 12) {
-                SheetTitle(text: "Scan QR Code")
-                switch controller.cameraAccess {
-                case .authorized, .notDetermined:
-                    QRScannerView(onCode: { code in
-                        Task { @MainActor in handleCode(code) }
-                    }, onAccess: { access in
-                        Task { @MainActor in controller.setCameraAccess(access) }
-                    })
-                    .frame(height: 320)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                case .denied:
-                    SheetCaption(text: "Camera access is off.")
-                    SecondaryActionButton(title: "Allow in Settings") { controller.openAppSettings() }
-                case .unavailable:
-                    SheetCaption(text: "Camera unavailable.")
-                }
-                errorLine
+        SetupFrame(title: title, onCancel: dismissAll, backVisible: true, onBack: backToChoice, content: {
+            VStack(spacing: 0) {
+                scanner
+                    .padding(.top, 14)
+                    .padding(.bottom, 18)
+                SetupTitle(text: Copy.Setup.scanTitle)
+                SetupCaption(text: Copy.Setup.scanCaption)
+                errorLine.padding(.top, 12)
             }
         }, actions: {
-            SecondaryActionButton(title: "Enter Manually") {
-                controller.clearSetupError()
-                route = .manual
+            HStack {
+                Button(Copy.Setup.enterManually) {
+                    controller.clearSetupError()
+                    route = .manual
+                }
+                .font(.body.weight(.medium))
+                .frame(minHeight: 44)
+                Spacer(minLength: 0)
             }
+            .padding(.top, 12)
         })
     }
 
-    private var manualServer: some View {
-        SheetFrame(closeLabel: Copy.Pairing.cancel, onClose: dismissAll, content: {
-            VStack(spacing: 12) {
-                SheetTitle(text: "Server")
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Address").font(.footnote).foregroundColor(.secondary)
-                    TextField("https://example.com", text: $url)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .textFieldStyle(.roundedBorder)
-                    Text("Key").font(.footnote).foregroundColor(.secondary).padding(.top, 6)
-                    SecureField("Access key", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .textFieldStyle(.roundedBorder)
+    /// The camera in the board's 1.4:1 rounded frame, with the square scan mark over it.
+    private var scanner: some View {
+        ZStack {
+            Color(red: 0x11 / 255, green: 0x11 / 255, blue: 0x14 / 255)
+            switch controller.cameraAccess {
+            case .authorized, .notDetermined:
+                QRScannerView(onCode: { code in
+                    Task { @MainActor in handleCode(code) }
+                }, onAccess: { access in
+                    Task { @MainActor in controller.setCameraAccess(access) }
+                })
+            case .denied, .unavailable:
+                VStack {
+                    Spacer()
+                    Text(controller.cameraAccess == .denied ? Copy.Setup.cameraDenied : Copy.Setup.cameraUnavailable)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
                 }
-                errorLine
+            }
+            RoundedRectangle(cornerRadius: SetupMetrics.scannerRadius, style: .continuous)
+                .strokeBorder(Color(red: 0xb6 / 255, green: 0xb6 / 255, blue: 0xbf / 255), lineWidth: 2)
+                .frame(width: 120, height: 120)
+                .overlay(Image(systemName: "qrcode").font(.system(size: 44)).foregroundColor(Color(white: 0.87)).opacity(controller.cameraAccess == .authorized ? 0 : 1))
+                .accessibilityHidden(true)
+        }
+        .aspectRatio(1.4, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: SetupMetrics.scannerRadius, style: .continuous))
+        .accessibilityLabel("Camera preview")
+    }
+
+    private var manualServer: some View {
+        SetupFrame(title: title, onCancel: dismissAll, backVisible: true, onBack: backToChoice, content: {
+            VStack(alignment: .leading, spacing: 0) {
+                SetupTitle(text: Copy.Setup.manualTitle)
+                fieldLabel(Copy.Setup.address).padding(.top, 16)
+                TextField("https://example.com", text: $url)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .setupField()
+                    .padding(.top, 7)
+                fieldLabel(Copy.Setup.accessKey).padding(.top, 16)
+                SecureField(Copy.Setup.accessKey, text: $token)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .setupField()
+                    .padding(.top, 7)
+                errorLine.padding(.top, 12)
             }
         }, actions: {
-            PrimaryActionButton(title: "Continue") { saveManual() }
+            SetupPrimaryButton(title: Copy.Setup.continueTitle) { saveManual() }
                 .disabled(!canSaveManual)
-            SecondaryActionButton(title: "Back") {
-                controller.clearSetupError()
-                token = ""
-                route = .choose
-            }
+                .padding(.top, 16)
         })
+    }
+
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundColor(.secondary)
     }
 
     @ViewBuilder
     private var confirmServer: some View {
         if let proposal = controller.proposedSetup {
-            SheetFrame(closeLabel: nil, onClose: dismissAll, content: {
-                VStack(spacing: 12) {
-                    SheetTitle(text: "Connect to \(proposal.host)?")
-                    SheetCaption(text: proposal.config.url)
-                    SheetCaption(text: "Only connect to a server you set up yourself.")
-                    if let old = proposal.replacingHost {
-                        SheetCaption(text: "This replaces the current server (\(old)).")
-                    }
-                    errorLine
-                }
-            }, actions: {
-                PrimaryActionButton(title: "Connect") { controller.confirmProposedSetup() }
-                SecondaryActionButton(title: "Cancel") {
-                    controller.dismissProposedSetup()
-                    if route != .choose || entry == .serverOnly || entry == .full { route = .choose }
-                }
-            })
-        }
-    }
-
-    private var searching: some View {
-        SheetFrame(closeLabel: Copy.Pairing.cancel, onClose: dismissAll, content: {
-            VStack(spacing: 12) {
-                SheetDeviceArt(color: nil)
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Looking for your device…").foregroundColor(.secondary)
-                }
-                .accessibilityElement(children: .combine)
-            }
-        })
-        .onAppear {
-            if controller.addPhase == nil { controller.startAddCard() }
-        }
-    }
-
-    @ViewBuilder
-    private var found: some View {
-        if case .candidates(let list) = controller.addPhase, let candidate = resolve(list) {
-            SheetFrame(closeLabel: Copy.Pairing.cancel, onClose: dismissAll, content: {
-                VStack(spacing: 12) {
-                    SheetDeviceArt(color: controller.cardColors.effective(candidate.serial))
-                    SheetTitle(text: candidate.name)
-                    Text("SN \(candidate.serial)")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+            SetupFrame(title: title, onCancel: { controller.dismissProposedSetup(); dismissAll() }, backVisible: true,
+                       onBack: { controller.dismissProposedSetup(); route = .choose }, content: {
+                VStack(spacing: 0) {
+                    SetupServerSymbol()
+                    SetupTitle(text: Copy.Setup.confirmTitle)
+                    Text(proposal.host)
+                        .font(.system(size: 17, weight: .semibold))
+                        .tracking(-0.3)
                         .textSelection(.enabled)
-                    if list.count > 1 {
-                        Picker("Device", selection: Binding(get: { candidate.serial }, set: { chosenSerial = $0 })) {
-                            ForEach(list) { item in Text("\(item.name) · SN \(item.serial)").tag(item.serial) }
-                        }
-                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 18)
+                    DisclosureGroup(isExpanded: $showFullAddress) {
+                        Text(proposal.config.url)
+                            .font(.subheadline)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    } label: {
+                        Text(Copy.Setup.fullAddress).font(.footnote).foregroundColor(.accentColor)
                     }
+                    .padding(.top, 14)
+                    SetupCaption(text: Copy.Setup.confirmCaption).padding(.top, 6)
+                    if let old = proposal.replacingHost {
+                        Text(Copy.Setup.replaces(old))
+                            .font(.footnote)
+                            .foregroundColor(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 10)
+                    }
+                    errorLine.padding(.top, 12)
                 }
             }, actions: {
-                PrimaryActionButton(title: "Connect") {
-                    chosenSerial = candidate.serial
-                    controller.confirmCandidate(candidate)
-                }
+                SetupPrimaryButton(title: Copy.Setup.connect) { controller.confirmProposedSetup() }
+                    .padding(.top, 24)
             })
         }
     }
 
-    /// The pairing attempt stays one mounted view from the intro to the success mark. Unlocking the device that needs
-    /// pairing is the user's own tap (Pair on Home, or finishing Add); the attempt starts here at once.
-    @ViewBuilder
-    private var pairing: some View {
-        switch controller.pairingPhase {
-        case .intro, .waiting, .authenticating, .success:
-            PairingStage(deviceName: deviceName, phase: controller.pairingPhase,
-                         installed: controller.pairingContext == .firmwareInstalled, color: controller.selectedColor,
-                         closeLabel: Copy.Pairing.close, onCancel: dismissAll, onDone: dismissAll)
-                .onAppear {
-                    if controller.pairingPhase == .intro { controller.pairDevice(context: controller.pairingContext) }
-                }
-        case .timedOut:
-            ResultStep(kind: .neutral, deviceName: deviceName, title: Copy.Pairing.timedOutTitle, caption: Copy.Pairing.timedOutCaption,
-                       closeLabel: Copy.Pairing.close, onClose: dismissAll, primaryTitle: Copy.Pairing.tryAgain,
-                       primary: { controller.pairDevice(context: controller.pairingContext) })
-        case .refused:
-            ResultStep(kind: .neutral, deviceName: deviceName, title: Copy.Pairing.refusedTitle, caption: Copy.Pairing.refusedCaption,
-                       closeLabel: Copy.Pairing.close, onClose: dismissAll, primaryTitle: Copy.Pairing.tryAgain,
-                       primary: { controller.pairDevice(context: controller.pairingContext) })
-        }
+    private var serverDone: some View {
+        SetupFrame(title: title, cancelVisible: false, onCancel: dismissAll, content: {
+            VStack(spacing: 0) {
+                SetupSuccessIcon()
+                SetupTitle(text: Copy.Setup.serverDoneTitle, centered: true)
+                SetupCaption(text: Copy.Setup.serverDoneCaption, centered: true)
+            }
+        }, actions: {
+            SetupPrimaryButton(title: Copy.Setup.done, action: close)
+                .padding(.top, 24)
+        })
     }
 
     @ViewBuilder
@@ -278,8 +285,47 @@ struct SetupSheet: View {
             Label(error, systemImage: "exclamationmark.circle")
                 .font(.subheadline)
                 .foregroundColor(.red)
-                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    // MARK: device actions
+
+    private var candidateList: [Candidate] {
+        if case .candidates(let list) = controller.addPhase { return list }
+        return []
+    }
+
+    private func perform(_ action: SetupDeviceAction) {
+        switch action {
+        case .connect:
+            guard let candidate = resolve(candidateList) else { return }
+            chosenSerial = candidate.serial
+            controller.confirmCandidate(candidate)
+        case .done:
+            dismissAll()
+        case .searchAgain:
+            controller.startAddCard()
+        case .tryAgain:
+            switch stage {
+            case .pairing: controller.pairDevice(context: controller.pairingContext)
+            default: controller.startAddCard()
+            }
+        }
+    }
+
+    /// The pairing attempt starts at once when the stage appears (Pair or the finished Add was the consent).
+    private func startPairingIfNeeded() {
+        if stage == .pairing && controller.pairingPhase == .intro {
+            controller.pairDevice(context: controller.pairingContext)
+        }
+        if stage == .searching && controller.addPhase == nil { controller.startAddCard() }
+    }
+
+    private func backToChoice() {
+        controller.clearSetupError()
+        token = ""
+        route = .choose
     }
 
     // MARK: actions

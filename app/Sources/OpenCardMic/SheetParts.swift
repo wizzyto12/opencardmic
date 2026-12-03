@@ -224,6 +224,7 @@ struct PairingMarks: View {
     var presses: Int
     var succeeded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @State private var pressTimes: [Date?] = Array(repeating: nil, count: PairingFlow.requiredPresses)
     @State private var successAt: Date?
 
@@ -253,7 +254,9 @@ struct PairingMarks: View {
     private func draw(_ context: GraphicsContext, now: Date) {
         let success = successAt.map { now.timeIntervalSince($0) } ?? -1
         let m = PairingMarksMath.morph(elapsed: success, reduceMotion: reduceMotion)
-        let ink = Color.primary
+        let ink = PairingMarkColors.ink(dark: scheme == .dark)
+        let greenColor = PairingMarkColors.green(dark: scheme == .dark)
+        let outlineColor = PairingMarkColors.outline(dark: scheme == .dark)
         for i in 0..<PairingFlow.requiredPresses {
             let pressed = pressTimes[i].map { now.timeIntervalSince($0) } ?? -1
             let fill = PairingMarksMath.fill(elapsed: pressed, reduceMotion: reduceMotion)
@@ -265,8 +268,8 @@ struct PairingMarks: View {
             ctx.translateBy(x: cx, y: cy)
             ctx.scaleBy(x: scale, y: scale)
             ctx.translateBy(x: -cx, y: -cy)
-            let outline = Path(ellipseIn: CGRect(x: cx - 6.25, y: cy - 6.25, width: 12.5, height: 12.5))
-            ctx.stroke(outline, with: .color(Color.secondary.opacity(1 - m)), lineWidth: 1.5)
+            let outline = Path(ellipseIn: CGRect(x: cx - 7, y: cy - 7, width: 14, height: 14))
+            ctx.stroke(outline, with: .color(outlineColor.opacity(1 - m)), lineWidth: 1.7)
             guard fill > 0 || m > 0 else { continue }
             var line = Path()
             line.move(to: CGPoint(x: seg.x1, y: seg.y1))
@@ -274,7 +277,7 @@ struct PairingMarks: View {
             let style = StrokeStyle(lineWidth: PairingMarksMath.strokeWidth(morph: m), lineCap: .round, lineJoin: .round)
             let alpha = max(fill, m)
             ctx.stroke(line, with: .color(ink.opacity(alpha * (1 - green))), style: style)
-            ctx.stroke(line, with: .color(Color.green.opacity(alpha * green)), style: style)
+            ctx.stroke(line, with: .color(greenColor.opacity(alpha * green)), style: style)
         }
     }
 }
@@ -365,4 +368,11 @@ struct PairingStage: View {
             }
         })
     }
+}
+
+/// The board's mark colours: #dedee4 marks, #73e19b green and #96969f outlines in dark mode; the system equivalents in light.
+enum PairingMarkColors {
+    static func ink(dark: Bool) -> Color { return dark ? Color(red: 222 / 255, green: 222 / 255, blue: 228 / 255) : Color(uiColor: .darkGray) }
+    static func green(dark: Bool) -> Color { return dark ? Color(red: 115 / 255, green: 225 / 255, blue: 155 / 255) : Color(uiColor: .systemGreen) }
+    static func outline(dark: Bool) -> Color { return dark ? Color(red: 150 / 255, green: 150 / 255, blue: 159 / 255) : Color(uiColor: .systemGray) }
 }

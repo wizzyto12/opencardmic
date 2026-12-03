@@ -2274,10 +2274,12 @@ final class PairingMarksTests: XCTestCase {
         XCTAssertEqual(M.green(index: 4, elapsed: 0.5, reduceMotion: false), 1)
         XCTAssertEqual(M.morph(elapsed: 0.4, reduceMotion: false), 0, "the check forms only after the sweep started")
         XCTAssertEqual(M.morph(elapsed: 1.05, reduceMotion: false), 1, accuracy: 1e-9)
+        XCTAssertEqual(M.morph(elapsed: 0.48 + 0.285, reduceMotion: false), 0.875, accuracy: 1e-9, "the board's ease-out cubic: 1 - (1 - 0.5)^3")
         XCTAssertEqual(M.total(reduceMotion: false), 1.05, accuracy: 1e-9)
-        XCTAssertEqual(M.morph(elapsed: 0.1, reduceMotion: true), 0)
-        XCTAssertEqual(M.morph(elapsed: 0.2, reduceMotion: true), 1)
-        XCTAssertEqual(M.green(index: 3, elapsed: 0.2, reduceMotion: true), 1, "Reduce Motion: no stagger")
+        XCTAssertEqual(M.morph(elapsed: 0.05, reduceMotion: true), 0)
+        XCTAssertEqual(M.morph(elapsed: 0.09, reduceMotion: true), 1, "Reduce Motion: the check at 90 ms")
+        XCTAssertEqual(M.total(reduceMotion: true), 0.18, accuracy: 1e-9)
+        XCTAssertEqual(M.green(index: 3, elapsed: 0.09, reduceMotion: true), 1, "Reduce Motion: no stagger")
     }
 
     func testGeometryStartsAsDotsAndEndsAsOneCheckPolyline() {
@@ -2391,5 +2393,85 @@ final class CardColorTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(CardColorStore.self, from: data), store)
         store.forget(serial: "S1")
         XCTAssertNil(store.effective("S1"))
+    }
+}
+
+final class SetupCopyTests: XCTestCase {
+    private func model(_ stage: SetupStage, _ pairing: PairingPhase = .intro) -> SetupDeviceModel? {
+        return SetupDeviceCopy.model(stage: stage, pairing: pairing, deviceName: "AI Note-B20E")
+    }
+
+    func testEveryDeviceStageHasTheBoardsCopy() {
+        XCTAssertEqual(model(.searching)?.name, "Looking for devices…")
+        XCTAssertEqual(model(.searching)?.title, "Keep your device nearby.")
+        XCTAssertEqual(model(.searching)?.status, "Searching nearby")
+        XCTAssertNil(model(.searching)?.action)
+        let found = model(.found)
+        XCTAssertEqual(found?.title, "Ready to connect.")
+        XCTAssertEqual(found?.caption, "Connecting also starts pairing.")
+        XCTAssertEqual(found?.status, "Device found")
+        XCTAssertEqual(found?.action, .connect)
+        XCTAssertEqual(model(.connectingDevice)?.title, "Connecting…")
+        XCTAssertEqual(model(.connectingDevice)?.status, "Opening a secure connection")
+    }
+
+    func testPairingPhasesFillTheMarksFromDeviceReportsOnly() {
+        let two = model(.pairing, .waiting(presses: 2))
+        XCTAssertEqual(two?.title, "Press the device button 5 times.")
+        XCTAssertEqual(two?.caption, "Press quickly, one after another.")
+        XCTAssertEqual(two?.status, "2 of 5 presses")
+        XCTAssertEqual(two?.presses, 2)
+        XCTAssertFalse(two?.succeeded ?? true)
+        XCTAssertEqual(model(.pairing, .waiting(presses: nil))?.presses, 0)
+        XCTAssertEqual(model(.pairing, .waiting(presses: 99))?.presses, 5, "clamped")
+        let auth = model(.pairing, .authenticating)
+        XCTAssertEqual(auth?.status, "Waiting for device confirmation")
+        XCTAssertEqual(auth?.presses, 5)
+        XCTAssertFalse(auth?.succeeded ?? true, "five presses alone never turn green")
+        let paired = model(.pairing, .success)
+        XCTAssertEqual(paired?.title, "Device paired.")
+        XCTAssertEqual(paired?.status, "Ready to sync.")
+        XCTAssertEqual(paired?.action, .done)
+        XCTAssertTrue(paired?.succeeded ?? false)
+        XCTAssertFalse(paired?.canCancel ?? true, "Cancel goes away on success")
+    }
+
+    func testFailuresKeepTheDeviceAndOfferTryAgain() {
+        for (phase, title) in [(PairingPhase.timedOut, "Pairing timed out."), (.refused, "Pairing declined.")] {
+            let m = model(.pairing, phase)
+            XCTAssertEqual(m?.title, title)
+            XCTAssertEqual(m?.name, "AI Note-B20E")
+            XCTAssertEqual(m?.action, .tryAgain)
+            XCTAssertEqual(m?.status, "No success was reported")
+            XCTAssertEqual(m?.presses, 0)
+        }
+        XCTAssertEqual(model(.deviceError("x"))?.caption, "x")
+        XCTAssertEqual(model(.deviceDone)?.title, "Device added.")
+    }
+
+    func testServerStagesHaveNoDeviceModel() {
+        for stage in [SetupStage.chooseServer, .scanServer, .manualServer, .confirmServer, .serverDone] {
+            XCTAssertNil(model(stage), "\(stage)")
+        }
+    }
+
+    func testNavigationTitleBackAndServerLine() {
+        XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .full, stage: .found), "Set Up OpenCardMic")
+        XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .pairAgain, stage: .pairing), "Pair Device")
+        XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .addDevice, stage: .searching), "Add Device")
+        XCTAssertEqual(SetupDeviceCopy.navTitle(entry: .serverOnly, stage: .chooseServer), "Connect Server")
+        XCTAssertTrue(SetupDeviceCopy.showsBack(stage: .manualServer))
+        XCTAssertTrue(SetupDeviceCopy.showsBack(stage: .confirmServer))
+        XCTAssertFalse(SetupDeviceCopy.showsBack(stage: .chooseServer))
+        XCTAssertFalse(SetupDeviceCopy.showsBack(stage: .serverDone))
+        XCTAssertTrue(SetupDeviceCopy.showsServerLine(entry: .full, serverConfigured: true, stage: .pairing))
+        XCTAssertFalse(SetupDeviceCopy.showsServerLine(entry: .addDevice, serverConfigured: true, stage: .pairing))
+        XCTAssertFalse(SetupDeviceCopy.showsServerLine(entry: .full, serverConfigured: true, stage: .chooseServer))
+    }
+
+    func testSheetHeightIsAtLeastTheBoardsShell() {
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 0), 490)
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 300), 490)
+        XCTAssertEqual(SetupSheetHeight.detent(measured: 608), 608)
     }
 }

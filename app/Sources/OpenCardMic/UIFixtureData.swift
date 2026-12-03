@@ -105,9 +105,13 @@ enum UIFixtureData {
                       row("20261203_093000", minutesAgo: 95, seconds: 1260, phone: true, transfer: .queuedUpload)] + Array(uploaded.dropFirst())
         case .homeUpdate:
             s.firmware = .available(release("19.30.1"))
-        case .setupScan:
+        case .setupChoose, .setupScan, .setupManual:
             s.server = nil
             s.serverStatus = .notConfigured
+            s.cards = []
+            s.meta = [:]
+            s.rows = []
+        case .setupConnected:
             s.cards = []
             s.meta = [:]
             s.rows = []
@@ -118,15 +122,26 @@ enum UIFixtureData {
             s.meta = [:]
             s.rows = []
             s.proposal = ProposedSetup(config: serverConfig, source: .qr, replacingHost: nil)
-        case .setupFound:
+        case .setupLooking, .setupNone, .setupFound, .setupConnecting:
             s.cards = []
             s.meta = [:]
             s.rows = []
-            s.addPhase = .candidates([Candidate(serial: serial, name: "OpenCard", peripheralUUID: peripheral, rssi: -52)])
-        case .setupPairing:
+            switch name {
+            case .setupLooking: s.addPhase = .scanning
+            case .setupNone: s.addPhase = .noneFound
+            case .setupConnecting: s.addPhase = .connecting
+            default: s.addPhase = .candidates([Candidate(serial: serial, name: "OpenCard", peripheralUUID: peripheral, rssi: -52)])
+            }
+        case .setupPairing, .setupAuthenticating, .setupPaired, .setupTimeout, .setupRefused:
             s.lock = .needsPairing
             s.pairingPresented = true
-            s.pairingPhase = .waiting(presses: 2)
+            switch name {
+            case .setupAuthenticating: s.pairingPhase = .authenticating
+            case .setupPaired: s.pairingPhase = .success
+            case .setupTimeout: s.pairingPhase = .timedOut
+            case .setupRefused: s.pairingPhase = .refused
+            default: s.pairingPhase = .waiting(presses: 2)
+            }
         case .setupDone:
             break
         case .updateReady, .updateInstalling, .updateDone:
