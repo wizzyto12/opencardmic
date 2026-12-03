@@ -38,11 +38,13 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import catalog as catalog_mod
 import firmware as firmware_mod
+import live as live_mod
 
 VERSION = "1.0.0"
 API = 1
 
-NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")
+NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}\.asr$")  # card uploads
+ANY_NAME_RE = re.compile(r"^[0-9]{8}_[0-9]{6}(?:-live[0-9]{0,3})?\.asr$")  # card uploads and live recordings
 DEFAULT_MAX_UPLOAD_MB = 95  # stays under Cloudflare Free/Pro's 100 MB request body limit
 DEFAULT_READ_TIMEOUT = 60.0  # seconds a client may stay silent while sending a request
 CHUNK = 256 * 1024
@@ -63,6 +65,7 @@ class Config:
     max_body = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
     read_timeout = DEFAULT_READ_TIMEOUT
     converter = None
+    live = None
 
 
 # ===========================================================================
@@ -213,6 +216,12 @@ def fsync_dir(path: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+live_mod.OGG = type("Ogg", (), {
+    "ogg_page": staticmethod(ogg_page), "opus_head": staticmethod(opus_head),
+    "opus_tags": staticmethod(opus_tags), "packet_samples_48k": staticmethod(packet_samples_48k),
+    "fsync_dir": staticmethod(fsync_dir)})
 
 
 def convert_file_to_ogg(src: str, dst: str) -> tuple[int, int]:
@@ -866,7 +875,7 @@ def reconcile(limit=None):
         known = cat.states()
         todo = []
         for n in os.listdir(Config.dir):
-            if not NAME_RE.match(n) or not regular_size(os.path.join(Config.dir, n)):
+            if not ANY_NAME_RE.match(n) or not regular_size(os.path.join(Config.dir, n)):
                 continue
             row = known.get(n)
             if row and row["seq"] is not None:
@@ -901,6 +910,63 @@ def start_maintenance(interval=300.0, batch=50):
     return stop
 
 
+def _link_or_copy(src, dst):
+    """Atomically make dst a hard link (or copy) of src, so no byte is stored twice when possible."""
+    tmp = f"{dst}.live-{secrets.token_hex(4)}.part"
+    try:
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def publish_live_recording(s):
+    """Publish a finalized live session as a normal recording (source "live"): the catalog row and its
+    live metadata first, then the .asr/.ogg files, then the usual conversion/publish step that makes it
+    visible to consumers. Safe to repeat after a crash."""
+    cat = Config.catalog
+    asr_src = os.path.join(s.dir, live_mod.ASR_FILE)
+    ogg_src = os.path.join(s.dir, live_mod.AUDIO)
+    asr_size, asr_sha = sha256_file(asr_src)
+    snap = s.snapshot()
+    name = snap["recording_name"]
+    while True:
+        cur = regular_size(os.path.join(Config.dir, name))
+        if cur is None or sha256_file(os.path.join(Config.dir, name))[1] == asr_sha:
+            break
+        name = s.hub.rename_recording(s)
+    snap = s.snapshot()
+    with name_lock(name):
+        row = cat.upsert_pending(name, asr_size, asr_sha)
+        if row["deleted_at"] is None:
+            cat.set_live_meta(name, s.id, snap["gaps"], snap["gap_packets"] * snap["frame_ms"],
+                              snap["status"] == "interrupted")
+            if snap["call_meta"]:
+                cat.set_call_meta(name, snap["call_meta"])
+            dst = os.path.join(Config.dir, name)
+            if not regular_size(dst):
+                _link_or_copy(asr_src, dst)
+            if not ogg_valid(dst[:-4] + ".ogg"):
+                _link_or_copy(ogg_src, dst[:-4] + ".ogg")
+            fsync_dir(Config.dir)
+    publish(name)
+    with s.cond:
+        s.published_at = live_mod.iso_now()
+
+
+live_mod.HOOKS = type("Hooks", (), {
+    "parse_call_meta": staticmethod(lambda raw: parse_call_meta(raw)),
+    "name_taken": staticmethod(lambda name: bool(
+        Config.catalog.get_by_name(name) or os.path.lexists(os.path.join(Config.dir, name)))),
+    "publish": staticmethod(lambda s: publish_live_recording(s))})
+
+
 # ===========================================================================
 # HTTP
 # ===========================================================================
@@ -908,10 +974,16 @@ ACK_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/ack$")
 FILE_PATH = re.compile(r"^/v1/recordings/([0-9a-f-]{36})/files/([a-z]+)$")
 PHONE_LIST = "/v1/phone/recordings"
 PHONE_AUDIO = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})/audio$")
-PHONE_AUDIO_NAME = re.compile(r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}\.asr)/audio$")
+PHONE_AUDIO_NAME = re.compile(
+    r"^/v1/phone/recordings/by-name/([0-9]{8}_[0-9]{6}(?:-live[0-9]{0,3})?\.asr)/audio$")
+LIVE_CALL_PATH = re.compile(r"^/v1/recordings/([0-9]{8}_[0-9]{6}-live[0-9]{0,3}\.asr)/call$")
 PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
 PHONE_FW_LATEST = "/v1/phone/firmware/latest"
 PHONE_FW_PART = re.compile(r"^/v1/phone/firmware/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(main|mcu|wifi)$")
+LIVE_INGEST = "/v1/phone/live"
+LIVE_LIST = "/v1/live/sessions"
+LIVE_ITEM = re.compile(r"^/v1/live/sessions/([0-9a-f-]{36})$")
+LIVE_SUB = re.compile(r"^/v1/live/sessions/([0-9a-f-]{36})/(audio|stream|ws)$")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 STATUS_PATH = re.compile(r"^/v1/recordings/([^/]+)/status$")
 MAX_ACK_BODY = 4096
@@ -987,6 +1059,18 @@ def call_meta_obj(row):
     return json.loads(raw) if raw else None
 
 
+def source_of(row):
+    return "live" if row.get("source") == "live" else "card"
+
+
+def live_meta_obj(row):
+    """Gap statistics of a recording that came from a live session, else None."""
+    if row.get("source") != "live":
+        return None
+    return {"session_id": row.get("live_session_id"), "gaps": row.get("gap_count") or 0,
+            "gap_ms": row.get("gap_ms") or 0, "interrupted": bool(row.get("interrupted"))}
+
+
 class BadRequest(Exception):
     pass
 
@@ -1052,12 +1136,15 @@ class Handler(BaseHTTPRequestHandler):
             return ("consumer", consumer)
         return None
 
-    def _require(self, t0, kind=None):
-        """kind: None = any valid token, 'upload' or 'consumer' = that scope only."""
+    def _require(self, t0, kind=None, scope=None):
+        """kind: None = any valid token, 'upload' or 'consumer' = that scope only.
+        scope: a consumer must also hold this scope (live:read, recordings:read, ...)."""
         p = self._principal()
         if p is None:
             self._send(401, {"error": "unauthorized"}, close=True)
         elif kind and p[0] != kind:
+            self._send(403, {"error": "forbidden"}, close=True)
+        elif scope and p[0] == "consumer" and scope not in catalog_mod.consumer_scopes(p[1]):
             self._send(403, {"error": "forbidden"}, close=True)
         else:
             return p
@@ -1098,19 +1185,19 @@ class Handler(BaseHTTPRequestHandler):
             body = {"ok": True, "api": API, "server_id": Config.catalog.server_id,
                     "name": Config.name, "version": VERSION,
                     "capabilities": {"consumer_api": 1, "long_poll": True,
-                                     "formats": ["asr", "ogg"]},
+                                     "formats": ["asr", "ogg"], "live": 1},
                     "dir_writable": os.path.isdir(Config.dir) and os.access(Config.dir, os.W_OK),
                     "free_bytes": free}
             if p[0] == "consumer":
                 body["consumer"] = {"id": p[1]["id"], "name": p[1]["name"],
-                                    "scopes": catalog_mod.SCOPES}
+                                    "scopes": catalog_mod.consumer_scopes(p[1])}
             self._send(200, body)
         elif path == "/v1/recordings":
-            p = self._require(t0, "consumer")
+            p = self._require(t0, "consumer", "recordings:read")
             if p is not None:
                 self._list(p[1], parts)
         elif FILE_PATH.match(path):
-            p = self._require(t0, "consumer")
+            p = self._require(t0, "consumer", "recordings:read")
             if p is not None:
                 m = FILE_PATH.match(path)
                 self._download(m.group(1), m.group(2))
@@ -1139,6 +1226,23 @@ class Handler(BaseHTTPRequestHandler):
             if p is not None:
                 m = PHONE_FW_PART.match(path)
                 self._phone_fw_part(m.group(1), m.group(2), head=head)
+        elif path == LIVE_INGEST:
+            p = self._require(t0, "upload")
+            if p is not None:
+                self._live_ingest()
+        elif path == LIVE_LIST:
+            p = self._require(t0, "consumer", "live:read")
+            if p is not None:
+                self._live_list(p[1], parts)
+        elif LIVE_ITEM.match(path):
+            p = self._require(t0, "consumer", "live:read")
+            if p is not None:
+                self._live_detail(LIVE_ITEM.match(path).group(1))
+        elif LIVE_SUB.match(path):
+            p = self._require(t0, "consumer", "live:read")
+            if p is not None:
+                m = LIVE_SUB.match(path)
+                self._live_sub(p[1], m.group(1), m.group(2), parts)
         elif path == "/v1/missing" or path.startswith("/v1/recordings/") or path.startswith("/v1/phone/"):
             p = self._require(t0, "upload")
             if p is not None:
@@ -1148,7 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _status_of(self, name):
         """Upload-token status of a stored .asr: digest, ogg readiness, consumer ack counts."""
-        if not NAME_RE.match(name):
+        if not ANY_NAME_RE.match(name):
             return self._send(400, {"error": "bad_request"})
         cat = Config.catalog
         path = os.path.join(Config.dir, name)
@@ -1191,7 +1295,7 @@ class Handler(BaseHTTPRequestHandler):
                     before = base64.urlsafe_b64decode(q["cursor"][0] + "=" * (-len(q["cursor"][0]) % 4)).decode()
                 except Exception:
                     raise BadRequest("cursor") from None
-                if not NAME_RE.match(before):
+                if not ANY_NAME_RE.match(before):
                     raise BadRequest("cursor")
         except BadRequest:
             return self._send(400, {"error": "bad_request"})
@@ -1207,7 +1311,8 @@ class Handler(BaseHTTPRequestHandler):
                 "recorded_at_local": recorded_at_local(r["stem"]),
                 "size": size, "duration_sec": asr_duration_sec(path, size),
                 "ogg_ready": r["seq"] is not None, "audio_ready": regular_size(path) is not None,
-                "call": call_meta_obj(r), "consumers": cat.ack_counts(r["id"]),
+                "call": call_meta_obj(r), "source": source_of(r), "live": live_meta_obj(r),
+                "consumers": cat.ack_counts(r["id"]),
             })
         nxt = None
         if more and rows:
@@ -1403,12 +1508,146 @@ class Handler(BaseHTTPRequestHandler):
             "recorded_at_local": recorded_at_local(r["stem"]), "ready_at": r["ready_at"],
             "files": {"asr": {"size": r["asr_size"], "sha256": r["asr_sha256"]},
                       "ogg": {"size": r["ogg_size"], "sha256": r["ogg_sha256"]}},
-            "call": call_meta_obj(r),
+            "call": call_meta_obj(r), "source": source_of(r), "live": live_meta_obj(r),
         } for r in rows]
         last = rows[-1]["seq"] if rows else after
         self._send(200, {"server_id": cat.server_id, "items": items,
                          "next_cursor": catalog_mod.encode_cursor(cat.server_id, last),
                          "has_more": has_more})
+
+    def _ws_handshake(self, sndbuf=None):
+        """Upgrade this request to a WebSocket; None (after replying) when it is not a valid upgrade."""
+        h = self.headers
+        if ("websocket" not in h.get("Upgrade", "").lower()
+                or "upgrade" not in h.get("Connection", "").lower()):
+            self._send(426, {"error": "upgrade_required"}, close=True, headers={"Upgrade": "websocket"})
+            return None
+        key = h.get("Sec-WebSocket-Key", "").strip()
+        try:
+            key_ok = len(base64.b64decode(key, validate=True)) == 16
+        except ValueError:
+            key_ok = False
+        if not key_ok or h.get("Sec-WebSocket-Version", "").strip() != "13":
+            self._send(400, {"error": "bad_request"}, close=True, headers={"Sec-WebSocket-Version": "13"})
+            return None
+        if sndbuf:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                          "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                          + live_mod.ws_accept_key(key) + "\r\n\r\n").encode())
+        self._status = 101
+        self.close_connection = True
+        return live_mod.WebSocket(self.connection, write_timeout=live_mod.L.consumer_write_timeout)
+
+    def _live_ingest(self):
+        ws = self._ws_handshake()
+        if ws is not None:
+            live_mod.run_ingest(Config.live, ws)
+
+    def _live_list(self, consumer, parts):
+        cat, hub = Config.catalog, Config.live
+        q = parse_qs(parts.query, keep_blank_values=True)
+        try:
+            limit = self._int_param(q, "limit", 100, 1, 200)
+            wait = self._int_param(q, "wait", 0, 0, 30)
+            status = q.get("status", [None])[0]
+            if status is not None and status not in ("live", "interrupted", "ended"):
+                raise BadRequest("status")
+            after = cat.live_parse_cursor(q["after"][0]) if "after" in q else 0
+        except (BadRequest, catalog_mod.BadCursor):
+            return self._send(400, {"error": "bad_request"})
+        except catalog_mod.CursorReset:
+            return self._send(409, {"error": "cursor_reset_required"})
+        cid = consumer["id"]
+        rows = cat.live_list(after, limit + 1, status)
+        if not rows and wait > 0:
+            if not acquire_waiter(cid):
+                return self._send(429, {"error": "too_many_waiters"}, headers={"Retry-After": "5"})
+            try:
+                deadline = time.monotonic() + wait
+                with cat.live_cond:
+                    while True:
+                        rows = cat.live_list(after, limit + 1, status)
+                        remaining = deadline - time.monotonic()
+                        if rows or remaining <= 0:
+                            break
+                        cat.live_cond.wait(min(remaining, 1.0))
+                        if not self._consumer_active(cid):
+                            break
+            finally:
+                release_waiter(cid)
+        if not self._consumer_active(cid):
+            return self._send(401, {"error": "unauthorized"}, close=True)
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        items = [live_mod.session_json(r) for r in hub.snapshot_rows(rows)]
+        last = rows[-1]["n"] if rows else after
+        self._send(200, {"server_id": cat.server_id, "items": items,
+                         "next_cursor": catalog_mod.encode_cursor(cat.server_id, last),
+                         "has_more": has_more})
+
+    def _live_detail(self, sid):
+        row = Config.catalog.live_get(sid)
+        if row is None:
+            return self._send(404, {"error": "not_found"})
+        self._send(200, live_mod.session_json(Config.live.snapshot_rows([row])[0]))
+
+    def _live_sub(self, consumer, sid, what, parts):
+        hub = Config.live
+        s = hub.get(sid)
+        if s is None:
+            return self._send(404, {"error": "not_found"})
+        if what == "audio":
+            return self._live_audio(s)
+        origin = parse_qs(parts.query).get("from", ["live"])[0]
+        if origin not in ("start", "live"):
+            return self._send(400, {"error": "bad_request"})
+        cid = consumer["id"]
+        if not hub.acquire(hub.streams, cid, live_mod.L.max_streams_per_consumer,
+                           live_mod.L.max_streams_total):
+            return self._send(429, {"error": "too_many_streams"}, headers={"Retry-After": "5"})
+        try:
+            active = lambda: self._consumer_active(cid)  # noqa: E731
+            if what == "ws":
+                ws = self._ws_handshake(live_mod.L.consumer_sndbuf)
+                if ws is not None:
+                    live_mod.stream_ws(hub, s, ws, origin == "start", active)
+                return
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, live_mod.L.consumer_sndbuf)
+            self.connection.settimeout(live_mod.L.consumer_write_timeout)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/ogg")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self._status = 200
+            self.close_connection = True
+            try:
+                live_mod.stream_ogg(hub, s, self.connection, origin == "start", active)
+            except OSError as e:
+                log.info("live stream of %s ended: %s", sid, e)
+        finally:
+            hub.release_slot(hub.streams, cid)
+
+    def _live_audio(self, s):
+        snap = s.snapshot()
+        if snap["file_state"] != "ready":
+            if snap["file_state"] == "empty":
+                return self._send(404, {"error": "not_found"})
+            return self._send(409, {"error": "not_ready", "state": snap["file_state"]})
+        try:
+            fd = os.open(os.path.join(s.dir, live_mod.AUDIO),
+                         os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return self._send(404, {"error": "not_found"})
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size != snap["file_size"]:
+                return self._send(409, {"error": "not_ready", "state": "stale"})
+            self._serve_ranged(f, st.st_size, "audio/ogg", f'"{snap["file_sha256"]}"', "no-store",
+                               f'attachment; filename="{s.id}.ogg"', False)
 
     def _consumer_active(self, cid):
         c = Config.catalog.get_consumer(cid)
@@ -1511,7 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._done("-", "-", t0)
         m = ACK_PATH.match(parts.path)
         if m:
-            p = self._require(t0, "consumer")
+            p = self._require(t0, "consumer", "recordings:ack")
             if p is None:
                 return
             try:
@@ -1522,6 +1761,18 @@ class Handler(BaseHTTPRequestHandler):
                 log.exception("ack failed")
                 self._send(500, {"error": "internal error"}, close=True)
             return self._done("-", "-", t0)
+        mc = LIVE_CALL_PATH.match(parts.path)
+        if mc:
+            if self._require(t0, "upload"):
+                try:
+                    self._attach_live_call(mc.group(1))
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    self.close_connection = True
+                except Exception:
+                    log.exception("attaching call metadata failed")
+                    self._send(500, {"error": "internal error"}, close=True)
+                self._done(mc.group(1), "-", t0)
+            return
         if not self._require(t0, "upload"):
             return
         name = parts.path[len(prefix):]
@@ -1628,6 +1879,32 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             self._done(name, size, t0)
 
+    def _attach_live_call(self, name):
+        """PUT /v1/recordings/<live name>/call: the call-metadata object of the upload header, as JSON."""
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._send(400, {"error": "Content-Length required"}, close=True)
+        if not 0 < n <= CALL_MAX_BYTES:
+            return self._send(400, {"error": "bad_call_meta"}, close=True)
+        try:
+            meta = parse_call_meta(self.rfile.read(n).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self._send(400, {"error": "bad_call_meta"})
+        cat = Config.catalog
+        row = cat.live_get_by_name(name)
+        if row is None:
+            return self._send(404, {"error": "not_found"})
+        rec = cat.get_by_name(name)
+        if rec is not None and rec.get("source") == "live":
+            kept = bool(rec.get("call_meta"))
+            cat.set_call_meta(name, meta)
+        else:
+            s = Config.live.get(row["id"])
+            kept = not s.set_call(meta)
+            Config.live.persist(s)
+        self._send(200, {"status": "kept" if kept else "attached"})
+
     def _schedule(self, name):
         """Hand a durable raw recording to the background converter (best effort:
         reconcile() repairs anything that is not queued or fails)."""
@@ -1701,17 +1978,33 @@ def env_bool(name: str, default: bool) -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off", "")
 
 
-def consumer_cli(cat, args, out=None) -> int:
+def consumer_cli(cat, args, out=None, scopes=None) -> int:
     out = out or sys.stdout
-    usage = "usage: server.py consumer add <name> | rotate <id> | revoke <id> | list"
+    usage = ("usage: server.py consumer add <name> [--scopes a,b] | rotate <id> | revoke <id> | "
+             "scopes <id> a,b | list   (scopes: " + ", ".join(catalog_mod.ALL_SCOPES) + ")")
     if not args:
         print(usage, file=sys.stderr)
         return 2
     cmd, rest = args[0], args[1:]
     if cmd == "add" and len(rest) == 1 and rest[0].strip():
-        cid, token = cat.add_consumer(rest[0].strip())
+        try:
+            cid, token = cat.add_consumer(rest[0].strip(), scopes)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
         print(f"consumer_id: {cid}\ntoken: {token}\n(shown once; only its SHA-256 hash is stored)",
               file=out)
+        return 0
+    if cmd == "scopes" and len(rest) == 2:
+        try:
+            found = cat.set_consumer_scopes(rest[0], [x for x in rest[1].split(",") if x])
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        if not found:
+            print("unknown consumer_id", file=sys.stderr)
+            return 1
+        print(f"scopes of {rest[0]}: {rest[1]}", file=out)
         return 0
     if cmd == "rotate" and len(rest) == 1:
         try:
@@ -1734,7 +2027,8 @@ def consumer_cli(cat, args, out=None) -> int:
     if cmd == "list" and not rest:
         for c in cat.list_consumers():
             state = "revoked " + c["revoked_at"] if c["revoked_at"] else "active"
-            print(f"{c['id']}\t{c['name']}\t{state}\tcreated {c['created_at']}", file=out)
+            print(f"{c['id']}\t{c['name']}\t{state}\tcreated {c['created_at']}\t"
+                  f"scopes {','.join(catalog_mod.consumer_scopes(c))}", file=out)
         return 0
     print(usage, file=sys.stderr)
     return 2
@@ -1750,6 +2044,9 @@ def configure(directory, token, name="OpenCardMic", ogg=True):
     if Config.converter is not None:
         Config.converter.stop()
     Config.converter = Converter()
+    if Config.live is not None:
+        Config.live.stop()
+    Config.live = live_mod.LiveHub(Config.catalog, Config.dir)
 
 
 def main():
@@ -1776,6 +2073,8 @@ def main():
                     default=float(os.environ.get("OCM_READ_TIMEOUT", DEFAULT_READ_TIMEOUT)),
                     help="seconds a client may stay silent before its request is dropped "
                          "(env OCM_READ_TIMEOUT, default 60)")
+    ap.add_argument("--scopes", help="consumer add: comma-separated scopes (default recordings:read,"
+                    "recordings:ack; also live:read)")
     ap.add_argument("--id", help="firmware add: release id")
     ap.add_argument("--model", help="firmware add: device model")
     ap.add_argument("--serial-prefix", action="append", default=[], help="firmware add: serial prefix (repeatable)")
@@ -1791,7 +2090,7 @@ def main():
     if a.command == "consumer":
         os.makedirs(a.dir, exist_ok=True)
         cat = catalog_mod.Catalog(os.path.abspath(a.dir))
-        sys.exit(consumer_cli(cat, a.args))
+        sys.exit(consumer_cli(cat, a.args, scopes=[x for x in a.scopes.split(",") if x] if a.scopes else None))
     if a.command == "firmware":
         fw_parts = []
         for spec in a.part:
@@ -1832,6 +2131,7 @@ def main():
         log.info("pairing QR not logged (it contains the upload token); show it with: server.py qr --dir <dir> "
                  "(Docker: docker exec -it <container> python3 /app/server.py qr --dir /data)")
     start_maintenance()
+    Config.live.start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

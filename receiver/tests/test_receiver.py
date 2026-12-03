@@ -167,7 +167,8 @@ class Scopes(Base):
         self.assertEqual(h["consumer"], {"id": cid, "name": "Meeting Recorder",
                                          "scopes": ["recordings:read", "recordings:ack"]})
         self.assertEqual(h["capabilities"], {"consumer_api": 1, "long_poll": True,
-                                             "formats": ["asr", "ogg"]})
+                                             "formats": ["asr", "ogg"],
+                                             "live": 1})
         self.assertEqual(self.list(ctok)[0], 200)
 
 

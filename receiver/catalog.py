@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 
 STATE_DIR = ".opencardmic"
 DB_NAME = "catalog.sqlite3"
-SCOPES = ["recordings:read", "recordings:ack"]
+SCOPES = ["recordings:read", "recordings:ack"]  # scopes of a consumer created without --scopes
+ALL_SCOPES = ["recordings:read", "recordings:ack", "live:read"]
 ACK_RANK = {"downloaded": 1, "processed": 2}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -50,6 +51,37 @@ CREATE TABLE IF NOT EXISTS consumers (
   rotated_at TEXT,
   revoked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS live_sessions (
+  n INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  device_serial TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  end_reason TEXT,
+  ended_at TEXT,
+  sample_rate INTEGER NOT NULL,
+  channels INTEGER NOT NULL,
+  frame_ms INTEGER NOT NULL,
+  packet_bytes INTEGER NOT NULL,
+  card_filename TEXT,
+  recording_name TEXT,
+  call_meta TEXT,
+  published_at TEXT,
+  packets INTEGER NOT NULL DEFAULT 0,
+  next_seq INTEGER NOT NULL DEFAULT 0,
+  gaps INTEGER NOT NULL DEFAULT 0,
+  gap_packets INTEGER NOT NULL DEFAULT 0,
+  duplicates INTEGER NOT NULL DEFAULT 0,
+  connections INTEGER NOT NULL DEFAULT 0,
+  file_state TEXT NOT NULL DEFAULT 'none',
+  file_size INTEGER,
+  file_sha256 TEXT,
+  file_error TEXT,
+  finalized_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS live_sessions_name ON live_sessions(recording_name);
 CREATE TABLE IF NOT EXISTS acks (
   consumer_id TEXT NOT NULL,
   recording_id TEXT NOT NULL,
@@ -68,6 +100,12 @@ def utcnow() -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def consumer_scopes(row) -> list:
+    """Scopes of a consumer row: the stored list, or the default recordings scopes."""
+    raw = row.get("scopes") if row else None
+    return [x for x in raw.split(",") if x] if raw else list(SCOPES)
 
 
 def encode_cursor(server_id: str, seq: int) -> str:
@@ -89,6 +127,7 @@ class Catalog:
         self.path = os.path.join(state, DB_NAME)
         self._mu = threading.RLock()
         self.cond = threading.Condition()  # waiters for new ready recordings
+        self.live_cond = threading.Condition()  # waiters for new live sessions
         self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=30,
                                    isolation_level=None)
         self._db.row_factory = sqlite3.Row
@@ -99,6 +138,13 @@ class Catalog:
         for col in ("call_meta", "deleted_at"):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE recordings ADD COLUMN {col} TEXT")
+        for col, kind in (("source", "TEXT"), ("live_session_id", "TEXT"), ("gap_count", "INTEGER"),
+                          ("gap_ms", "INTEGER"), ("interrupted", "INTEGER")):
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE recordings ADD COLUMN {col} {kind}")
+        ccols = [r[1] for r in self._db.execute("PRAGMA table_info(consumers)").fetchall()]
+        if "scopes" not in ccols:  # NULL = the default recordings scopes
+            self._db.execute("ALTER TABLE consumers ADD COLUMN scopes TEXT")
         with self._tx() as db:
             row = db.execute("SELECT value FROM meta WHERE key='server_id'").fetchone()
             if row is None:
@@ -181,6 +227,13 @@ class Catalog:
         self.notify()
         return seq
 
+    def set_live_meta(self, name: str, session_id: str, gap_count: int, gap_ms: int,
+                      interrupted: bool) -> None:
+        """Mark a recording as a published live session (source "live") with its gap statistics."""
+        with self._tx() as db:
+            db.execute("UPDATE recordings SET source='live', live_session_id=?, gap_count=?, gap_ms=?, "
+                       "interrupted=? WHERE name=?", (session_id, gap_count, gap_ms, int(interrupted), name))
+
     def mark_failed(self, name: str, error: str) -> None:
         with self._tx() as db:
             db.execute("UPDATE recordings SET conv_state='failed', conv_error=?, attempted_at=? "
@@ -230,13 +283,28 @@ class Catalog:
         return seq_i
 
     # ----------------------------------------------------------------- consumers
-    def add_consumer(self, name: str):
+    def add_consumer(self, name: str, scopes=None):
         token = secrets.token_urlsafe(32)
         cid = str(uuid.uuid4())
         with self._tx() as db:
-            db.execute("INSERT INTO consumers (id,name,token_hash,created_at) VALUES (?,?,?,?)",
-                       (cid, name, hash_token(token), utcnow()))
+            db.execute("INSERT INTO consumers (id,name,token_hash,created_at,scopes) VALUES (?,?,?,?,?)",
+                       (cid, name, hash_token(token), utcnow(), self._scopes_text(scopes)))
         return cid, token
+
+    @staticmethod
+    def _scopes_text(scopes):
+        if scopes is None:
+            return None
+        scopes = list(dict.fromkeys(scopes))
+        if not scopes or any(s not in ALL_SCOPES for s in scopes):
+            raise ValueError("scopes must be a non-empty list of: " + ", ".join(ALL_SCOPES))
+        return ",".join(scopes)
+
+    def set_consumer_scopes(self, cid: str, scopes) -> bool:
+        text = self._scopes_text(scopes if scopes is not None else list(SCOPES))
+        with self._tx() as db:
+            cur = db.execute("UPDATE consumers SET scopes=? WHERE id=?", (text, cid))
+            return cur.rowcount > 0
 
     def get_consumer(self, cid: str):
         r = self._q("SELECT * FROM consumers WHERE id=?", (cid,))
@@ -261,7 +329,7 @@ class Catalog:
             return cur.rowcount > 0
 
     def list_consumers(self) -> list:
-        return self._q("SELECT id,name,created_at,rotated_at,revoked_at FROM consumers "
+        return self._q("SELECT id,name,created_at,rotated_at,revoked_at,scopes FROM consumers "
                        "ORDER BY created_at, id")
 
     def find_consumer_by_token(self, token: str):
@@ -309,3 +377,68 @@ class Catalog:
                 cur_state, acked_at = cur["state"], cur["acked_at"]
         return 200, {"ok": True, "consumer_id": consumer_id, "recording_id": recording_id,
                      "state": cur_state, "acked_at": acked_at}
+
+    # ----------------------------------------------------------------- live sessions
+    LIVE_COLS = ("device_serial", "started_at", "updated_at", "status", "end_reason", "ended_at",
+                 "card_filename", "recording_name", "call_meta", "published_at", "packets", "next_seq", "gaps", "gap_packets", "duplicates",
+                 "connections", "file_state", "file_size", "file_sha256", "file_error", "finalized_at")
+
+    def live_create(self, sid: str, serial: str, started_at: str, sample_rate: int, channels: int,
+                    frame_ms: int, packet_bytes: int, card_filename=None, recording_name=None,
+                    call_meta=None) -> dict:
+        now = utcnow()
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO live_sessions (id,device_serial,started_at,created_at,updated_at,status,"
+                "sample_rate,channels,frame_ms,packet_bytes,card_filename,recording_name,call_meta,"
+                "connections) VALUES (?,?,?,?,?,'live',?,?,?,?,?,?,?,1)",
+                (sid, serial, started_at, now, now, sample_rate, channels, frame_ms, packet_bytes,
+                 card_filename, recording_name, call_meta))
+        with self.live_cond:
+            self.live_cond.notify_all()
+        return self.live_get(sid)
+
+    def live_update(self, sid: str, **cols) -> None:
+        bad = [c for c in cols if c not in self.LIVE_COLS]
+        if bad:
+            raise ValueError("unknown column " + bad[0])
+        cols.setdefault("updated_at", utcnow())
+        sets = ",".join(f"{c}=?" for c in cols)
+        with self._tx() as db:
+            db.execute(f"UPDATE live_sessions SET {sets} WHERE id=?", (*cols.values(), sid))
+
+    def live_get(self, sid: str):
+        r = self._q("SELECT * FROM live_sessions WHERE id=?", (sid,))
+        return r[0] if r else None
+
+    def live_get_by_name(self, name: str):
+        r = self._q("SELECT * FROM live_sessions WHERE recording_name=?", (name,))
+        return r[0] if r else None
+
+    def live_head(self) -> int:
+        return self._q("SELECT COALESCE(MAX(n), 0) AS m FROM live_sessions")[0]["m"]
+
+    def live_list(self, after_n: int, limit: int, status=None) -> list:
+        if status:
+            return self._q("SELECT * FROM live_sessions WHERE n > ? AND status=? ORDER BY n LIMIT ?",
+                           (after_n, status, limit))
+        return self._q("SELECT * FROM live_sessions WHERE n > ? ORDER BY n LIMIT ?", (after_n, limit))
+
+    def live_open(self) -> list:
+        """Sessions that still need work after a restart: not closed for good, or file not final."""
+        return self._q("SELECT * FROM live_sessions WHERE status='live' "
+                       "OR file_state IN ('none','pending') "
+                       "OR (file_state='ready' AND published_at IS NULL) ORDER BY n")
+
+    def live_parse_cursor(self, cursor: str) -> int:
+        try:
+            raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+            sid, _, n = raw.rpartition(":")
+            n_i = int(n)
+            if not sid or n_i < 0:
+                raise ValueError
+        except Exception:
+            raise BadCursor() from None
+        if sid != self.server_id or n_i > self.live_head():
+            raise CursorReset()
+        return n_i

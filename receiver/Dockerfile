@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 RUN useradd --uid 10001 --create-home ocm && mkdir /data && chown ocm /data
-COPY server.py catalog.py firmware.py /app/
+COPY server.py catalog.py firmware.py live.py /app/
 USER ocm
 ENV OCM_DIR=/data
 VOLUME /data
