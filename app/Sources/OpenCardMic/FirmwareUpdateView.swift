@@ -158,6 +158,7 @@ struct FirmwareUpdateSheet: View {
                        closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
                        primary: { controller.pairDevice(context: .firmwareInstalled) })
         default:
+            // MERGE: replace with SetupDeviceView (pol-setup 2b8f674) using SetupDeviceCopy.model for the update's pair-again.
             PairingStage(deviceName: name, phase: controller.pairingPhase, installed: true, color: controller.selectedColor, closeLabel: "Close",
                          onCancel: {
                              controller.cancelPairing()
