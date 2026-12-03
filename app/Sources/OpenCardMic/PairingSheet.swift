@@ -11,7 +11,7 @@ struct PairingSheet: View {
 
     var body: some View {
         content
-            .sheetStyle(height: SheetHeights.height(SheetHeights.pairing(for: controller.pairingPhase)))
+            .sheetStyle()
             .onChange(of: controller.pairingPhase) { phase in
                 announce(phase)
             }
@@ -25,7 +25,6 @@ struct PairingSheet: View {
                 VStack(spacing: 12) {
                     SheetDeviceArt()
                     SheetTitle(text: name)
-                    SheetCaption(text: Copy.Pairing.introCaption)
                 }
             }, actions: {
                 PrimaryActionButton(title: Copy.Pairing.pair) { controller.pairDevice() }

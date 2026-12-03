@@ -3,24 +3,31 @@ import SwiftUI
 struct AddDeviceSheet: View {
     @ObservedObject var controller: SyncController
     @State private var chosenSerial: String?
-    @State private var measured: CGFloat = 0
 
     var body: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                VStack(spacing: 20) {
-                    content
+        NavigationStack {
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: 16) {
+                        content
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
+                    .reportsSheetHeight(extra: proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 26)
-                .padding(.top, 36)
-                .padding(.bottom, 24)
-                .reportsSheetHeight(bottomInset: proxy.safeAreaInsets.bottom)
+                .bounceOnlyWhenNeeded()
+            }
+            .navigationTitle("Add Device")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(Copy.Pairing.cancel) { controller.cancelAddCard() }
+                }
             }
         }
-        .onPreferenceChange(SheetContentHeight.self) { measured = $0 }
-        .presentationDetents([.height(SheetDetentRule.height(measured: measured, fallback: 420)), .large])
-        .presentationDragIndicator(.visible)
+        .sheetStyle()
         .onAppear { adoptFirstCandidate(controller.addPhase) }
         .onChange(of: controller.addPhase) { phase in
             adoptFirstCandidate(phase)
@@ -41,27 +48,19 @@ struct AddDeviceSheet: View {
             case .candidates(let list):
                 candidateContent(list)
             case .connecting:
-                ProgressView()
-                Text("Connecting…")
-                    .font(.title2.weight(.semibold))
-                Button("Cancel") { controller.cancelAddCard() }
-                    .buttonStyle(TileSecondaryStyle())
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(Copy.Link.connecting).foregroundColor(.secondary)
+                }
+                .accessibilityElement(children: .combine)
             case .error(let message):
                 Image(systemName: "exclamationmark.circle")
                     .font(.largeTitle)
-                    .foregroundColor(.red)
-                    .accessibilityHidden(true)
-                Text("Couldn't connect to device")
-                    .font(.title2.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                Text(message)
-                    .font(.subheadline)
                     .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                Button("Search Again") { controller.startAddCard() }
-                    .buttonStyle(TileProminentStyle())
-                Button("Cancel") { controller.cancelAddCard() }
-                    .buttonStyle(TileSecondaryStyle())
+                    .accessibilityHidden(true)
+                SheetTitle(text: "Couldn't connect to device")
+                SheetCaption(text: message)
+                PrimaryActionButton(title: "Search Again") { controller.startAddCard() }
             case .scanning, .noneFound:
                 ProgressView()
             }
@@ -73,22 +72,20 @@ struct AddDeviceSheet: View {
     @ViewBuilder
     private func candidateContent(_ list: [Candidate]) -> some View {
         if let candidate = resolve(list) {
-            DeviceGlyph(width: 102, height: 75)
-            Text(candidate.name)
-                .font(.title2.weight(.semibold))
-                .multilineTextAlignment(.center)
-            Text("SN \(candidate.serial)")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.center)
+            SheetDeviceArt()
+            VStack(spacing: 4) {
+                SheetTitle(text: candidate.name)
+                Text("SN \(candidate.serial)")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.center)
+            }
             if list.count > 1 {
                 chooser(list, selected: candidate)
             }
-            Button("Connect") { controller.confirmCandidate(candidate) }
-                .buttonStyle(TileProminentStyle())
-            Button("Not Now") { controller.cancelAddCard() }
-                .buttonStyle(TileSecondaryStyle())
+            PrimaryActionButton(title: "Connect") { controller.confirmCandidate(candidate) }
+            SecondaryActionButton(title: "Not Now") { controller.cancelAddCard() }
         } else {
             ProgressView()
         }
@@ -102,22 +99,11 @@ struct AddDeviceSheet: View {
     }
 
     private func chooser(_ list: [Candidate], selected: Candidate) -> some View {
-        Menu {
+        Picker("Device", selection: Binding(get: { selected.serial }, set: { chosenSerial = $0 })) {
             ForEach(list) { item in
-                Button {
-                    chosenSerial = item.serial
-                } label: {
-                    if item.serial == selected.serial {
-                        Label("\(item.name) · SN \(item.serial)", systemImage: "checkmark")
-                    } else {
-                        Text("\(item.name) · SN \(item.serial)")
-                    }
-                }
+                Text("\(item.name) · SN \(item.serial)").tag(item.serial)
             }
-        } label: {
-            Label("Choose Another Device", systemImage: "chevron.up.chevron.down")
-                .font(.subheadline)
-                .frame(minHeight: 44)
         }
+        .pickerStyle(.menu)
     }
 }

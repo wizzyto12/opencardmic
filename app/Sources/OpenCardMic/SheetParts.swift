@@ -3,64 +3,94 @@ import UIKit
 
 /// Shared frame of the pairing and firmware sheets: 26 pt side insets, a close control, safe-area bottom spacing.
 /// Scrolls instead of clipping at large accessibility sizes.
-/// The content height of a sheet including the bottom safe-area inset, published by `SheetFrame` and read by `SheetStyle`.
-struct SheetContentHeight: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+enum SheetHost { case sheet, pushed }
+
+private struct SheetHostKey: EnvironmentKey { static let defaultValue: SheetHost = .sheet }
+private struct SheetHeightSinkKey: EnvironmentKey { static let defaultValue: ((CGFloat) -> Void)? = nil }
+
+extension EnvironmentValues {
+    /// Where the shared sheet content is shown: in a bottom sheet or pushed into the Settings navigation stack.
+    var sheetHost: SheetHost {
+        get { self[SheetHostKey.self] }
+        set { self[SheetHostKey.self] = newValue }
+    }
+    /// Receives the natural height of the sheet content (including its bars and the bottom inset).
+    var sheetHeightSink: ((CGFloat) -> Void)? {
+        get { self[SheetHeightSinkKey.self] }
+        set { self[SheetHeightSinkKey.self] = newValue }
+    }
 }
 
-extension View {
-    /// Reports this view's height plus the bottom safe-area inset as the sheet's natural height.
-    func reportsSheetHeight(bottomInset: CGFloat) -> some View {
-        background(GeometryReader { g in
-            Color.clear.preference(key: SheetContentHeight.self, value: (g.size.height + bottomInset).rounded(.up))
+struct SheetHeightReporter: ViewModifier {
+    var extra: CGFloat
+    @Environment(\.sheetHeightSink) private var sink
+
+    func body(content: Content) -> some View {
+        content.background(GeometryReader { g in
+            let h = (g.size.height + extra).rounded(.up)
+            Color.clear
+                .onAppear { sink?(h) }
+                .onChange(of: h) { sink?($0) }
         })
     }
 }
 
+extension View {
+    /// Reports this view's height plus `extra` (bars and bottom inset) as the sheet's natural height.
+    func reportsSheetHeight(extra: CGFloat) -> some View { modifier(SheetHeightReporter(extra: extra)) }
+
+    @ViewBuilder
+    func bounceOnlyWhenNeeded() -> some View {
+        if #available(iOS 16.4, *) { scrollBounceBehavior(.basedOnSize) } else { self }
+    }
+}
+
+/// Shared frame of the pairing and firmware sheets: a system navigation bar with a Cancel/Close item, scrolling content and
+/// the actions below it. Pushed into Settings it is plain scrolling content under the navigation bar the stack already has.
 struct SheetFrame<Content: View, Actions: View>: View {
     var closeLabel: String?
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
     @ViewBuilder var actions: () -> Actions
+    @Environment(\.sheetHost) private var host
 
     var body: some View {
-        GeometryReader { proxy in
-            frame(bottomInset: proxy.safeAreaInsets.bottom)
+        if host == .pushed {
+            scroll(extra: 0)
+                .background(Color(uiColor: .systemGroupedBackground))
+        } else {
+            NavigationStack {
+                GeometryReader { proxy in
+                    scroll(extra: proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom)
+                }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if let label = closeLabel {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(label == Copy.Pairing.close ? Copy.Pairing.cancel : "Close", action: onClose)
+                                .accessibilityLabel(label)
+                        }
+                    }
+                }
+                .toolbar(closeLabel == nil ? .hidden : .automatic, for: .navigationBar)
+            }
         }
     }
 
-    private func frame(bottomInset: CGFloat) -> some View {
-        ZStack(alignment: .topTrailing) {
-            ScrollView {
-                VStack(spacing: 14) {
-                    content()
-                        .frame(maxWidth: .infinity)
-                    actions()
-                        .padding(.top, 10)
-                }
-                .padding(.horizontal, 26)
-                .padding(.top, 52)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity)
-                .reportsSheetHeight(bottomInset: bottomInset)
+    private func scroll(extra: CGFloat) -> some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                content()
+                    .frame(maxWidth: .infinity)
+                actions()
             }
-            if let label = closeLabel {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.footnote.weight(.bold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(Color(uiColor: .tertiarySystemFill)))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 10)
-                .padding(.trailing, 14)
-                .accessibilityLabel(label)
-            }
+            .padding(.horizontal, 20)
+            .padding(.top, host == .sheet && closeLabel == nil ? 28 : 8)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity)
+            .reportsSheetHeight(extra: extra)
         }
+        .bounceOnlyWhenNeeded()
     }
 }
 
@@ -70,42 +100,35 @@ extension SheetFrame where Actions == EmptyView {
     }
 }
 
+/// System sheet presentation: the detent is the measured content height, `.large` stays available, corners and chrome are
+/// the system's. A running, non-cancelable phase turns dismissal off.
 struct SheetStyle: ViewModifier {
-    /// Fallback until the content has been measured.
-    var height: CGFloat
     var dismissable: Bool
     @State private var measured: CGFloat = 0
 
     func body(content: Content) -> some View {
-        // The detent is the measured content height (plus the bottom inset), so nothing is cut off at any text size; the
-        // sheet's own scroll view covers content taller than the screen, and `.large` stays available.
-        let styled = content
-            .onPreferenceChange(SheetContentHeight.self) { measured = $0 }
-            .presentationDetents([.height(SheetDetentRule.height(measured: measured, fallback: height)), .large])
+        content
+            .environment(\.sheetHeightSink, { (h: CGFloat) in measured = h })
+            .presentationDetents([.height(SheetDetentRule.height(measured: measured, fallback: SheetDetentRule.fallback)), .large])
             .presentationDragIndicator(dismissable ? .visible : .hidden)
             .interactiveDismissDisabled(!dismissable)
-        if #available(iOS 16.4, *) {
-            styled.presentationCornerRadius(32)
-        } else {
-            styled
-        }
     }
 }
 
 extension View {
-    /// `height` comes from `SheetHeights` (reference 390 x 844 screen); the detent change animates 0.35 s ease-in-out.
-    func sheetStyle(height: CGFloat, dismissable: Bool = true) -> some View {
-        modifier(SheetStyle(height: height, dismissable: dismissable))
+    func sheetStyle(dismissable: Bool = true) -> some View {
+        modifier(SheetStyle(dismissable: dismissable))
     }
 }
 
-/// The device illustration used by both sheets: the app's rectangle + waveform glyph, larger.
+/// A compact device identifier for sheet content.
 struct SheetDeviceArt: View {
     var small = false
+    @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
 
     var body: some View {
-        DeviceGlyph(width: small ? 84 : 118, height: small ? 62 : 87)
-            .padding(.vertical, small ? 6 : 12)
+        DeviceGlyph(width: (small ? 44 : 56) * unit, height: (small ? 32 : 41) * unit)
+            .accessibilityHidden(true)
     }
 }
 
@@ -113,9 +136,11 @@ struct PrimaryActionButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(title, action: action)
-            .buttonStyle(TileProminentStyle())
-            .frame(minHeight: 50)
+        Button(action: action) {
+            Text(title).frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
     }
 }
 
@@ -123,8 +148,11 @@ struct SecondaryActionButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(title, action: action)
-            .buttonStyle(TileSecondaryStyle())
+        Button(action: action) {
+            Text(title).frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
     }
 }
 
@@ -155,13 +183,12 @@ struct ResultStep: View {
                     CheckmarkPop()
                 case .failure:
                     Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 44))
+                        .font(.largeTitle)
                         .foregroundColor(.secondary)
                         .accessibilityHidden(true)
                 case .neutral:
                     EmptyView()
                 }
-                SheetDeviceArt(small: true)
                 SheetTitle(text: title)
                 if let caption = caption { SheetCaption(text: caption) }
             }
@@ -282,7 +309,8 @@ struct CheckmarkPop: View {
 
     var body: some View {
         Image(systemName: "checkmark.circle")
-            .font(.system(size: 44))
+            .font(.system(.largeTitle))
+            .imageScale(.large)
             .foregroundColor(.green)
             .opacity(shown ? 1 : 0)
             .scaleEffect(shown || reduceMotion ? 1 : CGFloat(PairingMotion.checkmarkStartScale))
@@ -317,7 +345,6 @@ struct PairingProgressStep: View {
                 Text(deviceName)
                     .font(.footnote)
                     .foregroundColor(.secondary)
-                SheetDeviceArt(small: true)
                 if installed {
                     SheetTitle(text: Copy.Pairing.installedTitle)
                     SheetCaption(text: Copy.Pairing.installedCaption)

@@ -7,6 +7,7 @@ struct FirmwareUpdateSheet: View {
     @ObservedObject var controller: SyncController
     @ObservedObject var model: FirmwareUpdateModel
     var close: () -> Void
+    @Environment(\.sheetHost) private var host
 
     init(controller: SyncController, close: @escaping () -> Void) {
         self.controller = controller
@@ -21,24 +22,6 @@ struct FirmwareUpdateSheet: View {
         return false
     }
 
-    private var heightKind: SheetHeights.Update {
-        switch model.state {
-        case .ready:
-            if let release = controller.firmwareStatus.release,
-               controller.firmwareSlot(release).text != nil { return .blocked }
-            return .available
-        case .running(let p):
-            switch p.phase {
-            case .downloading: return .downloading
-            case .installing: return .installing
-            case .restarting: return .restartingOrUpdated
-            }
-        case .done: return .restartingOrUpdated
-        case .failed, .verifying: return .failed
-        case .pairing: return .pairing
-        }
-    }
-
     private var versionText: String? {
         guard let release = controller.firmwareStatus.release else { return nil }
         guard let current = controller.firmwareVersion else { return "v\(release.version)" }
@@ -47,7 +30,8 @@ struct FirmwareUpdateSheet: View {
 
     var body: some View {
         content
-            .sheetStyle(height: SheetHeights.height(heightKind), dismissable: !isRunning)
+            .sheetStyle(dismissable: !isRunning)
+            .modifier(PushedFirmwareChrome(active: host == .pushed, locked: isRunning))
             .onAppear { controller.firmwareScreenOpened() }
             .onDisappear { controller.firmwareScreenClosed() }
             .task {
@@ -107,37 +91,35 @@ struct FirmwareUpdateSheet: View {
             TimelineView(.periodic(from: Date(), by: 3)) { _ in
                 let slot = controller.firmwareSlot(release)
                 SheetFrame(closeLabel: "Close", onClose: close, content: {
-                    Text(name).font(.footnote).foregroundColor(.secondary)
-                    SheetDeviceArt()
-                    SheetTitle(text: controller.firmwareStatus.isRequired ? "Update required" : "Update available")
-                    if let versionText = versionText {
-                        Text(versionText)
-                            .font(.footnote.monospacedDigit())
-                            .foregroundColor(.secondary)
-                            .accessibilityLabel("Update from \(controller.firmwareVersion?.description ?? "current") to \(release.version.description)")
+                    VStack(spacing: 6) {
+                        SheetTitle(text: controller.firmwareStatus.isRequired ? Copy.Update.required : Copy.Update.available)
+                        Text(name).font(.subheadline).foregroundColor(.secondary)
+                        if let versionText = versionText {
+                            Text(versionText)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundColor(.secondary)
+                                .accessibilityLabel("Update from \(controller.firmwareVersion?.description ?? "current") to \(release.version.description)")
+                        }
+                        if let reason = slot.text {
+                            Text(reason)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
+                        }
                     }
-                    Text(slot.text ?? " ")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(minHeight: 22)
-                        .fixedSize(horizontal: false, vertical: true)
                 }, actions: {
-                    Button("Install") { controller.startFirmwareUpdate() }
-                        .buttonStyle(TileProminentStyle())
-                        .frame(minHeight: 50)
+                    PrimaryActionButton(title: Copy.Update.install) { controller.startFirmwareUpdate() }
                         .disabled(!slot.installEnabled || controller.firmwareBusy)
-                    Button("Later", action: close)
-                        .buttonStyle(TileSecondaryStyle())
+                    SecondaryActionButton(title: Copy.Update.later, action: close)
                 })
             }
         } else {
             SheetFrame(closeLabel: "Close", onClose: close, content: {
-                SheetDeviceArt()
-                SheetTitle(text: "Up to date")
+                SheetTitle(text: Copy.Update.upToDate)
             }, actions: {
-                Button("Done", action: close)
-                    .buttonStyle(TileSecondaryStyle())
+                SecondaryActionButton(title: Copy.Pairing.done, action: close)
             })
         }
     }
@@ -147,8 +129,7 @@ struct FirmwareUpdateSheet: View {
     private func running(_ progress: FirmwareProgress) -> some View {
         let measured = !(progress.phase == .installing && !progress.cancelable)
         return SheetFrame(closeLabel: nil, onClose: close, content: {
-            Text(name).font(.footnote).foregroundColor(.secondary)
-            SheetDeviceArt(small: true)
+            Text(name).font(.subheadline).foregroundColor(.secondary)
             switch progress.phase {
             case .restarting:
                 SheetTitle(text: "Restarting the device")
@@ -168,14 +149,8 @@ struct FirmwareUpdateSheet: View {
                 .multilineTextAlignment(.center)
             }
         }, actions: {
-            // The slot keeps its height when Cancel goes away, so nothing above it moves.
-            if progress.phase != .restarting {
-                if progress.cancelable {
-                    Button("Cancel") { controller.cancelFirmwareUpdate() }
-                        .buttonStyle(TileSecondaryStyle())
-                } else {
-                    Color.clear.frame(height: 44)
-                }
+            if progress.phase != .restarting, progress.cancelable {
+                SecondaryActionButton(title: Copy.Pairing.cancel) { controller.cancelFirmwareUpdate() }
             }
         })
     }
@@ -185,7 +160,6 @@ struct FirmwareUpdateSheet: View {
         VStack(spacing: 8) {
             if measured {
                 ProgressView(value: min(1, max(0, progress.fraction.isFinite ? progress.fraction : 0)))
-                    .tint(.blue)
                     .accessibilityLabel(label)
                     .accessibilityValue("\(progress.percent) percent")
                 HStack {
@@ -200,7 +174,6 @@ struct FirmwareUpdateSheet: View {
                 // Verification has no measured progress: a full bar would read as "done".
                 ProgressView()
                     .progressViewStyle(.linear)
-                    .tint(.blue)
                     .accessibilityLabel(label)
             }
         }
@@ -226,6 +199,52 @@ struct FirmwareUpdateSheet: View {
                                     controller.cancelPairing()
                                     close()
                                 })
+        }
+    }
+}
+
+/// Pushed into Settings, the update has the navigation bar's title, and while it can't be cancelled the back button and the
+/// swipe-back gesture are off.
+struct PushedFirmwareChrome: ViewModifier {
+    var active: Bool
+    var locked: Bool
+
+    func body(content: Content) -> some View {
+        if active {
+            content
+                .navigationTitle(Copy.DeviceInfo.firmwareHeader)
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationBarBackButtonHidden(locked)
+                .background(PopGestureLock(locked: locked))
+        } else {
+            content
+        }
+    }
+}
+
+/// Turns the interactive pop gesture of the hosting navigation controller off while `locked`.
+struct PopGestureLock: UIViewControllerRepresentable {
+    var locked: Bool
+
+    func makeUIViewController(context: Context) -> Holder { Holder() }
+
+    func updateUIViewController(_ controller: Holder, context: Context) {
+        controller.locked = locked
+        controller.apply()
+    }
+
+    final class Holder: UIViewController {
+        var locked = false
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            apply()
+        }
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+        }
+        func apply() {
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = !locked
         }
     }
 }

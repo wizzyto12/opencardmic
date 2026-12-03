@@ -18,22 +18,6 @@ struct DeviceGlyph: View {
     }
 }
 
-struct SurfaceBackground: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
-            )
-    }
-}
-
-extension View {
-    func heroSurface() -> some View {
-        modifier(SurfaceBackground())
-    }
-}
-
 struct ForgetDeviceDialog: ViewModifier {
     @ObservedObject var controller: SyncController
     @Binding var target: PairedCard?

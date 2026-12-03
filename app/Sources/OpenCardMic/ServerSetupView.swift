@@ -13,37 +13,29 @@ struct ServerSetupView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(spacing: 24) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 88, weight: .thin))
-                        .foregroundColor(.secondary)
-                        .padding(.top, 24)
-                        .accessibilityHidden(true)
+            Form {
+                Section {
                     Button { startScan() } label: {
                         Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                     }
-                    .buttonStyle(TileProminentStyle())
-                    Button { startManual() } label: {
+                    NavigationLink(value: SetupRoute.manual) {
                         Text("Enter Manually")
                     }
-                    .buttonStyle(TileSecondaryStyle())
+                } footer: {
                     if let error = controller.setupError {
                         Label(error, systemImage: "exclamationmark.circle")
-                            .font(.subheadline)
                             .foregroundColor(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(.horizontal, 26)
             }
             .navigationTitle("Connect Server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { close() }
                 }
             }
+            .onChange(of: path) { _ in controller.clearSetupError() }
             .navigationDestination(for: SetupRoute.self) { _ in
                 ManualServerForm(controller: controller, close: close)
             }
@@ -97,7 +89,7 @@ struct ScannerScreen: View {
                 .navigationTitle("Scan QR Code")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
+                    ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { onCancel() }
                     }
                 }
@@ -118,29 +110,43 @@ struct ScannerScreen: View {
                 .ignoresSafeArea()
             }
         case .denied:
-            VStack(spacing: 16) {
-                Image(systemName: "lock")
-                    .font(.largeTitle)
-                    .foregroundColor(.secondary)
-                    .accessibilityHidden(true)
-                Text("Camera access is off")
-                    .font(.title3.weight(.semibold))
+            CameraProblemView(title: "Camera access is off", symbol: "lock") {
                 Button("Allow in Settings") { controller.openAppSettings() }
-                    .buttonStyle(TileProminentStyle())
                 Button("Enter Manually") { onManual() }
-                    .buttonStyle(TileSecondaryStyle())
             }
-            .padding(26)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .unavailable:
-            VStack(spacing: 16) {
-                Text("Camera unavailable")
-                    .font(.title3.weight(.semibold))
+            CameraProblemView(title: "Camera unavailable", symbol: "camera") {
                 Button("Enter Manually") { onManual() }
-                    .buttonStyle(TileProminentStyle())
             }
-            .padding(26)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct CameraProblemView<Actions: View>: View {
+    var title: String
+    var symbol: String
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        if #available(iOS 17.0, *) {
+            ContentUnavailableView {
+                Label(title, systemImage: symbol)
+            } actions: {
+                actions()
+            }
+        } else {
+            ScrollView {
+                VStack(spacing: 16) {
+                    Image(systemName: symbol)
+                        .font(.largeTitle)
+                        .foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                    Text(title).font(.headline)
+                    actions().buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding()
+            }
         }
     }
 }
@@ -183,20 +189,15 @@ struct ManualServerForm: View {
                         .foregroundColor(.red)
                 }
             }
-            Section {
-                Button { save() } label: {
-                    Text("Save")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(!canSave)
-            }
-            .listRowBackground(Color.clear)
         }
         .navigationTitle("Server")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { save() }
+                    .disabled(!canSave)
+            }
+        }
         .onDisappear { token = "" }
     }
 
@@ -216,44 +217,36 @@ struct SetupConfirmationSheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text("Upload recordings to this server?")
-                        .font(.title2.bold())
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Server")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                        Text(proposal.host)
-                            .font(.title3.weight(.semibold))
-                            .textSelection(.enabled)
+            Form {
+                Section {
+                    LabeledContent("Server") {
+                        Text(proposal.host).textSelection(.enabled)
+                    }
+                    LabeledContent("Server address") {
                         Text(proposal.config.url)
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
                             .textSelection(.enabled)
+                            .multilineTextAlignment(.trailing)
                     }
-                    Text("Recordings from your devices will be uploaded to this server. Only connect to a server you set up yourself.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    if let old = proposal.replacingHost {
-                        Text("This replaces the current server (\(old)).")
-                            .font(.subheadline)
+                } header: {
+                    Text("Upload recordings to this server?")
+                        .textCase(nil)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Only connect to a server you set up yourself.")
+                        if let old = proposal.replacingHost {
+                            Text("Replaces the current server (\(old)).")
+                        }
                     }
-                    Button { onConnect() } label: {
-                        Text("Connect to \(proposal.host)")
-                    }
-                    .buttonStyle(TileProminentStyle())
-                    Button { onCancel() } label: {
-                        Text("Cancel")
-                    }
-                    .buttonStyle(TileSecondaryStyle())
                 }
-                .padding(26)
+                Section {
+                    Button("Connect to \(proposal.host)") { onConnect() }
+                    Button("Cancel", role: .cancel) { onCancel() }
+                }
             }
             .navigationTitle("Connect Server")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.large])
+        .presentationDetents([.medium, .large])
         .interactiveDismissDisabled()
     }
 }

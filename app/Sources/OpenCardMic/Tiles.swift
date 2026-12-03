@@ -7,34 +7,7 @@ enum TileIcon {
     case errorSymbol
 }
 
-struct TileProminentStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity, minHeight: 49)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.blue)
-            )
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
-    }
-}
-
-struct TileSecondaryStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .foregroundColor(.blue)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.4)
-    }
-}
-
+/// A status in grouped-list rows: the icon with the title and line as one row, the actions as ordinary button rows.
 struct RecoveryTile<Actions: View>: View {
     var icon: TileIcon
     var title: String
@@ -42,41 +15,38 @@ struct RecoveryTile<Actions: View>: View {
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        VStack(spacing: 16) {
-            iconView
-            VStack(spacing: 8) {
-                Text(title)
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                if let line = line {
-                    Text(line)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
+        Group {
+            HStack(spacing: 12) {
+                iconView
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let line = line {
+                        Text(line)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
+            .accessibilityElement(children: .combine)
             actions()
         }
-        .padding(22)
-        .frame(maxWidth: .infinity)
-        .heroSurface()
     }
 
     @ViewBuilder
     private var iconView: some View {
         switch icon {
         case .device:
-            DeviceGlyph()
+            DeviceGlyph(width: 28, height: 21)
         case .spinner:
             ProgressView()
         case .symbol(let name):
             Image(systemName: name)
-                .font(.largeTitle)
+                .imageScale(.large)
                 .foregroundColor(.secondary)
                 .accessibilityHidden(true)
         case .errorSymbol:
             Image(systemName: "exclamationmark.circle")
-                .font(.largeTitle)
+                .imageScale(.large)
                 .foregroundColor(.red)
                 .accessibilityHidden(true)
         }
@@ -94,34 +64,28 @@ struct AddingTile: View {
                 cancelButton
             }
         case .connecting:
-            RecoveryTile(icon: .spinner, title: "Connecting…", line: nil) {
+            RecoveryTile(icon: .spinner, title: Copy.Link.connecting, line: nil) {
                 cancelButton
             }
         case .noneFound:
             RecoveryTile(icon: .device, title: "No devices found", line: nil) {
-                VStack(spacing: 4) {
-                    searchAgainButton
-                    cancelButton
-                }
+                searchAgainButton
+                cancelButton
             }
         case .error(let message):
             RecoveryTile(icon: .errorSymbol, title: "Couldn't connect to device", line: message) {
-                VStack(spacing: 4) {
-                    searchAgainButton
-                    cancelButton
-                }
+                searchAgainButton
+                cancelButton
             }
         }
     }
 
     private var searchAgainButton: some View {
         Button("Search Again") { controller.startAddCard() }
-            .buttonStyle(TileProminentStyle())
     }
 
     private var cancelButton: some View {
         Button("Cancel") { controller.cancelAddCard() }
-            .buttonStyle(TileSecondaryStyle())
     }
 }
 
@@ -138,81 +102,27 @@ struct ServerBanner: View {
         switch kind {
         case .connectServer:
             Button { openSetup() } label: {
-                bannerLabel(icon: "qrcode", text: "Connect Server", tint: .primary)
+                Label("Connect Server", systemImage: "qrcode")
             }
-            .buttonStyle(.plain)
         case .wrongKey:
-            Button { openSetup() } label: {
-                ViewThatFits {
-                    HStack(spacing: 10) {
-                        Image(systemName: "key").foregroundColor(.red).accessibilityHidden(true)
-                        Text("Wrong server key").font(.subheadline)
-                        Spacer(minLength: 8)
-                        Text("Change Server").font(.subheadline).foregroundColor(.blue)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "key").foregroundColor(.red).accessibilityHidden(true)
-                            Text("Wrong server key").font(.subheadline)
-                        }
-                        Text("Change Server").font(.subheadline).foregroundColor(.blue)
-                    }
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Opens server setup")
+            Label("Wrong server key", systemImage: "key")
+                .foregroundColor(.red)
+            Button("Change Server") { openSetup() }
+                .accessibilityHint("Opens server setup")
         case .waiting(let count):
-            retryRow(text: HomeLogic.waitingText(count)) { controller.retryUploads() }
+            Label(HomeLogic.waitingText(count), systemImage: "externaldrive")
+            Button("Retry") { controller.retryUploads() }
+                .disabled(retryDisabled)
         case .unavailable:
-            retryRow(text: "Server unavailable") { controller.recheckServer() }
+            Label("Server unavailable", systemImage: "externaldrive")
+            Button("Retry") { controller.recheckServer() }
+                .disabled(retryDisabled)
         case .checking:
             HStack(spacing: 10) {
                 ProgressView()
-                Text("Checking server…").font(.subheadline)
-                Spacer(minLength: 0)
+                Text("Checking server…").foregroundColor(.secondary)
             }
-            .frame(minHeight: 44)
+            .accessibilityElement(children: .combine)
         }
-    }
-
-    private func bannerLabel(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .foregroundColor(tint)
-                .accessibilityHidden(true)
-            Text(text).font(.subheadline)
-            Spacer(minLength: 0)
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-    }
-
-    private func retryRow(text: String, action: @escaping () -> Void) -> some View {
-        ViewThatFits {
-            HStack(spacing: 10) {
-                Image(systemName: "externaldrive").foregroundColor(.secondary).accessibilityHidden(true)
-                Text(text).font(.subheadline)
-                Spacer(minLength: 8)
-                retryButton(action)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 10) {
-                    Image(systemName: "externaldrive").foregroundColor(.secondary).accessibilityHidden(true)
-                    Text(text).font(.subheadline)
-                }
-                retryButton(action)
-            }
-        }
-        .frame(minHeight: 44)
-    }
-
-    private func retryButton(_ action: @escaping () -> Void) -> some View {
-        Button("Retry", action: action)
-            .buttonStyle(.borderless)
-            .font(.subheadline.weight(.semibold))
-            .frame(minHeight: 44)
-            .disabled(retryDisabled)
     }
 }

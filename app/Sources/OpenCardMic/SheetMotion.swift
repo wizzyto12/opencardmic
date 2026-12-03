@@ -40,52 +40,10 @@ enum PairingMotion {
     }
 }
 
-/// Visible heights of the compact sheets, in points, as `.height(...)` values for a 390 x 844 reference screen (the
-/// spec's whole-sheet height minus the 34 pt bottom inset). Larger text and accessibility sizes use the full sheet.
-enum SheetHeights {
-    static let bottomInsetReference: CGFloat = 34
-
-    /// Fallback until a sheet is measured: the detent includes the bottom inset, so the spec's whole-sheet height is used as is.
-    private static func ref(_ visible: CGFloat) -> CGFloat { return visible }
-
-    enum Pairing {
-        case introOrSuccess, presses, timeoutOrRefused
-    }
-
-    enum Update {
-        case available, blocked, downloading, installing, restartingOrUpdated, pairing, failed
-    }
-
-    static func height(_ s: Pairing) -> CGFloat {
-        switch s {
-        case .introOrSuccess: return ref(400)
-        case .presses: return ref(460)
-        case .timeoutOrRefused: return ref(420)
-        }
-    }
-
-    static func height(_ s: Update) -> CGFloat {
-        switch s {
-        case .available: return ref(420)
-        case .blocked: return ref(440)
-        case .downloading: return ref(400)
-        case .installing: return ref(460)
-        case .restartingOrUpdated: return ref(340)
-        case .pairing: return ref(460)
-        case .failed: return ref(400)
-        }
-    }
-
-    static func pairing(for phase: PairingPhase) -> Pairing {
-        switch phase {
-        case .intro, .success: return .introOrSuccess
-        case .waiting, .authenticating: return .presses
-        case .timedOut, .refused: return .timeoutOrRefused
-        }
-    }
-}
-
 enum SheetDetentRule {
+    /// Used until the content has been measured.
+    static let fallback: CGFloat = 360
+
     /// The detent height: the measured natural height once known, the fallback before that. Never below the fallback
     /// minus nothing: a zero or tiny measurement (not laid out yet) is ignored.
     static func height(measured: CGFloat, fallback: CGFloat) -> CGFloat {
