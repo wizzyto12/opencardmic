@@ -83,8 +83,6 @@ The response to an upload token omits `consumer`. Existing health fields remain 
 }
 ```
 
-`source` and `live` are additive. `source` is `"card"` for a recording the phone uploaded from the card's storage and `"live"` for a recording saved from a live session (see [Live audio](#live-audio)). `live` is `null` for card recordings and otherwise `{"session_id": "<uuid>", "gaps": 1, "gap_ms": 600, "interrupted": false}`: how many gaps the stream had, how many milliseconds of audio were lost in them, and whether the session ended without the phone's `end` message. A live recording's `name` and `stem` carry a `-live` marker (`20261202_103000-live.asr`, or `-live2`, `-live3` when several start in the same second), so it never collides with a card upload of the same second. Both files follow the usual contract; lost audio is replaced by packets that decode to silence, so the timeline is exact. Older servers omit both fields; treat a missing `source` as `"card"`.
-
 `call` is additive and is `null` for recordings the phone did not start because of a phone call. When present, the phone started the recording automatically for a call. `direction` is `incoming` or `outgoing` (of the first call), the timestamps are UTC, `duration_sec` is the call length, and `calls` is how many calls overlapped during the recording. The app that carried the call (phone, WhatsApp, Viber) is not known. Older servers and older phones simply omit it; treat a missing `call` like `null`.
 
 ## Download
@@ -117,15 +115,17 @@ Acknowledgments never delete recordings on the server or card.
 
 ## Live audio
 
-Scope `live:read`. In live mode the card does not store a file, so the server's copy is the recording. The phone streams the card's Opus packets to the server while it records. The server saves them as they arrive, relays them raw to any number of consumers, and when the session ends it publishes the result as a normal recording (`source: "live"`, see above). The relay does no decoding or transcription.
+Scope `live:read`. The card can stream its audio in real time while it records (record mode 11). The card still keeps the complete file, so the live stream is a real-time copy and the official recording arrives later through `/v1/recordings`, like every card recording. The phone streams the card's Opus packets to the server while it records. The server saves them as they arrive, relays them raw to any number of consumers, and when the session ends it builds an Ogg Opus file for that session. The relay does no decoding or transcription, and live sessions never appear in `/v1/recordings`.
+
+To match a live session with its recording, use `card_filename`: the phone sends the card's file name (for example `20261203_133433.asr`) as soon as it knows it, and the session reports it. The recording in `/v1/recordings` has the same `name`. Filter the session list with `?card_filename=<name>` to find the session of a recording. The live copy can be incomplete (the phone had no internet, or the stream began late); the card's file is the complete one.
 
 Audio format: Opus packets of 80 bytes, 20 ms each, 16 kHz, stereo, with no header. Packets are numbered `seq` (u32, counting from 0 at the start of the recording). A gap in `seq` means packets were lost on the way, for example when the phone had no internet; the phone does not buffer them.
 
 ### Sessions
 
-`GET /v1/live/sessions?after=<cursor>&limit=100&wait=25&status=live`
+`GET /v1/live/sessions?after=<cursor>&limit=100&wait=25&status=live&card_filename=<name>`
 
-Lists sessions in creation order. `limit` accepts 1..200, `wait` 0..30 seconds (long-poll for new sessions, like recordings), and `status` filters on `live`, `interrupted` or `ended`. Cursors work like the recordings cursors (`400` for a malformed one, `409 cursor_reset_required` for one from another catalog). The list wakes for new sessions only; read a session or follow its stream to see it change.
+Lists sessions in creation order. `limit` accepts 1..200, `wait` 0..30 seconds (long-poll for new sessions, like recordings), `status` filters on `live`, `interrupted` or `ended`, and `card_filename` (a name like `20261203_133433.asr`, `400` otherwise) returns only the sessions linked to that card file. Cursors work like the recordings cursors (`400` for a malformed one, `409 cursor_reset_required` for one from another catalog). The list wakes for new sessions only; read a session or follow its stream to see it change.
 
 `GET /v1/live/sessions/<id>` returns one session. Unknown IDs get `404`.
 
@@ -140,8 +140,8 @@ Lists sessions in creation order. `limit` accepts 1..200, `wait` 0..30 seconds (
   "updated_at": "2026-12-02T08:41:12Z",
   "ended_at": "2026-12-02T08:41:12Z",
   "audio": {"codec": "opus", "sample_rate": 16000, "channels": 2, "frame_ms": 20, "packet_bytes": 80},
-  "card_filename": null,
-  "recording": {"name": "20261202_103000-live.asr", "published": true},
+  "card_filename": "20261202_103000.asr",
+  "recording_name": "20261202_103000",
   "packets": 32000,
   "next_seq": 32030,
   "duration_sec": 640.6,
@@ -154,11 +154,11 @@ Lists sessions in creation order. `limit` accepts 1..200, `wait` 0..30 seconds (
 ```
 
 - `status`: `live` while the phone is connected, `interrupted` after the connection dropped without `end` (the same session may resume within 60 seconds), `ended` after the phone sent `end`. An interrupted session is finalized when the resume window passes, keeps the status `interrupted`, and cannot resume afterwards.
+- `card_filename` is the card's file name once the phone has sent it (`null` before). `recording_name` is only the phone's local-time label of the session start (`YYYYMMDD_HHMMSS`); it is not unique and is not a file name.
 - `started_at` is the phone's clock as sent. `duration_sec` is the timeline (`next_seq` x 20 ms); `received_sec` is the audio actually received.
-- `file.state` is `none` while the session is open, `pending` while the file is built, then `ready` (`size`, `sha256` set), `empty` (no audio arrived, nothing is published), `failed`, or `expired` (the live copy was removed, see retention below).
-- `recording.published` becomes true once the recording is in `/v1/recordings`. A session is published exactly once, after finalization. A failed publication is retried with a growing delay; if Ogg conversion is switched off on the server (`--no-ogg`) the session stays unpublished until it is switched on again.
+- `file.state` is `none` while the session is open, `pending` while the file is built, then `ready` (`size`, `sha256` set), `empty` (no audio arrived), `failed`, or `expired` (the live copy was removed, see retention below).
 
-Retention: the server keeps a session's spool and saved Ogg for 7 days after publication (`--live-retention-days` or `OCM_LIVE_RETENTION_DAYS`; 0 keeps them forever) and removes them afterwards, at startup and hourly. The session then reads `file.state: "expired"`; the published recording is unaffected. When the phone deletes the recording from the server, its live session is deleted too: the spool and the Ogg are removed, the session disappears from the list, and its detail, audio and stream endpoints answer `410 {"error":"gone"}`. The `audio`, `stream` and `ws` endpoints answer 410 for expired sessions as well.
+Retention: the server keeps a session's spool and Ogg for 7 days after the session was finalized (`--live-retention-days` or `OCM_LIVE_RETENTION_DAYS`; 0 keeps them forever) and removes them afterwards, at startup and hourly. The session metadata stays and reads `file.state: "expired"`; `audio`, `stream` and `ws` answer `410 {"error":"gone"}` for it. Live sessions are independent of the recordings catalog: deleting a recording does not touch them.
 
 `GET /v1/live/sessions/<id>/audio` downloads the finalized Ogg Opus file (`audio/ogg`, `ETag`, `Range` and `If-None-Match` supported). Before it is ready the answer is `409 {"error":"not_ready","state":"..."}`; for an `empty` session it is `404`.
 
@@ -192,22 +192,20 @@ The phone can also send `X-Content-SHA256` and, for recordings it started becaus
 
 `GET /v1/phone/live` with the upload token and `Upgrade: websocket` (a plain GET gets `426 upgrade_required`; consumer tokens get `403`). The phone sends JSON text frames and binary frames:
 
-- `{"type":"start","session_id":"<uuid>","device_serial":"...","started_at":"<ISO 8601, phone clock>","codec":"opus","sample_rate":16000,"channels":2,"frame_ms":20,"packet_bytes":80}` plus optional `"recording_name":"YYYYMMDD_HHMMSS"` (the phone's local time at the start; default: the wall time in `started_at`), `"card_filename"` and `"call"` (the object of the `X-OpenCardMic-Call` header). The server answers `{"type":"ready","session_id":"...","resumed":false,"next_seq":0,"recording_name":"20261202_103000-live.asr","limits":{...}}`. `next_seq` is where the stream continues when `resumed` is true.
+- `{"type":"start","session_id":"<uuid>","device_serial":"...","started_at":"<ISO 8601, phone clock>","codec":"opus","sample_rate":16000,"channels":2,"frame_ms":20,"packet_bytes":80}` plus optional `"recording_name":"YYYYMMDD_HHMMSS"` (a label: the phone's local time at the start; default: the wall time in `started_at`) and `"card_filename":"YYYYMMDD_HHMMSS.asr"` (the card's file name, if already known). The server answers `{"type":"ready","session_id":"...","resumed":false,"next_seq":0,"recording_name":"20261202_103000","card_filename":null,"limits":{...}}`. `next_seq` is where the stream continues when `resumed` is true.
 - binary frames: big-endian `u32 seq` + 1..500 whole 80-byte packets (the first packet of the session has seq 0). Packets already held are skipped (`duplicate_packets`); a jump forward is recorded as a gap.
-- `{"type":"meta","card_filename":"YYYYMMDD_HHMMSS.asr","call":{...}}` any time; fields are optional.
-- `{"type":"end","reason":"stopped","call":{...}}` finishes the session. The server answers `{"type":"ended",...}` and closes.
+- `{"type":"meta","card_filename":"YYYYMMDD_HHMMSS.asr"}` any time, as soon as the phone knows the card's file name. The latest valid value wins. A malformed name is `bad_meta`.
+- `{"type":"end","reason":"stopped","card_filename":"..."}` (the name is optional) finishes the session. The server answers `{"type":"ended",...}` and closes.
 
 If the connection drops without `end`, the session becomes `interrupted`. The phone may reconnect with the same `session_id` and a new `start` within 60 seconds; the stream continues at `next_seq`. A newer connection for the same session replaces the old one (close code 4009).
 
-Errors arrive as `{"type":"error","code":"...","detail":"..."}` followed by a close (code 1008): `bad_start` (including a `recording_name` that is not exactly `YYYYMMDD_HHMMSS`), `unsupported` (any audio field other than the values above), `bad_call_meta`, `session_ended`, `session_finalized`, `session_gone` (the recording was deleted), `server_error` (the spool could not be opened), `serial_mismatch`, `busy` (16 concurrent sessions at most), `bad_packet_size`, `bad_frame`, `bad_seq` (a jump of more than 1 hour), `rate_limited` (more than 4x real time, after a 30 second allowance), `session_too_long` (6 hours), `start_timeout` (no `start` within 10 seconds) and `bad_message`. A session that fails this way stays `interrupted` and can resume, except `session_too_long`, which ends it. A connection silent for 60 seconds is dropped; the server pings every 20 seconds. Text frames must be valid UTF-8 (close code 1007); close frames with a one-byte payload or a reserved code get close code 1002. A connection that a newer one replaced can no longer add audio.
-
-`PUT /v1/recordings/<live name>/call` attaches call metadata to a live recording by its name (the JSON object of the `X-OpenCardMic-Call` header as the body, at most 1024 bytes). It works before and after publication; the first value wins, like for uploads. It returns `200 {"status":"attached"}` or `{"status":"kept"}` when a value was already set, `400 bad_call_meta`, or `404` for an unknown name.
+Errors arrive as `{"type":"error","code":"...","detail":"..."}` followed by a close (code 1008): `bad_start` (including a `recording_name` that is not exactly `YYYYMMDD_HHMMSS`), `bad_meta`, `unsupported` (any audio field other than the values above), `session_ended`, `session_finalized`, `server_error` (the spool could not be opened), `serial_mismatch`, `busy` (16 concurrent sessions at most), `bad_packet_size`, `bad_frame`, `bad_seq` (a jump of more than 1 hour), `rate_limited` (more than 4x real time, after a 30 second allowance), `session_too_long` (6 hours), `start_timeout` (no `start` within 10 seconds) and `bad_message`. A session that fails this way stays `interrupted` and can resume, except `session_too_long`, which ends it. A connection silent for 60 seconds is dropped; the server pings every 20 seconds. Text frames must be valid UTF-8 (close code 1007); close frames with a one-byte payload or a reserved code get close code 1002. A connection that a newer one replaced can no longer add audio.
 
 ## Phone API: browse, play, delete (upload token)
 
 Additive to v1 and only for the upload token (consumer tokens get `403`). All responses are `no-store` JSON unless noted.
 
-- `GET /v1/phone/recordings?limit=50&cursor=<opaque>`: every live recording on the server, newest first (`limit` 1..200). Response: `{"items": [...], "next_cursor": "<opaque>" | null, "has_more": bool}`. Each item has `id`, `name`, `stem`, `recorded_at_local`, `size` (raw file bytes), `duration_sec`, `ogg_ready`, `audio_ready`, `source` (`card` or `live`), `live` (gap statistics or `null`), `call` (object or `null`) and `consumers` (`{"downloaded": n, "processed": n}`, distinct consumers). The server does not learn which device a recording came from, so there is no device field.
+- `GET /v1/phone/recordings?limit=50&cursor=<opaque>`: every live recording on the server, newest first (`limit` 1..200). Response: `{"items": [...], "next_cursor": "<opaque>" | null, "has_more": bool}`. Each item has `id`, `name`, `stem`, `recorded_at_local`, `size` (raw file bytes), `duration_sec`, `ogg_ready`, `audio_ready`, `call` (object or `null`) and `consumers` (`{"downloaded": n, "processed": n}`, distinct consumers). The server does not learn which device a recording came from, so there is no device field.
 - `GET /v1/phone/recordings/<id>/audio`: the recording as Opus in a CAF container (`audio/x-caf`, played by AVPlayer/AVAudioPlayer on iOS 11 and later; Ogg is not reliably playable before iOS 18.4). It is built on first request and cached next to the raw file. Supports `Range` (single range, `206`/`416`), `HEAD`, `If-None-Match` (`304`) and `ETag`. `?format=ogg` returns the Ogg Opus file instead, once it is ready. Use the CAF for in-app playback and for sharing a file that opens on an iPhone or Mac; use `?format=ogg` for sharing with other platforms.
 - `GET /v1/phone/recordings/by-name/<name>/audio`: the same response as `/audio` above, addressed by the upload file name (`YYYYMMDD_HHMMSS.asr`) instead of the ID, for a phone that knows only the name. Same CAF/`?format=ogg`, `Range`, `ETag` and `410` behaviour; an unknown name is `404`, a malformed name `405`.
 - `DELETE /v1/phone/recordings/<id>`: removes the raw, Ogg and CAF files and keeps a tombstone row. Idempotent: `200 {"status":"deleted"}` again for a deleted ID, `404` for an unknown ID. The tombstone remembers the content digest: if the phone later uploads the same name with the same content (it may still hold the file), the server answers `200 {"status":"exists"}` and stores nothing, so the recording stays deleted. A different content under the same name is stored as a new recording with a new ID.

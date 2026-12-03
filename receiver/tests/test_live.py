@@ -1628,7 +1628,7 @@ class Linking(LiveBase):
         self.assertEqual(self.req("GET", "/v1/phone/recordings", UPLOAD_TOKEN)[2]["items"], [])
         self.assertEqual(os.listdir(self.dir), [".opencardmic"])
         self.assertEqual(self.req("GET", "/v1/recordings/20261203_133433-live.asr/status", UPLOAD_TOKEN)[0], 400)
-        self.assertEqual(self.req("PUT", "/v1/recordings/20261203_133433-live.asr/call", UPLOAD_TOKEN, "{}",)[0], 404)
+        self.assertEqual(self.req("PUT", "/v1/recordings/20261203_133433-live.asr/call", UPLOAD_TOKEN, "{}")[0], 400)
         self.assertEqual(self.req("GET", f"/v1/live/sessions/{sid}/audio", tok)[0], 200)
 
     def test_spool_dir_has_only_the_packets_and_the_ogg(self):
