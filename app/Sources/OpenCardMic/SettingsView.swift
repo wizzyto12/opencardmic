@@ -16,7 +16,6 @@ struct SettingsView: View {
     @State private var showSetup = false
     @State private var showFirmware = false
     @State private var forgetTarget: PairedCard?
-    @State private var confirmRestart = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -397,6 +396,7 @@ struct DeviceInfoView: View {
     var openFirmware: () -> Void = {}
 
     @State private var forgetTarget: PairedCard?
+    @State private var confirmRestart = false
 
     private var card: PairedCard? {
         return controller.pairedCards.first { $0.serial == serial }
