@@ -92,6 +92,7 @@ extension SyncController {
     // MARK: unified list
 
     func scheduleListRebuild() {
+        if UIFixture.active { return }
         if listRebuildPending { return }
         listRebuildPending = true
         Task { [weak self] in

@@ -96,7 +96,7 @@ struct SettingsView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @State private var path: [SettingsRoute] = []
+    @State private var path: [SettingsRoute] = UIFixture.settingsPath
     @State private var forgetTarget: PairedCard?
 
     var body: some View {

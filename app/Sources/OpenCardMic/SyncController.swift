@@ -484,6 +484,7 @@ final class SyncController: ObservableObject {
     }
 
     func setScenePhase(_ new: AppPhase) {
+        if UIFixture.active { return }
         let old = appPhase
         appPhase = new
         if old != new { log(WakeLines.scene(from: "\(old)", to: "\(new)")) }
@@ -559,6 +560,7 @@ final class SyncController: ObservableObject {
     }
 
     func autoSyncNow() {
+        if UIFixture.active { return }
         guard autoSync, appPhase != .background, callMachine.app == nil, !cardLock.isLocked, !pairBusy else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
             && !FirmwarePolicy.syncPaused(firmwareStatus) {
@@ -663,6 +665,7 @@ final class SyncController: ObservableObject {
     }
 
     private func checkAndFlush() async {
+        if UIFixture.active { return }
         await inventoryTask?.value
         refreshServerList()
         guard let state = try? await checkServer() else { return }
@@ -725,6 +728,7 @@ final class SyncController: ObservableObject {
     // MARK: bluetooth
 
     func startBluetooth() {
+        if UIFixture.active { return }
         switch CBManager.authorization {
         case .denied:
             bluetooth = .denied
@@ -791,6 +795,7 @@ final class SyncController: ObservableObject {
     // MARK: card management
 
     func startAddCard() {
+        if UIFixture.active { return }
         if let phase = addPhase {
             switch phase {
             case .noneFound, .error:
@@ -1116,6 +1121,7 @@ final class SyncController: ObservableObject {
     }
 
     private func loadInventory() async {
+        if UIFixture.active { return }
         let scan = await storage.scan(removeStaleParts: true)
         inventory.load(scan.files.map { (id: RecordingID(cardSerial: $0.serial, name: $0.name), url: $0.url, size: $0.size) })
         if scan.ignored > 0 { log("Ignored \(scan.ignored) pending items with unexpected names") }
@@ -1755,3 +1761,34 @@ final class SyncController: ObservableObject {
         publishPendingCount()
     }
 }
+
+#if DEBUG
+/// UI fixture mode (screenshot run): writes static state into the controller. Not compiled into Release.
+extension SyncController {
+    func apply(fixture s: UIFixtureSnapshot) {
+        serverConfig = s.server
+        serverStatus = s.serverStatus
+        cameraAccess = s.cameraAccess
+        pairedCards = s.cards
+        selectedSerial = s.cards.first?.serial
+        cardMeta = s.meta
+        bluetooth = s.bluetooth
+        cardLock = s.lock
+        runMode = s.runMode
+        addPhase = s.addPhase
+        proposedSetup = s.proposal
+        pairingPresented = s.pairingPresented
+        pairingPhase = s.pairingPhase
+        pendingUploadCount = s.pendingUploads
+        lastSync = s.lastSync
+        lastSyncOK = s.lastSyncOK
+        status = s.status
+        transferModel.value = s.transfer
+        listRows = s.rows
+        firmwareStatus = s.firmware
+        firmwareModel.state = s.firmwareState
+        firmwareModel.snapshot = s.firmwareSnapshot
+        for line in s.logLines { logStore.append(line) }
+    }
+}
+#endif

@@ -14,7 +14,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct OpenCardMicApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var controller = SyncController()
+    @StateObject private var controller = OpenCardMicApp.makeController()
+
+    private static func makeController() -> SyncController {
+        let controller = SyncController()
+        #if DEBUG
+        if let fixture = UIFixture.current { controller.apply(fixture: UIFixtureData.snapshot(for: fixture)) }
+        #endif
+        return controller
+    }
 
     var body: some Scene {
         WindowGroup {
