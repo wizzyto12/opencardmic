@@ -72,7 +72,7 @@ struct AddDeviceSheet: View {
     @ViewBuilder
     private func candidateContent(_ list: [Candidate]) -> some View {
         if let candidate = resolve(list) {
-            SheetDeviceArt()
+            SheetDeviceArt(color: controller.cardColors.effective(candidate.serial))
             VStack(spacing: 4) {
                 SheetTitle(text: candidate.name)
                 Text("SN \(candidate.serial)")

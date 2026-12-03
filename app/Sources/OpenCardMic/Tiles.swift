@@ -36,7 +36,7 @@ struct RecoveryTile<Actions: View>: View {
     private var iconView: some View {
         switch icon {
         case .device:
-            DeviceGlyph(width: 28, height: 21)
+            CardArt(color: nil, height: 34)
         case .spinner:
             ProgressView()
         case .symbol(let name):

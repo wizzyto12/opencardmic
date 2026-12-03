@@ -107,6 +107,7 @@ extension SyncController {
         s.liveWanted = liveAudioEnabled && LiveAudio.available
         s.appStateName = { WakeDiagnostics.currentStateName }
         s.appIsActive = { UIApplication.shared.applicationState == .active }
+        s.onColorSeen = { [weak self] serial, color in self?.cardColorSeen(serial: serial, color: color) }
         s.backgroundConnect = { [weak self] in self?.appPhase == .background }
         s.heartbeatSeconds = heartbeatWanted
         s.knownFirmware = cardMeta[serial]?.firmware

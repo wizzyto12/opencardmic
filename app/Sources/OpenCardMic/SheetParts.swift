@@ -124,10 +124,11 @@ extension View {
 /// A compact device identifier for sheet content.
 struct SheetDeviceArt: View {
     var small = false
+    var color: CardColor? = nil
     @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
 
     var body: some View {
-        DeviceGlyph(width: (small ? 44 : 56) * unit, height: (small ? 32 : 41) * unit)
+        CardArt(color: color, height: (small ? 64 : 88) * unit)
             .accessibilityHidden(true)
     }
 }
@@ -309,6 +310,7 @@ struct PairingStage: View {
     var deviceName: String
     var phase: PairingPhase
     var installed: Bool
+    var color: CardColor? = nil
     var closeLabel: String? = nil
     var onCancel: () -> Void
     var onDone: () -> Void = {}
@@ -326,6 +328,7 @@ struct PairingStage: View {
     var body: some View {
         SheetFrame(closeLabel: succeeded ? nil : closeLabel, onClose: onCancel, content: {
             VStack(spacing: 12) {
+                SheetDeviceArt(small: true, color: color)
                 Text(deviceName)
                     .font(.footnote)
                     .foregroundColor(.secondary)

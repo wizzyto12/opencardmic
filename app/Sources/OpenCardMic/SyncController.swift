@@ -126,6 +126,7 @@ final class SyncController: ObservableObject {
     /// A3 answers but the vendor commands don't: the card needs a restart.
     @Published var deviceStuck = false
     @Published var shareLogs = false
+    @Published private(set) var cardColors = CardColorStore()
     let logShipper = LogShipper()
     var diagReadThrottle = LogThrottle(interval: 10)
     @Published var restartPhase: RestartPhase = .idle
@@ -161,6 +162,24 @@ final class SyncController: ObservableObject {
 
     var running: Bool { return runMode != nil }
     var canStop: Bool { return runMode != nil && stopState != .stopping }
+    var selectedColor: CardColor? { return cardColors.effective(selectedSerial) }
+
+    func saveCardColors() {
+        if let data = try? JSONEncoder().encode(cardColors) { defaults.set(data, forKey: "card.colors") }
+    }
+
+    func cardColorSeen(serial: String, color: CardColor) {
+        if cardColors.detect(serial: serial, color: color) {
+            saveCardColors()
+            log("Card color \(color.rawValue) for \(serial)")
+        }
+    }
+
+    func setCardColorChoice(serial: String, color: CardColor?) {
+        cardColors.choose(serial: serial, color: color)
+        saveCardColors()
+    }
+
     var selectedCard: PairedCard? { return pairedCards.first { $0.serial == selectedSerial } }
     var selectedMeta: CardMeta? { return selectedSerial.flatMap { cardMeta[$0] } }
     var selectedReleased: Bool { return selectedSerial.map { releasedSerials.contains($0) } ?? false }
@@ -361,6 +380,7 @@ final class SyncController: ObservableObject {
         loadRecordingsCache()
 
         loadFeatureSettings()
+        if let data = defaults.data(forKey: "card.colors"), let store = try? JSONDecoder().decode(CardColorStore.self, from: data) { cardColors = store }
         updateFirmwareStatus()
         wakeDiagnostics.onLog = { [weak self] message in self?.log(message) }
         liveStreamer.config = { [weak self] in self?.serverConfig }
@@ -962,6 +982,8 @@ final class SyncController: ObservableObject {
         pairedCards.removeAll { $0.serial == serial }
         KeychainCardKeyStore(serial: serial).deleteKey()
         cardMeta[serial] = nil
+        cardColors.forget(serial: serial)
+        saveCardColors()
         deviceListings[serial] = nil
         if releasedSerials.contains(serial) {
             releasedSerials.remove(serial)

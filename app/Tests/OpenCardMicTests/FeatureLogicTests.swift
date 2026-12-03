@@ -2329,3 +2329,49 @@ final class PairingMarksTests: XCTestCase {
         XCTAssertEqual(Copy.Calls.settingsFooter, "Uses significantly more iPhone battery.")
     }
 }
+
+final class CardColorTests: XCTestCase {
+    private func blob(_ s: String) -> [UInt8] { return Array(s.utf8) }
+
+    func testTheTwoRealAdvertisements() {
+        XCTAssertEqual(CardColorParser.parse(blob("SZDJiangRP300000A0000002YARP301162A39\r\n")), .black, "B20E")
+        XCTAssertEqual(CardColorParser.parse(blob("SZDJiangRP300000A0000001YARP301163A39\r\n")), .silver, "ACC4")
+    }
+
+    func testOrangeAndUnknownDigits() {
+        XCTAssertEqual(CardColorParser.parse(blob("SZDJiangRP300000A0000003YARP301161A39\r\n")), .orange)
+        for digit in ["0", "4", "9", "A", " "] {
+            XCTAssertNil(CardColorParser.parse(blob("SZDJiangRP300000A0000003YARP30116\(digit)A39\r\n")), digit)
+        }
+    }
+
+    func testMalformedInputsAreUnknownNeverACrash() {
+        XCTAssertNil(CardColorParser.parse([]))
+        XCTAssertNil(CardColorParser.parse(blob("SZDJiangRP300000A0000002")), "no device type")
+        XCTAssertNil(CardColorParser.parse(blob("SZDJiangRP300000A0000002YARP30116")), "token cut before the digit")
+        XCTAssertNil(CardColorParser.parse(blob("SZDJiangRP300000A0000002YXXXXXXXXXXXXXXXX")), "no ARP3 token")
+        XCTAssertNil(CardColorParser.parse(Array(blob("SZDJiangRP300000A0000002YARP301162A39")) + [0xC3, 0xA9]), "not ASCII")
+        XCTAssertNil(CardColorParser.parse(Array(repeating: 0xFF, count: 60)))
+        XCTAssertNil(CardColorParser.parse(Array(repeating: UInt8(ascii: "A"), count: 5000)))
+        XCTAssertNil(CardColorParser.parse(blob("ARP3")))
+    }
+
+    func testStoreDetectChooseAndForget() throws {
+        var store = CardColorStore()
+        XCTAssertNil(store.effective("S1"))
+        XCTAssertTrue(store.detect(serial: "S1", color: .black))
+        XCTAssertFalse(store.detect(serial: "S1", color: .black), "nothing to save")
+        XCTAssertEqual(store.effective("S1"), .black)
+        store.choose(serial: "S1", color: .orange)
+        XCTAssertEqual(store.effective("S1"), .orange, "the manual choice wins")
+        XCTAssertTrue(store.detect(serial: "S1", color: .silver))
+        XCTAssertEqual(store.effective("S1"), .orange, "a later detection does not override it")
+        store.choose(serial: "S1", color: nil)
+        XCTAssertEqual(store.effective("S1"), .silver, "Automatic: the detected color")
+        XCTAssertNil(store.effective(nil))
+        let data = try JSONEncoder().encode(store)
+        XCTAssertEqual(try JSONDecoder().decode(CardColorStore.self, from: data), store)
+        store.forget(serial: "S1")
+        XCTAssertNil(store.effective("S1"))
+    }
+}

@@ -22,7 +22,7 @@ struct PairingSheet: View {
         switch controller.pairingPhase {
         case .intro, .waiting, .authenticating, .success:
             // One view for the whole attempt; "Pair" on Home already was the consent, so the attempt starts here.
-            PairingStage(deviceName: name, phase: controller.pairingPhase, installed: installed,
+            PairingStage(deviceName: name, phase: controller.pairingPhase, installed: installed, color: controller.selectedColor,
                          closeLabel: Copy.Pairing.close, onCancel: { controller.pairingSheetDismissed() },
                          onDone: { controller.pairingSheetDismissed() })
                 .onAppear {

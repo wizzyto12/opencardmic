@@ -35,7 +35,7 @@ struct LimitedHomeView: View {
 
     private var identity: some View {
         HStack(spacing: 12) {
-            DeviceGlyph(width: 28, height: 21)
+            CardArt(color: controller.selectedColor, height: 44)
             VStack(alignment: .leading, spacing: 2) {
                 Text(controller.selectedCard?.name ?? "")
                 if let battery = controller.selectedMeta?.battery {

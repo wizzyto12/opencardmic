@@ -59,6 +59,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// The app state for diagnostic lines ("active", "background"...), supplied by the controller.
     var appStateName: () -> String = { "?" }
     var appIsActive: () -> Bool = { false }
+    /// A scan result whose advertisement names the card's body color.
+    var onColorSeen: ((String, CardColor) -> Void)?
     /// The identifier of the stored (selected) device, for state restoration.
     var storedPeripheralID: () -> UUID? = { nil }
     /// The app is not active: a connect stays pending without a timeout and nothing is scanned.
@@ -329,6 +331,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             seenAdvertised.insert(peripheral.identifier)
             let hex = mdData.map { CardProtocol.hex([UInt8]($0.prefix(40))) } ?? "—"
             log("Advert: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
+        }
+        if let md = mdData, let adv = CardProtocol.decodeManufacturer([UInt8](md)), adv.known,
+           let color = CardColorParser.parse([UInt8](md)) {
+            onColorSeen?(CardMatcher.normalizeSerial(adv.serial), color)
         }
         guard scanWaiter.isPending, let handler = scanHandler else { return }
         var serial: String? = nil

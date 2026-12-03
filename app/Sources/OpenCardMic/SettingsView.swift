@@ -32,6 +32,7 @@ struct SettingsFacts: Equatable {
     var liveAudioEnabled: Bool
     var cleanup: String
     var callSettings: String
+    var cardColors: CardColorStore
 
     @MainActor
     init(_ c: SyncController) {
@@ -55,6 +56,7 @@ struct SettingsFacts: Equatable {
         liveAudioEnabled = c.liveAudioEnabled
         cleanup = "\(c.cleanup)"
         callSettings = "\(c.callSettings)"
+        cardColors = c.cardColors
     }
 }
 
@@ -281,7 +283,7 @@ struct SettingsView: View {
                 controller.selectCard(card.serial)
             } label: {
                 HStack(spacing: 12) {
-                    DeviceGlyph(width: 28, height: 21)
+                    CardArt(color: controller.cardColors.effective(card.serial), height: 34)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(card.name)
                             .foregroundColor(.primary)
@@ -568,6 +570,11 @@ struct DeviceInfoView: View {
                     Text(card.serial)
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
+                }
+                Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
+                                                   set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
+                    Text("Automatic").tag(CardColor?.none)
+                    ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
                 }
                 if let battery = meta?.battery {
                     let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
