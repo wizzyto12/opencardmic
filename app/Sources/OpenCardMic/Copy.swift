@@ -74,6 +74,7 @@ enum Copy {
 
     enum Detection {
         static let row = "Detection"
+        static let heartbeatDeclined = "Device heartbeat unavailable. Calls won't be detected until the device reconnects."
         static let audioTitle = "Background audio"
         static let heartbeatTitle = "Device heartbeat"
         static let ancsTitle = "Incoming-call alerts (ANCS)"

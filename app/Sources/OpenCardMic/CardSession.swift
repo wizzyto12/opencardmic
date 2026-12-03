@@ -56,6 +56,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onCapabilities: (@MainActor (String?, String, UInt8) -> Void)?
     /// A heartbeat frame arrived, and any characteristic update at all (each one wakes a suspended app).
     var onHeartbeat: (@MainActor (HeartbeatFrame) -> Void)?
+    /// true: the card declined the heartbeat (`b4 00 00`); false: it accepted a non-zero interval.
+    var onHeartbeatDeclined: (@MainActor (Bool) -> Void)?
     var onAnyUpdate: (@MainActor () -> Void)?
     private var handledHeartbeat = false
     /// Live audio: whether the user wants it, and whether this connection put the card into stream mode (it is RAM-only on
@@ -885,7 +887,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         })
         switch await configurator.apply(knowledge: lockKnowledge, caps: caps, version: firmware.flatMap { FirmwareVersion($0) }, wanted: wanted) {
         case .skipped: break
-        case .confirmed(let s): log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
+        case .confirmed(let s):
+            log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
+            if s != 0 { onHeartbeatDeclined?(false) }
+        case .unavailable:
+            log("Heartbeat: the device can't arm it now (b4 00 00); calls won't be detected until it reconnects")
+            onHeartbeatDeclined?(true)
         case .notConfirmed: log("Heartbeat: B4 \(wanted) was not confirmed")
         }
     }

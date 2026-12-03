@@ -117,6 +117,11 @@ struct SettingsView: View {
                     LabeledContent(Copy.Detection.row, value: controller.callSettings.method.title)
                         .frame(minHeight: 44)
                 }
+                if controller.showHeartbeatNotice {
+                    Text(Copy.Detection.heartbeatDeclined)
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                }
                 Picker("Safety limit", selection: Binding(get: { controller.callSettings.hours },
                                                           set: { controller.setCallHours($0) })) {
                     ForEach(RecordingLimit.minHours...RecordingLimit.maxHours, id: \.self) { h in
@@ -683,6 +688,13 @@ struct DetectionView: View {
                     .buttonStyle(.plain)
                     .disabled(!available(method))
                     .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            if controller.showHeartbeatNotice {
+                Section {
+                    Text(Copy.Detection.heartbeatDeclined)
+                        .font(.footnote)
+                        .foregroundColor(.orange)
                 }
             }
             if controller.callSettings.method == .deviceHeartbeat {

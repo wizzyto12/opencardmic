@@ -345,7 +345,7 @@ final class CallDetectionTests: XCTestCase {
         let caps = DeviceCaps.parse([1, 0x18])
         device.refuse = true
         let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 5)
-        XCTAssertEqual(refused, .notConfirmed)
+        XCTAssertEqual(refused, .unavailable, "b4 00 00 is the card declining the heartbeat")
         device.refuse = false; device.silent = true
         let silent = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 5)
         XCTAssertEqual(silent, .notConfirmed)
@@ -1613,5 +1613,51 @@ final class ChargeIndicatorTests: XCTestCase {
         XCTAssertEqual(meta?.charging, false)
         XCTAssertEqual(meta?.usb, false)
         XCTAssertNil(ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: t.addingTimeInterval(301)))
+    }
+}
+
+final class HeartbeatDeclinedTests: XCTestCase {
+    private let v = FirmwareVersion(major: 99, minor: 29, patch: 26)
+    private let caps = DeviceCaps.parse([1, 0x1F, 4, 0x96])
+
+    private func run(reply: [UInt8]?, wanted: UInt8 = 5) async -> (HeartbeatConfigurator.Outcome, Int) {
+        final class Counter { var n = 0 }
+        let c = Counter()
+        let cfg = HeartbeatConfigurator(exchange: { _, _ in c.n += 1; return reply })
+        let o = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v, wanted: wanted)
+        return (o, c.n)
+    }
+
+    func testB4ZeroZeroToANonZeroRequestIsUnavailableAndNotRetried() async {
+        let r = await run(reply: [0x00, 0x00])
+        XCTAssertEqual(r.0, .unavailable)
+        XCTAssertEqual(r.1, 1, "no retry")
+    }
+
+    func testOtherRepliesStayNotConfirmed() async {
+        let oldSecs = await run(reply: [0x07, 0x00])       // invalid interval: [B4, oldsecs, 00]
+        XCTAssertEqual(oldSecs.0, .notConfirmed)
+        let silent = await run(reply: nil)
+        XCTAssertEqual(silent.0, .notConfirmed)
+        XCTAssertEqual(silent.1, 2, "silence is asked once more, as before")
+        let short = await run(reply: [0x00])
+        XCTAssertEqual(short.0, .notConfirmed)
+        let ok = await run(reply: [0x05, 0x01])
+        XCTAssertEqual(ok.0, .confirmed(5), "the next successful reply clears the notice")
+    }
+
+    func testOffRequestsNeverCountAsUnavailable() async {
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: [0x00, 0x00], requested: 0))
+        XCTAssertTrue(HeartbeatProtocol.unavailable(reply: [0x00, 0x00], requested: 3))
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: [0x00, 0x00, 0x01], requested: 3))
+        XCTAssertFalse(HeartbeatProtocol.unavailable(reply: nil, requested: 3))
+    }
+
+    func testTheNoticeShowsOnlyWhileDeclinedAndTheHeartbeatIsChosen() {
+        XCTAssertTrue(HeartbeatNotice.visible(declined: true, method: .deviceHeartbeat, recordCalls: true))
+        XCTAssertFalse(HeartbeatNotice.visible(declined: false, method: .deviceHeartbeat, recordCalls: true), "cleared by the next b4 <secs> 01")
+        XCTAssertFalse(HeartbeatNotice.visible(declined: true, method: .backgroundAudio, recordCalls: true), "no fallback, and no notice for another method")
+        XCTAssertFalse(HeartbeatNotice.visible(declined: true, method: .deviceHeartbeat, recordCalls: false))
+        XCTAssertEqual(Copy.Detection.heartbeatDeclined, "Device heartbeat unavailable. Calls won't be detected until the device reconnects.")
     }
 }

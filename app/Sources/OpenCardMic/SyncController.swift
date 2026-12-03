@@ -120,6 +120,11 @@ final class SyncController: ObservableObject {
     @Published var restartPhase: RestartPhase = .idle
     var restartTask: Task<Void, Never>?
     var lastE6Sent: [String: Date] = [:]
+    /// The card declined the heartbeat on this connection (`b4 00 00`).
+    @Published var heartbeatDeclined = false
+    var showHeartbeatNotice: Bool {
+        return HeartbeatNotice.visible(declined: heartbeatDeclined, method: callSettings.method, recordCalls: callSettings.enabled)
+    }
     var probeTask: Task<Void, Never>?
     /// The pairing sheet, its content and what it was opened for.
     @Published var pairingPresented = false
@@ -238,6 +243,7 @@ final class SyncController: ObservableObject {
         }, onState: { [weak self] state in
             self?.handleBluetoothState(state)
         })
+        s.onHeartbeatDeclined = { [weak self] declined in self?.heartbeatDeclined = declined }
         s.onLivePacket = { [weak self] bytes in self?.liveStreamer.feed(bytes) }
         s.onRecordStateFrame = { [weak self] report in
             // The card's file name travels in the state push; the stream is linked to it before it ends.
@@ -247,6 +253,7 @@ final class SyncController: ObservableObject {
             self?.applyDeferredLiveMode()
         }
         s.onLinkLost = { [weak self] in
+            self?.heartbeatDeclined = false
             self?.linkLost()
         }
         s.onLockStatus = { [weak self] serial, status in

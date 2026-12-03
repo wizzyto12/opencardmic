@@ -89,6 +89,12 @@ enum HeartbeatProtocol {
     static func encodeQuery() -> [UInt8] { return [opInterval] }
 
     /// Reply `B4 secs status` (payload without the opcode); status 01 ok, 00 refused.
+    /// `b4 00 00` to a non-zero request: the card can't arm the heartbeat now (s9n+: after an unclean restart, until a
+    /// later connection). Only this exact reply counts; anything else stays "not confirmed".
+    static func unavailable(reply: [UInt8]?, requested: UInt8) -> Bool {
+        return requested != 0 && reply == [0x00, 0x00]
+    }
+
     static func confirmed(reply: [UInt8]?, seconds: UInt8) -> Bool {
         guard let r = reply, r.count >= 2 else { return false }
         return r[0] == seconds && r[1] == 0x01
@@ -137,6 +143,8 @@ struct HeartbeatConfigurator {
         case skipped
         case confirmed(UInt8)
         case notConfirmed
+        /// `b4 00 00`: the card declines the heartbeat. A notice only, no fallback and no retry.
+        case unavailable
     }
 
     /// A lost reply (silence) is asked again once; an explicit refusal (`status 00`) is not repeated.
@@ -146,6 +154,7 @@ struct HeartbeatConfigurator {
         guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps, version: version) else { return .skipped }
         for _ in 0..<max(1, attempts) {
             if let reply = (try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)) ?? nil {
+                if HeartbeatProtocol.unavailable(reply: reply, requested: wanted) { return .unavailable }
                 return HeartbeatProtocol.confirmed(reply: reply, seconds: wanted) ? .confirmed(wanted) : .notConfirmed
             }
         }
@@ -291,4 +300,12 @@ enum ClockCheck {
     }
 
     static func isOff(skew: Int) -> Bool { return abs(skew) > toleranceSeconds }
+}
+
+/// Whether the device card should say that calls can't be detected: the heartbeat is the chosen method and the card
+/// declined it on this connection. Cleared by the next `b4 <secs> 01`, and when another method is chosen.
+enum HeartbeatNotice {
+    static func visible(declined: Bool, method: CallDetectionMethod, recordCalls: Bool) -> Bool {
+        return declined && recordCalls && method == .deviceHeartbeat
+    }
 }

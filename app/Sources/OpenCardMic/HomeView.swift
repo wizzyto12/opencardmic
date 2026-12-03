@@ -567,6 +567,12 @@ struct HeroView: View {
                 .accessibilityElement(children: .combine)
             } else if controller.deviceStuck || controller.restartPhase != .idle {
                 stuckView
+            } else if controller.showHeartbeatNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle").foregroundColor(.orange).accessibilityHidden(true)
+                    Text(Copy.Detection.heartbeatDeclined).font(.subheadline).foregroundColor(.secondary)
+                }
+                .accessibilityElement(children: .combine)
             } else if let problem = controller.linkProblem {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle").foregroundColor(.secondary).accessibilityHidden(true)
