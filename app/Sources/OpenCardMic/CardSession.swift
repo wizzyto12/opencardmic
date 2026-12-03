@@ -333,8 +333,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             log("Advert: local=\(localName ?? "—") name=\(peripheral.name ?? "—") mfr=\(hex) id \(peripheral.identifier.uuidString)")
         }
         if let md = mdData, let adv = CardProtocol.decodeManufacturer([UInt8](md)), adv.known,
-           let color = CardColorParser.parse([UInt8](md)) {
-            onColorSeen?(CardMatcher.normalizeSerial(adv.serial), color)
+           let color = CardColorParser.parse([UInt8](md)),
+           let colorSerial = CardMatcher.normalizeSerial(adv.serial) {
+            onColorSeen?(colorSerial, color)
         }
         guard scanWaiter.isPending, let handler = scanHandler else { return }
         var serial: String? = nil
