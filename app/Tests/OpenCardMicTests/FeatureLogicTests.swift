@@ -215,6 +215,8 @@ final class HapticsTests: XCTestCase {
 }
 
 final class CallDetectionTests: XCTestCase {
+    private let v20 = FirmwareVersion(major: 99, minor: 29, patch: 20)
+    private let caps1f = DeviceCaps.parse([1, 0x1f, 4, 0x96])
     // MARK: protocol
 
     func testB4FramesAreExactAndSafe() {
@@ -270,11 +272,11 @@ final class CallDetectionTests: XCTestCase {
     // MARK: capability gating
 
     func testHeartbeatIsOfferedOnlyWhenTheDeviceReportsBit3() {
-        XCTAssertTrue(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x08))
-        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x07))
-        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: nil), "never queried or silent")
-        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .stock, capabilityBits: 0x08))
-        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .unknown, capabilityBits: 0x08))
+        XCTAssertTrue(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x18, version: v20))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x07, version: v20))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: nil, version: v20), "never queried or silent")
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .stock, capabilityBits: 0x08, version: v20))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .unknown, capabilityBits: 0x08, version: v20))
         XCTAssertTrue(CallDetectionMethod.deviceHeartbeat.isSelectable)
         XCTAssertFalse(CallDetectionMethod.ancs.isSelectable, "coming later")
         var s = CallRecordingSettings()
@@ -316,11 +318,11 @@ final class CallDetectionTests: XCTestCase {
     func testSwitchingMethodSendsB4ToACapableDevice() async {
         let device = FakeBeatDevice()
         let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
-        let caps = DeviceCaps.parse([1, 0x0F, 8, 150])
-        let on = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: settings(.deviceHeartbeat, seconds: 7))
+        let caps = DeviceCaps.parse([1, 0x1F, 8, 150])
+        let on = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: settings(.deviceHeartbeat, seconds: 7))
         XCTAssertEqual(on, .confirmed(7))
         XCTAssertEqual(device.seconds, 7)
-        let off = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: settings(.backgroundAudio))
+        let off = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: settings(.backgroundAudio))
         XCTAssertEqual(off, .confirmed(0))
         XCTAssertEqual(device.sent, [[0xB4, 7], [0xB4, 0]])
         for frame in device.sent { XCTAssertNoThrow(try CardProtocol.validate(frame)) }
@@ -329,10 +331,10 @@ final class CallDetectionTests: XCTestCase {
     func testB4IsNeverSentToStockOrUnsupportedDevices() async {
         let device = FakeBeatDevice()
         let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
-        let stock = await cfg.apply(knowledge: .stock, caps: DeviceCaps.parse([1, 0x0F]), wanted: 5)
-        let unknown = await cfg.apply(knowledge: .unknown, caps: DeviceCaps.parse([1, 0x0F]), wanted: 0)
-        let noBit = await cfg.apply(knowledge: .lockCapable, caps: DeviceCaps.parse([1, 0x07]), wanted: 0)
-        let noCaps = await cfg.apply(knowledge: .lockCapable, caps: nil, wanted: 0)
+        let stock = await cfg.apply(knowledge: .stock, caps: DeviceCaps.parse([1, 0x0F]), version: v20, wanted: 5)
+        let unknown = await cfg.apply(knowledge: .unknown, caps: DeviceCaps.parse([1, 0x0F]), version: v20, wanted: 0)
+        let noBit = await cfg.apply(knowledge: .lockCapable, caps: DeviceCaps.parse([1, 0x07]), version: v20, wanted: 0)
+        let noCaps = await cfg.apply(knowledge: .lockCapable, caps: nil, version: v20, wanted: 0)
         XCTAssertEqual([stock, unknown, noBit, noCaps], [.skipped, .skipped, .skipped, .skipped])
         XCTAssertTrue(device.sent.isEmpty)
     }
@@ -340,12 +342,12 @@ final class CallDetectionTests: XCTestCase {
     func testRefusedOrSilentB4IsNotConfirmed() async {
         let device = FakeBeatDevice()
         let cfg = HeartbeatConfigurator(exchange: { try await device.exchange($0, $1) })
-        let caps = DeviceCaps.parse([1, 0x08])
+        let caps = DeviceCaps.parse([1, 0x18])
         device.refuse = true
-        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 5)
+        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 5)
         XCTAssertEqual(refused, .notConfirmed)
         device.refuse = false; device.silent = true
-        let silent = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 5)
+        let silent = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 5)
         XCTAssertEqual(silent, .notConfirmed)
     }
 
@@ -545,16 +547,16 @@ final class CallDetectionTests: XCTestCase {
             return d.refuse ? [0x05, 0x00] : [frame[1], 0x01]
         })
         let caps = DeviceCaps.parse([1, 0x1f, 4, 0x96])
-        let ok = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        let ok = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 7)
         XCTAssertEqual(ok, .confirmed(7))
         XCTAssertEqual(d.sent, 2, "one lost reply, one resend")
         d.sent = 0; d.refuse = true
-        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        let refused = await cfg.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 7)
         XCTAssertEqual(refused, .notConfirmed)
         XCTAssertEqual(d.sent, 1, "an explicit refusal is not repeated")
         d.sent = 0; d.refuse = false
         let silent = HeartbeatConfigurator(exchange: { _, _ in d.sent += 1; return nil })
-        let none = await silent.apply(knowledge: .lockCapable, caps: caps, wanted: 7)
+        let none = await silent.apply(knowledge: .lockCapable, caps: caps, version: v20, wanted: 7)
         XCTAssertEqual(none, .notConfirmed)
         XCTAssertEqual(d.sent, 2, "bounded")
     }
@@ -573,6 +575,38 @@ final class CallDetectionTests: XCTestCase {
         let installer = try String(contentsOf: dir.appendingPathComponent("FirmwareInstaller.swift"), encoding: .utf8)
         XCTAssertTrue(installer.contains("if matches == true { break }"), "E6 only follows a verified F6 02")
         XCTAssertEqual(session.components(separatedBy: "ReplyRetry.firstReply").count - 1 >= 6, true)
+    }
+
+    // MARK: heartbeat safety gate (s8a/s8b can hang while the heartbeat runs)
+
+    func testHeartbeatNeedsBit3AndBit4AndFirmware99_29_20() async {
+        final class Dev { var sent: [[UInt8]] = [] }
+        func run(caps bits: UInt8, version: FirmwareVersion?, wanted: UInt8) async -> (HeartbeatConfigurator.Outcome, [[UInt8]]) {
+            let d = Dev()
+            let cfg = HeartbeatConfigurator(exchange: { frame, _ in d.sent.append(frame); return [frame[1], 1] })
+            let o = await cfg.apply(knowledge: .lockCapable, caps: DeviceCaps(version: 1, bits: bits, maxVib: 4, maxLedDur: 0x96),
+                                    version: version, wanted: wanted)
+            return (o, d.sent)
+        }
+        let s8b = await run(caps: 0x0f, version: FirmwareVersion(major: 99, minor: 29, patch: 17), wanted: 5)
+        XCTAssertEqual(s8b.0, .skipped); XCTAssertTrue(s8b.1.isEmpty, "s8b-like caps 0x0f: no B4")
+        let s8bOff = await run(caps: 0x0f, version: FirmwareVersion(major: 99, minor: 29, patch: 17), wanted: 0)
+        XCTAssertTrue(s8bOff.1.isEmpty, "B4 00 is skipped too on unsupported firmware")
+        let s9b = await run(caps: 0x1f, version: FirmwareVersion(major: 99, minor: 29, patch: 19), wanted: 5)
+        XCTAssertTrue(s9b.1.isEmpty, "v99.29.19 with caps 0x1f: no B4")
+        let unknownVersion = await run(caps: 0x1f, version: nil, wanted: 5)
+        XCTAssertTrue(unknownVersion.1.isEmpty, "an unparseable version counts as too old")
+        let ok = await run(caps: 0x1f, version: v20, wanted: 5)
+        XCTAssertEqual(ok.0, .confirmed(5)); XCTAssertEqual(ok.1, [[0xB4, 5]], "v99.29.20 with 0x1f: allowed")
+        let newer = await run(caps: 0x1f, version: FirmwareVersion(major: 99, minor: 30, patch: 0), wanted: 0)
+        XCTAssertEqual(newer.1, [[0xB4, 0]])
+        let bit4Only = await run(caps: 0x10, version: v20, wanted: 5)
+        XCTAssertTrue(bit4Only.1.isEmpty, "bit3 is required too")
+        // the Settings row follows the same rule
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x0f, version: v20))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x1f, version: FirmwareVersion(major: 99, minor: 29, patch: 19)))
+        XCTAssertFalse(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x1f, version: nil))
+        XCTAssertTrue(HeartbeatPolicy.isOffered(knowledge: .lockCapable, capabilityBits: 0x1f, version: v20))
     }
 
     func testKeepAliveOnlyForTheAudioMethodAndCopy() {

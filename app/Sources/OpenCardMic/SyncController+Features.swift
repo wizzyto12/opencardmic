@@ -83,7 +83,8 @@ extension SyncController {
     /// "Device heartbeat" is offered only when the connected device reported the capability.
     var heartbeatOffered: Bool {
         guard let serial = selectedSerial else { return false }
-        return HeartbeatPolicy.isOffered(knowledge: lockKnowledge(serial), capabilityBits: cardMeta[serial]?.capabilities)
+        return HeartbeatPolicy.isOffered(knowledge: lockKnowledge(serial), capabilityBits: cardMeta[serial]?.capabilities,
+                                         version: cardMeta[serial]?.firmware.flatMap { FirmwareVersion($0) })
     }
 
     var heartbeatWanted: UInt8 {

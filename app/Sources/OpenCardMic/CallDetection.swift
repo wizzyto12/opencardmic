@@ -105,13 +105,26 @@ enum HeartbeatPolicy {
 
     /// Whether B4 may be sent at all: never to a device that isn't lock-capable, never to one that doesn't report
     /// caps bit3 (heartbeat).
-    static func mayConfigure(knowledge: LockKnowledge, caps: DeviceCaps?) -> Bool {
-        return knowledge == .lockCapable && caps?.heartbeat == true
+    /// Firmware s8a/s8b can hang while the heartbeat runs (blocking send path); the fix is in s9c and later. So the
+    /// heartbeat needs caps bit3 (heartbeat) AND bit4 (local clock, from s9a on) AND a firmware of at least 99.29.20.
+    /// An unknown or unparseable version counts as too old.
+    static let minFirmware = FirmwareVersion(major: 99, minor: 29, patch: 20)
+    static let requiredCaps: UInt8 = 0x18
+
+    static func supported(knowledge: LockKnowledge, capabilityBits: UInt8?, version: FirmwareVersion?) -> Bool {
+        guard knowledge == .lockCapable, let bits = capabilityBits, bits & requiredCaps == requiredCaps,
+              let v = version else { return false }
+        return v >= minFirmware
+    }
+
+    /// Whether any B4 may be sent at all (also B4 00: it is unnecessary on firmware that can't run the heartbeat).
+    static func mayConfigure(knowledge: LockKnowledge, caps: DeviceCaps?, version: FirmwareVersion?) -> Bool {
+        return supported(knowledge: knowledge, capabilityBits: caps?.bits, version: version)
     }
 
     /// The row in Settings: offered only when the connected device reports the heartbeat capability.
-    static func isOffered(knowledge: LockKnowledge, capabilityBits: UInt8?) -> Bool {
-        return knowledge == .lockCapable && (capabilityBits ?? 0) & 0x08 != 0
+    static func isOffered(knowledge: LockKnowledge, capabilityBits: UInt8?, version: FirmwareVersion?) -> Bool {
+        return supported(knowledge: knowledge, capabilityBits: capabilityBits, version: version)
     }
 }
 
@@ -129,8 +142,8 @@ struct HeartbeatConfigurator {
     /// A lost reply (silence) is asked again once; an explicit refusal (`status 00`) is not repeated.
     var attempts = 2
 
-    func apply(knowledge: LockKnowledge, caps: DeviceCaps?, wanted: UInt8) async -> Outcome {
-        guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps) else { return .skipped }
+    func apply(knowledge: LockKnowledge, caps: DeviceCaps?, version: FirmwareVersion?, wanted: UInt8) async -> Outcome {
+        guard HeartbeatPolicy.mayConfigure(knowledge: knowledge, caps: caps, version: version) else { return .skipped }
         for _ in 0..<max(1, attempts) {
             if let reply = (try? await exchange(HeartbeatProtocol.encodeSet(seconds: wanted), HeartbeatProtocol.opInterval)) ?? nil {
                 return HeartbeatProtocol.confirmed(reply: reply, seconds: wanted) ? .confirmed(wanted) : .notConfirmed

@@ -763,7 +763,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             try await send(frame)
             return try await wait(replyOp, timeout: 3)
         })
-        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, wanted: wanted) {
+        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, version: firmware.flatMap { FirmwareVersion($0) }, wanted: wanted) {
         case .skipped: break
         case .confirmed(let s): log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
         case .notConfirmed: log("Heartbeat: B4 \(wanted) was not confirmed")
