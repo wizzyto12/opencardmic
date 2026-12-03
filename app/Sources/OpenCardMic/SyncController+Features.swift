@@ -28,6 +28,7 @@ extension SyncController {
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
         lowBatteryAlerts = d.object(forKey: "battery.alerts") as? Bool ?? true
+        lastE6Sent = RestartGuard.decode(d.dictionary(forKey: "firmware.e6At") as? [String: Double])
         // Live audio is unavailable until realtime mode is verified on hardware: whatever was stored is switched off.
         liveAudioEnabled = LiveAudio.available && (d.object(forKey: "live.enabled") as? Bool ?? false)
         if !LiveAudio.available { d.removeObject(forKey: "live.enabled") }
@@ -147,8 +148,18 @@ extension SyncController {
     // MARK: restart a stuck device
 
     /// The selected card can be restarted from the app (firmware 99.29.24 or newer, lock-capable).
+    /// Not offered for a minute after the app sent E6 (the card is applying an update).
+    func restartBlockedByInstall(_ serial: String, now: Date = Date()) -> Bool {
+        return RestartGuard.blocked(lastE6: lastE6Sent[serial], now: now)
+    }
+
+    func noteE6Sent(_ serial: String) {
+        lastE6Sent[serial] = Date()
+        defaults.set(RestartGuard.encode(lastE6Sent), forKey: "firmware.e6At")
+    }
+
     var restartSupported: Bool {
-        guard let serial = selectedSerial else { return false }
+        guard let serial = selectedSerial, !restartBlockedByInstall(serial) else { return false }
         return DeviceRestart.supported(knowledge: lockKnowledge(serial), version: cardMeta[serial]?.firmware.flatMap { FirmwareVersion($0) })
     }
 
@@ -190,7 +201,23 @@ extension SyncController {
                 try await openLink(card, connectTimeout: 20, scan: false)
             }
             s.resetForNewOperation(keepLink: true)
-            sent = await s.restartDevice()
+            // Checked again here: nothing is sent within a minute of an install, whatever the UI showed.
+            guard !restartBlockedByInstall(card.serial) else {
+                log("Restart: an update was installed less than a minute ago; not sending AF")
+                restartPhase = .failed(Copy.Restart.failed)
+                await s.disconnect()
+                startPersistentLoop()
+                return
+            }
+            let result = await s.restartDevice()
+            if result == .updateOpen {
+                // The card refused: no retry loop, the user is told what to do.
+                await s.disconnect()
+                restartPhase = .failed(Copy.Restart.updateOpen)
+                startPersistentLoop()
+                return
+            }
+            sent = result == .restarted
         } catch {
             if !isCancellationError(error) { log("Restart: \(error.localizedDescription)") }
         }

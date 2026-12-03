@@ -686,7 +686,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     /// Restarts an unlocked card with `AF 52 42`. A running recording is stopped first (02 00, up to 3 s); the command is
     /// sent without response when the characteristic allows it, and `af 01` or a link drop within 2 s is success.
-    func restartDevice() async -> Bool {
+    func restartDevice() async -> DeviceRestarter.Result {
         let restarter = DeviceRestarter(
             recordState: { [self] in await quickRecordState() },
             stopRecording: { [self] in _ = try? await stopRecording() },
@@ -706,8 +706,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 return disconnected ? .linkDropped : .nothing
             })
         let result = await restarter.run()
-        log("Restart: \(result == .restarted ? "the device is restarting" : "not confirmed")")
-        return result == .restarted
+        switch result {
+        case .restarted: log("Restart: the device is restarting")
+        case .updateOpen: log("Restart refused: a firmware update is still open on the device")
+        case .notConfirmed: log("Restart: not confirmed")
+        }
+        return result
     }
 
     /// 0D after the unlock: stream mode when the user wants live audio, local mode only when this connection had set stream

@@ -119,6 +119,7 @@ final class SyncController: ObservableObject {
     @Published var deviceStuck = false
     @Published var restartPhase: RestartPhase = .idle
     var restartTask: Task<Void, Never>?
+    var lastE6Sent: [String: Date] = [:]
     var probeTask: Task<Void, Never>?
     /// The pairing sheet, its content and what it was opened for.
     @Published var pairingPresented = false

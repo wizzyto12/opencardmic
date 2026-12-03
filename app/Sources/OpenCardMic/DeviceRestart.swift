@@ -1,12 +1,12 @@
 import Foundation
 
 /// Restarting a card whose firmware is stuck (vendor commands stop answering while A3 still does). Firmware s9g and later
-/// (99.29.24+) restarts on `AF 52 42` from an unlocked link, after replying `af 01`.
+/// (99.29.26+) restarts on `AF 52 42` from an unlocked link, after replying `af 01`.
 enum DeviceRestart {
     static let opRestart: UInt8 = 0xAF
     static let magic: [UInt8] = [0x52, 0x42]
     static let frame: [UInt8] = [0xAF, 0x52, 0x42]
-    static let minFirmware = FirmwareVersion(major: 99, minor: 29, patch: 24)
+    static let minFirmware = FirmwareVersion(major: 99, minor: 29, patch: 26)
     /// The card resets before it answers the ATT write, so a dropped link within this long counts as success.
     static let successWindow: Double = 2
     /// How long a running recording is given to stop (02 00) before the restart goes ahead anyway.
@@ -19,8 +19,13 @@ enum DeviceRestart {
         return v >= minFirmware
     }
 
-    /// Reply `af 01` (opcode removed).
+    /// Reply `af 01` (opcode removed): the card restarts.
     static func confirmed(reply: [UInt8]?) -> Bool { return reply == [0x01] }
+    /// Reply `af 00`: refused because a firmware update is still open on the card.
+    static func refusedUpdateOpen(reply: [UInt8]?) -> Bool { return reply == [0x00] }
+
+    /// No restart within this long after the app sent E6 (the card is applying or has just applied an update).
+    static let quietAfterInstall: TimeInterval = 60
 
     /// The write is sent without response when the characteristic allows it: there is no ATT response to wait for.
     static func prefersWithoutResponse(_ opcode: UInt8) -> Bool { return opcode == opRestart }
@@ -69,6 +74,8 @@ struct DeviceRestarter {
     enum Result: Equatable {
         case restarted
         case notConfirmed
+        /// `af 00`: a firmware update is open on the card. Not retried.
+        case updateOpen
     }
 
     func run() async -> Result {
@@ -83,7 +90,9 @@ struct DeviceRestarter {
             }
         }
         switch await sendRestart() {
-        case .reply(let payload): return DeviceRestart.confirmed(reply: payload) ? .restarted : .notConfirmed
+        case .reply(let payload):
+            if DeviceRestart.confirmed(reply: payload) { return .restarted }
+            return DeviceRestart.refusedUpdateOpen(reply: payload) ? .updateOpen : .notConfirmed
         case .linkDropped: return .restarted
         case .nothing: return .notConfirmed
         }
@@ -111,4 +120,21 @@ enum RestartPhase: Equatable {
     case idle
     case restarting
     case failed(String)
+}
+
+/// The time the app last sent E6 to each device, so a restart is not offered or sent right after an install.
+enum RestartGuard {
+    static func blocked(lastE6: Date?, now: Date) -> Bool {
+        guard let t = lastE6 else { return false }
+        let age = now.timeIntervalSince(t)
+        return age < DeviceRestart.quietAfterInstall && age > -5     // a clock set back is not "recent"
+    }
+
+    static func decode(_ raw: [String: Double]?) -> [String: Date] {
+        return (raw ?? [:]).mapValues { Date(timeIntervalSince1970: $0) }
+    }
+
+    static func encode(_ dates: [String: Date]) -> [String: Double] {
+        return dates.mapValues { $0.timeIntervalSince1970 }
+    }
 }

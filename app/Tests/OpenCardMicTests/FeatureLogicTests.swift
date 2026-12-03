@@ -1406,7 +1406,7 @@ final class WakeWindowTests: XCTestCase {
 }
 
 final class DeviceRestartTests: XCTestCase {
-    private let v24 = FirmwareVersion(major: 99, minor: 29, patch: 24)
+    private let v24 = FirmwareVersion(major: 99, minor: 29, patch: 26)
 
     // MARK: frame and allowlist
 
@@ -1420,7 +1420,7 @@ final class DeviceRestartTests: XCTestCase {
             XCTAssertThrowsError(try CardProtocol.validate([0xAF, 0x52, 0x42], scope: scope), "never from an ordinary scope")
         }
         XCTAssertTrue(DeviceRestart.confirmed(reply: [0x01]))
-        XCTAssertFalse(DeviceRestart.confirmed(reply: [0x00]))
+        XCTAssertFalse(DeviceRestart.confirmed(reply: [0x00]), "af 00 is a refusal")
         XCTAssertFalse(DeviceRestart.confirmed(reply: nil))
         XCTAssertTrue(DeviceRestart.prefersWithoutResponse(0xAF), "the card resets before the ATT write response")
         XCTAssertFalse(DeviceRestart.prefersWithoutResponse(0xE6))
@@ -1438,14 +1438,14 @@ final class DeviceRestartTests: XCTestCase {
 
     // MARK: gating by version
 
-    func testRestartIsOfferedOnlyOnLockCapableFirmware99_29_24OrNewer() {
+    func testRestartIsOfferedOnlyOnLockCapableFirmware99_29_26OrNewer() {
         XCTAssertTrue(DeviceRestart.supported(knowledge: .lockCapable, version: v24))
         XCTAssertTrue(DeviceRestart.supported(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 30, patch: 0)))
-        XCTAssertFalse(DeviceRestart.supported(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 23)), "no AF on older firmware")
+        XCTAssertFalse(DeviceRestart.supported(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 25)), "no AF on older firmware (s9g/s9h never shipped)")
         XCTAssertFalse(DeviceRestart.supported(knowledge: .lockCapable, version: nil), "unknown version counts as too old")
         XCTAssertFalse(DeviceRestart.supported(knowledge: .stock, version: v24))
         XCTAssertEqual(StuckAdvice.advice(knowledge: .lockCapable, version: v24), .restartButton)
-        XCTAssertEqual(StuckAdvice.advice(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 20)), .holdTheButton)
+        XCTAssertEqual(StuckAdvice.advice(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 24)), .holdTheButton)
         XCTAssertEqual(Copy.Restart.holdButton, "Restart it by holding its button for 10 seconds.")
         XCTAssertEqual(Copy.Restart.stuckTitle, "Your device isn't responding")
     }
@@ -1494,7 +1494,7 @@ final class DeviceRestartTests: XCTestCase {
         let silent = Script(states: [.idle], signal: .nothing)
         let r3 = await silent.restarter().run()
         XCTAssertEqual(r3, .notConfirmed)
-        let refused = Script(states: [.idle], signal: .reply([0x00]))
+        let refused = Script(states: [.idle], signal: .reply([0x02]))
         let r4 = await refused.restarter().run()
         XCTAssertEqual(r4, .notConfirmed)
         XCTAssertEqual(DeviceRestart.successWindow, 2)
@@ -1517,6 +1517,35 @@ final class DeviceRestartTests: XCTestCase {
         let silentCard = Script(states: [], signal: .reply([1]))
         _ = await silentCard.restarter().run()
         XCTAssertEqual(silentCard.events, ["state", "AF"], "no answer at all: nothing to stop first")
+    }
+
+    func testRefusedBecauseAnUpdateIsOpenIsReportedNotRetried() async {
+        let open = Script(states: [.idle], signal: .reply([0x00]))
+        let r = await open.restarter().run()
+        XCTAssertEqual(r, .updateOpen)
+        XCTAssertEqual(open.events, ["state", "AF"], "sent once, no retry loop")
+        XCTAssertTrue(DeviceRestart.refusedUpdateOpen(reply: [0x00]))
+        XCTAssertFalse(DeviceRestart.refusedUpdateOpen(reply: [0x01]))
+        XCTAssertFalse(DeviceRestart.refusedUpdateOpen(reply: nil))
+        XCTAssertEqual(Copy.Restart.updateOpen, "A firmware update is still open on the device. Hold its button for 10 seconds.")
+        let dropped = Script(states: [.idle], signal: .linkDropped)
+        let ok = await dropped.restarter().run()
+        XCTAssertEqual(ok, .restarted, "a link drop is still success")
+    }
+
+    func testNoRestartWithinAMinuteOfE6AndTheTimeIsPersistedPerSerial() {
+        let e6 = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(RestartGuard.blocked(lastE6: e6, now: e6.addingTimeInterval(1)))
+        XCTAssertTrue(RestartGuard.blocked(lastE6: e6, now: e6.addingTimeInterval(59)))
+        XCTAssertFalse(RestartGuard.blocked(lastE6: e6, now: e6.addingTimeInterval(60)))
+        XCTAssertFalse(RestartGuard.blocked(lastE6: nil, now: e6), "never installed: not blocked")
+        XCTAssertFalse(RestartGuard.blocked(lastE6: e6, now: e6.addingTimeInterval(-3600)), "a clock set back is not 'recent'")
+        let stored = RestartGuard.encode(["A": e6, "B": e6.addingTimeInterval(5)])
+        let back = RestartGuard.decode(stored)
+        XCTAssertEqual(back["A"], e6)
+        XCTAssertEqual(back["B"], e6.addingTimeInterval(5))
+        XCTAssertNil(back["C"], "another device is unaffected")
+        XCTAssertTrue(RestartGuard.decode(nil).isEmpty)
     }
 
     func testReconnectBudgetKeepsTheNinetySeconds() {

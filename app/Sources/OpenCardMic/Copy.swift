@@ -93,6 +93,7 @@ enum Copy {
         static let confirmMessage = "A recording in progress may be lost. The device reconnects by itself in a moment."
         static let restarting = "Restarting…"
         static let failed = "The device didn't restart. Hold its button for 10 seconds."
+        static let updateOpen = "A firmware update is still open on the device. Hold its button for 10 seconds."
         static let rowFooter = "Restarts the device if it stops responding."
     }
 

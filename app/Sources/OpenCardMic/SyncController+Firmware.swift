@@ -380,7 +380,11 @@ extension SyncController {
                 session: s,
                 log: { [weak self] message in self?.log(message) },
                 progress: { [weak self] p in self?.setFirmwareProgress(p) },
-                persist: { [weak self] phase, done in self?.savePendingInstall(release: release, serial: card.serial, phase: phase, doneParts: done) },
+                persist: { [weak self] phase, done in
+                    // `.restarting` is persisted right before E6: remember the time for the restart quiet period.
+                    if phase == .restarting { self?.noteE6Sent(card.serial) }
+                    self?.savePendingInstall(release: release, serial: card.serial, phase: phase, doneParts: done)
+                },
                 reconnect: { [weak self] attempt in
                     guard let me = self else { throw CancellationError() }
                     return try await me.reconnectForFirmware(card: card, attempt: attempt)
