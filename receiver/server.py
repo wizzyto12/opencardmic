@@ -39,6 +39,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import catalog as catalog_mod
 import firmware as firmware_mod
 import live as live_mod
+import phonelogs as phonelogs_mod
 
 VERSION = "1.0.0"
 API = 1
@@ -899,11 +900,23 @@ def start_maintenance(interval=300.0, batch=50):
             reconcile()
         except Exception:
             log.exception("bootstrap failed")
+        last_prune = float("-inf")
+        try:
+            phonelogs_mod.prune(Config.dir)
+        except Exception:
+            log.exception("phone log cleanup failed")
+        last_prune = time.monotonic()
         while not stop.wait(interval):
             try:
                 reconcile(batch)
             except Exception:
                 log.exception("repair failed")
+            if time.monotonic() - last_prune > 3600:
+                last_prune = time.monotonic()
+                try:
+                    phonelogs_mod.prune(Config.dir)
+                except Exception:
+                    log.exception("phone log cleanup failed")
 
     threading.Thread(target=run, name="reconcile", daemon=True).start()
     return stop
@@ -921,6 +934,7 @@ PHONE_ITEM = re.compile(r"^/v1/phone/recordings/([0-9a-f-]{36})$")
 PHONE_FW_LATEST = "/v1/phone/firmware/latest"
 PHONE_FW_PART = re.compile(r"^/v1/phone/firmware/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(main|mcu|wifi)$")
 LIVE_INGEST = "/v1/phone/live"
+PHONE_LOGS = "/v1/phone/logs"
 LIVE_LIST = "/v1/live/sessions"
 LIVE_ITEM = re.compile(r"^/v1/live/sessions/([0-9a-f-]{36})$")
 LIVE_SUB = re.compile(r"^/v1/live/sessions/([0-9a-f-]{36})/(audio|stream|ws)$")
@@ -1639,6 +1653,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         t0 = time.monotonic()
         path = urlsplit(self.path).path
+        if path == PHONE_LOGS:
+            return self._post_logs(t0)
         if path != "/v1/missing":
             self._send(405 if path.startswith("/v1/recordings/") else 404,
                        {"error": "not found"}, close=True)
@@ -1672,6 +1688,33 @@ class Handler(BaseHTTPRequestHandler):
                 missing.append(name)
         self._send(200, {"missing": missing})
         self._done(f"{len(files)} files", f"{len(missing)} missing", t0)
+
+    def _post_logs(self, t0):
+        """Opt-in diagnostic logs from the phone: gzip text, phone (upload) token only, stored per install and day."""
+        if not self._require(t0, "upload"):
+            return
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._send(400, {"error": "Content-Length required"}, close=True)
+            return self._done("-", "-", t0)
+        if n < 0 or n > phonelogs_mod.MAX_COMPRESSED:
+            self._send(413, {"error": "body too large"}, close=True)
+            return self._done("-", "-", t0)
+        raw = self.rfile.read(n)
+        try:
+            if "gzip" not in (self.headers.get("Content-Encoding") or "").lower():
+                raise phonelogs_mod.LogError(415, "Content-Encoding: gzip required")
+            text = phonelogs_mod.decompress(raw)
+            serials = [x.strip() for x in (self.headers.get("X-OCM-Serials") or "").split(",") if x.strip()]
+            stored, capped = phonelogs_mod.store(Config.dir, (self.headers.get("X-OCM-Install") or "").strip(),
+                                                 (self.headers.get("X-OCM-App-Version") or "").strip(),
+                                                 serials, text, secrets=[Config.token])
+        except phonelogs_mod.LogError as e:
+            self._send(e.status, {"error": str(e)}, close=True)
+            return self._done("-", "-", t0)
+        self._send(200, {"stored": stored, "capped": capped})
+        self._done(f"{len(raw)} B gzip", f"{stored} B stored", t0)
 
     def do_PUT(self):
         t0 = time.monotonic()
@@ -1945,9 +1988,9 @@ def configure(directory, token, name="OpenCardMic", ogg=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer", "firmware"], default="serve",
+    ap.add_argument("command", nargs="?", choices=["serve", "qr", "consumer", "firmware", "logs"], default="serve",
                     help="serve (default), qr: print the pairing QR code and exit, or "
-                         "consumer add|rotate|revoke|list, or firmware add|list|remove")
+                         "consumer add|rotate|revoke|list, firmware add|list|remove, or logs list|show")
     ap.add_argument("args", nargs="*", help="arguments of the consumer command")
     ap.add_argument("--host", default=os.environ.get("OCM_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("OCM_PORT", "8791")))
@@ -1989,6 +2032,8 @@ def main():
         os.makedirs(a.dir, exist_ok=True)
         cat = catalog_mod.Catalog(os.path.abspath(a.dir))
         sys.exit(consumer_cli(cat, a.args, scopes=[x for x in a.scopes.split(",") if x] if a.scopes else None))
+    if a.command == "logs":
+        sys.exit(phonelogs_mod.logs_cli(os.path.abspath(a.dir), a.args, sys.stdout, sys.stderr))
     if a.command == "firmware":
         fw_parts = []
         for spec in a.part:

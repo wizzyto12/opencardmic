@@ -112,6 +112,12 @@ enum Copy {
         static let closedBody = "OpenCardMic was closed. Open it to keep recording calls."
     }
 
+    enum Diagnostics {
+        static let shareToggle = "Share diagnostic logs"
+        static let shareFooter = "Sends log lines to your own server. Card keys and server tokens are never included."
+        static let sendNow = "Send logs now"
+    }
+
     enum Limited {
         static let title = "Pair to continue"
         static let release = "Release Device"

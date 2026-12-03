@@ -102,7 +102,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, DeviceRestart.opRestart, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -905,11 +905,33 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .skipped: break
         case .confirmed(let s):
             log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")")
-            if s != 0 { onHeartbeatDeclined?(false) }
+            if s != 0 {
+                onHeartbeatDeclined?(false)
+                await readHeartbeatDiagnostics(reason: "after B4")
+            }
         case .unavailable:
             log("Heartbeat: the device can't arm it now (b4 00 00); calls won't be detected until it reconnects")
             onHeartbeatDeclined?(true)
         case .notConfirmed: log("Heartbeat: B4 \(wanted) was not confirmed")
+        }
+    }
+
+    /// B7, logged decoded in one line. Only a lock-capable card whose B3 reply has bit 5 is asked; never a stock or older
+    /// firmware. Silence and failures are logged and ignored.
+    func readHeartbeatDiagnostics(reason: String) async {
+        guard isOpen, lockKnowledge == .lockCapable else { return }
+        let caps = await capabilities(firmware: knownFirmware)
+        guard CardDiag.mayRead(knowledge: lockKnowledge, caps: caps) else { return }
+        do {
+            drain(CardDiag.op)
+            try await send([CardDiag.op])
+            if let payload = try await wait(CardDiag.op, timeout: 3), let report = CardDiag.parse(payload) {
+                log(CardDiag.line(report, reason: reason))
+            } else {
+                log("B7 (\(reason)): no usable reply")
+            }
+        } catch {
+            if !isCancellationError(error) { log("B7 (\(reason)) failed: \(error.localizedDescription)") }
         }
     }
 

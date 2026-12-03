@@ -971,7 +971,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "B7", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -1790,5 +1790,170 @@ final class BackgroundReconnectTests: XCTestCase {
         XCTAssertEqual(NotifyLines.pendingConnect(id: "ABCDEF12-0000", background: false, appState: "active"),
                        "Connecting to ABCDEF12 (state=active)")
         XCTAssertEqual(NotifyLines.connected(appState: "background", current: true), "Connect callback: state=background current=yes")
+    }
+}
+
+final class CardDiagTests: XCTestCase {
+    private let sample: [UInt8] = [1, 7, 0x02, 0x08, 1, 0, 12, 0, 3, 0, 4, 0, 5, 0, 11, 0x00, 0x10]
+
+    func testParseUsesTheNamedLittleEndianFields() throws {
+        let r = try XCTUnwrap(CardDiag.parse(sample))
+        XCTAssertTrue(r.armed)
+        XCTAssertEqual(r.period, 7)
+        XCTAssertFalse(r.poison)
+        XCTAssertTrue(r.authConnIsSlot)
+        XCTAssertEqual(r.workFlags, 0x08)
+        XCTAssertEqual(r.queue, 1)
+        XCTAssertEqual(r.runs, 12)
+        XCTAssertEqual(r.skipAlive, 3)
+        XCTAssertEqual(r.skipBusy, 4)
+        XCTAssertEqual(r.skipNf, 5)
+        XCTAssertEqual(r.seq, 11)
+        XCTAssertEqual(r.aliveMask, 0)
+        XCTAssertEqual(r.liveMask, 0x10)
+        var big = sample
+        big[6] = 0x34; big[7] = 0x12
+        XCTAssertEqual(CardDiag.parse(big)?.runs, 0x1234)
+        XCTAssertNil(CardDiag.parse(Array(sample.dropLast())), "short reply")
+        XCTAssertNil(CardDiag.parse(nil))
+    }
+
+    func testTheLineNamesEveryField() throws {
+        let line = CardDiag.line(try XCTUnwrap(CardDiag.parse(sample)), reason: "foreground")
+        XCTAssertEqual(line, "B7 (foreground): armed=yes period=7 s poison=no slot=yes work=0x08 (delayed) queue=system "
+                       + "lastRelease=clean runs=12 skipAlive=3 skipBusy=4 skipNf=5 seq=11 aliveMask=0x00 (alive) liveMask=0x10 (not the vendor slot)")
+        XCTAssertEqual(CardDiag.workName(0x03), "running+canceling")
+        XCTAssertEqual(CardDiag.releaseName(0xFF), "poisoned")
+        XCTAssertEqual(CardDiag.maskName(0x09), "not armed, not authenticated")
+    }
+
+    func testB7IsOnlyAllowedWithoutPayloadAndOnlyForLockCapableCapsBit5() {
+        XCTAssertNoThrow(try CardProtocol.validate([0xB7]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB7, 0x00]))
+        let with = DeviceCaps(version: 1, bits: 0x3F, maxVib: 0, maxLedDur: 0)
+        let without = DeviceCaps(version: 1, bits: 0x1F, maxVib: 0, maxLedDur: 0)
+        XCTAssertTrue(CardDiag.mayRead(knowledge: .lockCapable, caps: with))
+        XCTAssertFalse(CardDiag.mayRead(knowledge: .lockCapable, caps: without), "older firmware")
+        XCTAssertFalse(CardDiag.mayRead(knowledge: .lockCapable, caps: nil), "silent B3")
+        XCTAssertFalse(CardDiag.mayRead(knowledge: .stock, caps: with), "never a stock card")
+        XCTAssertFalse(CardDiag.mayRead(knowledge: .unknown, caps: with))
+    }
+
+    func testTheObserverSnapshotIsRateLimitedAndOnlyForHeartbeatsOrCalls() {
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(SnapshotLogPolicy.shouldLog(heartbeat: false, callsEmpty: true, last: nil, now: t), "a download notification with no call")
+        XCTAssertTrue(SnapshotLogPolicy.shouldLog(heartbeat: true, callsEmpty: true, last: nil, now: t))
+        XCTAssertTrue(SnapshotLogPolicy.shouldLog(heartbeat: false, callsEmpty: false, last: nil, now: t), "a call exists")
+        XCTAssertFalse(SnapshotLogPolicy.shouldLog(heartbeat: true, callsEmpty: false, last: t, now: t.addingTimeInterval(9)))
+        XCTAssertTrue(SnapshotLogPolicy.shouldLog(heartbeat: true, callsEmpty: false, last: t, now: t.addingTimeInterval(10)))
+        var n = 0
+        var last: Date?
+        for i in 0..<100 {   // a hundred notifications in one second
+            let now = t.addingTimeInterval(Double(i) * 0.01)
+            if SnapshotLogPolicy.shouldLog(heartbeat: false, callsEmpty: false, last: last, now: now) { n += 1; last = now }
+        }
+        XCTAssertEqual(n, 1)
+    }
+}
+
+final class LogShippingTests: XCTestCase {
+    private func entries(_ texts: [String], from start: Int = 1) -> [LogEntry] {
+        return texts.enumerated().map { LogEntry(id: start + $0.offset, text: $0.element) }
+    }
+
+    func testOnlyNewLinesAreShippedAndTheCursorAdvances() throws {
+        let all = entries(["10:00:00 a", "10:00:01 b", "10:00:02 c"])
+        let first = try XCTUnwrap(LogShipping.nextBatch(entries: all, after: 0))
+        XCTAssertEqual(first.text, "10:00:00 a\n10:00:01 b\n10:00:02 c\n")
+        XCTAssertEqual(first.lastID, 3)
+        XCTAssertNil(LogShipping.nextBatch(entries: all, after: 3), "nothing new")
+        let more = all + entries(["10:00:03 d"], from: 4)
+        XCTAssertEqual(LogShipping.nextBatch(entries: more, after: 3)?.text, "10:00:03 d\n")
+    }
+
+    func testABatchIsBoundedAndTheRestFollows() throws {
+        let line = String(repeating: "x", count: 99)
+        let all = entries(Array(repeating: line, count: 10))
+        let b = try XCTUnwrap(LogShipping.nextBatch(entries: all, after: 0, maxBytes: 350))
+        XCTAssertEqual(b.lines, 3)
+        XCTAssertEqual(b.lastID, 3)
+        let b2 = try XCTUnwrap(LogShipping.nextBatch(entries: all, after: b.lastID, maxBytes: 350))
+        XCTAssertEqual(b2.lastID, 6)
+        let huge = entries([String(repeating: "y", count: 1000)])
+        XCTAssertEqual(LogShipping.nextBatch(entries: huge, after: 0, maxBytes: 10)?.lines, 1, "one line always goes")
+    }
+
+    func testDroppedLinesAreMarkedAndUploadStatusLinesAreNotShippedAlone() throws {
+        let tail = entries(["10:00:09 z"], from: 9)
+        let b = try XCTUnwrap(LogShipping.nextBatch(entries: tail, after: 3))
+        XCTAssertTrue(b.text.hasPrefix("# 5 line(s) were dropped"))
+        let only = entries(["10:00:00 Log upload failed: timeout", "10:00:01 Log upload: sent 4 line(s)"])
+        XCTAssertNil(LogShipping.nextBatch(entries: only, after: 0), "no feedback loop")
+        let mixed = entries(["10:00:00 real line", "10:00:01 Log upload failed: x"])
+        XCTAssertEqual(LogShipping.nextBatch(entries: mixed, after: 0)?.lines, 2)
+        XCTAssertTrue(LogShipping.isShipperLine("10:00:00 Log upload: sent 1 line(s)"))
+        XCTAssertFalse(LogShipping.isShipperLine("10:00:00 Log uploaded something else? no"))
+    }
+
+    func testSecretsNeverSurviveShipping() {
+        let token = "s3cr3t-TOKEN-value-123"
+        let text = ["Authorization: Bearer abc.def.ghi-123456", "GET https://srv.example/v1/x?token=\(token)&a=1",
+                    "setup key=ABCD1234EFGH", "stored \(token) plainly", "https://user:pass@host", "Key <key hidden>"].joined(separator: "\n")
+        let out = LogShipping.redacted(text, secrets: [token])
+        for leak in ["abc.def.ghi-123456", token, "ABCD1234EFGH", "user:pass"] {
+            XCTAssertFalse(out.contains(leak), leak)
+        }
+        XCTAssertTrue(out.contains("a=1"))
+        XCTAssertTrue(out.contains("Key <key hidden>"))
+    }
+
+    func testAttemptRules() {
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(LogShipping.shouldAttempt(enabled: false, configured: true, lastAttempt: nil, lastFailed: false, now: t, force: false), "off by default")
+        XCTAssertTrue(LogShipping.shouldAttempt(enabled: false, configured: true, lastAttempt: nil, lastFailed: false, now: t, force: true), "Send now")
+        XCTAssertFalse(LogShipping.shouldAttempt(enabled: true, configured: false, lastAttempt: nil, lastFailed: false, now: t, force: true), "no server")
+        XCTAssertFalse(LogShipping.shouldAttempt(enabled: true, configured: true, lastAttempt: t, lastFailed: false, now: t.addingTimeInterval(59), force: false))
+        XCTAssertTrue(LogShipping.shouldAttempt(enabled: true, configured: true, lastAttempt: t, lastFailed: false, now: t.addingTimeInterval(60), force: false))
+        XCTAssertFalse(LogShipping.shouldAttempt(enabled: true, configured: true, lastAttempt: t, lastFailed: true, now: t.addingTimeInterval(119), force: false), "retry later")
+        XCTAssertTrue(LogShipping.shouldAttempt(enabled: true, configured: true, lastAttempt: t, lastFailed: true, now: t.addingTimeInterval(120), force: false))
+    }
+
+    func testHeaders() {
+        let h = LogShipping.headers(install: "ID", appVersion: "1.0 (7)", serials: ["SN1", ""], token: "T")
+        XCTAssertEqual(h["Authorization"], "Bearer T")
+        XCTAssertEqual(h["Content-Encoding"], "gzip")
+        XCTAssertEqual(h["X-OCM-Install"], "ID")
+        XCTAssertEqual(h["X-OCM-App-Version"], "1.0 (7)")
+        XCTAssertEqual(h["X-OCM-Serials"], "SN1")
+        XCTAssertNil(LogShipping.headers(install: "ID", appVersion: "v", serials: [], token: "T")["X-OCM-Serials"])
+    }
+
+    func testGzipContainerIsValid() throws {
+        XCTAssertEqual(Gzip.crc32(Array("123456789".utf8)), 0xCBF4_3926)
+        let text = String(repeating: "log line with some text\n", count: 5000)
+        let data = Gzip.compress(text)
+        XCTAssertEqual(Array(data.prefix(3)), [0x1F, 0x8B, 0x08])
+        let tail = Array(data.suffix(8))
+        let crc = UInt32(tail[0]) | UInt32(tail[1]) << 8 | UInt32(tail[2]) << 16 | UInt32(tail[3]) << 24
+        let size = UInt32(tail[4]) | UInt32(tail[5]) << 8 | UInt32(tail[6]) << 16 | UInt32(tail[7]) << 24
+        XCTAssertEqual(crc, Gzip.crc32(Array(text.utf8)))
+        XCTAssertEqual(size, UInt32(text.utf8.count))
+        #if os(Linux)
+        let gz = URL(fileURLWithPath: "/usr/bin/gzip")
+        guard FileManager.default.isExecutableFile(atPath: gz.path) else { throw XCTSkip("no gzip") }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ocm-gz-\(UUID().uuidString).gz")
+        try data.write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let p = Process()
+        p.executableURL = gz
+        p.arguments = ["-dc", tmp.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try p.run()
+        let out = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        XCTAssertEqual(String(decoding: out, as: UTF8.self), text)
+        #endif
     }
 }

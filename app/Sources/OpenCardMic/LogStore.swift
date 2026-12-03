@@ -37,6 +37,11 @@ final class LogStore: ObservableObject {
         if value { publishNow() }
     }
 
+    /// The current lines for the log shipper (the published `entries` only update while the Logs screen is visible).
+    func entries(forShipping: Bool) -> [LogEntry] {
+        return buffer.entries
+    }
+
     func exportText() -> String {
         return buffer.joined
     }

@@ -119,7 +119,7 @@ enum CardProtocol {
     // below throws ForbiddenCommand. `CardSession.send` calls `validate` before EVERY write to characteristic
     // 6e400003. The only other write is the firmware installer's file data to 6e400005, through its own CardSession API.
     //
-    // Allowlist: 0E | AF 52 42 (firmware scope) | 0D <01|11> | B0 [mask 00..03] | B3 | B6 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
+    // Allowlist: B7 | 0E | AF 52 42 (firmware scope) | 0D <01|11> | B0 [mask 00..03] | B3 | B6 | B4 [0 | 3..60] | 0B 01 | E5 <4 bytes> | 03 | 04 <len><name> | 0A 00 | 24 | E1 | E8 (read-only storage query)
     // Opcodes 01 (payload 00 00 only) and 02 (stop `02 00` only) are allowed only with scope `.recording`, used by the call
     // recorder and the Diagnostics test buttons. Opcode 05 is allowed only with scope `.cleanup`, only for a
     // name matching YYYYMMDD_HHMMSS.asr, and only from the delete-after-backup path. The firmware update commands are
@@ -162,7 +162,7 @@ enum CardProtocol {
         case opHaptics:
             // B0 queries (no payload) or sets the 2-bit mask. Only bits 0 and 1 exist.
             ok = payload.isEmpty || (payload.count == 1 && payload[0] <= 0x03)
-        case opCapability, opRtcRead:
+        case opCapability, opRtcRead, CardDiag.op:
             ok = payload.isEmpty
         case DeviceRestart.opRestart:
             // Restart: exactly `AF 52 42`, only from the firmware installer's scope (an unlocked link, user-confirmed).

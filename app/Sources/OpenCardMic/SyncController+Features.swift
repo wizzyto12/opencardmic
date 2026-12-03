@@ -141,6 +141,27 @@ extension SyncController {
         }
     }
 
+    /// Logs the card's B7 diagnostics when the link is open and idle (never more than once per 10 s).
+    func readCardDiagnostics(reason: String) {
+        guard let s = cachedSession, s.isOpen, !accessLimited, diagReadThrottle.allow(at: Date()),
+              let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        Task { [weak self] in
+            await s.readHeartbeatDiagnostics(reason: reason)
+            self?.deviceLease.release(token)
+        }
+    }
+
+    func setShareLogs(_ value: Bool) {
+        shareLogs = value
+        defaults.set(value, forKey: LogShipping.settingKey)
+        logShipper.setEnabled(value)
+        log(value ? "Log sharing on" : "Log sharing off")
+    }
+
+    func sendLogsNow() {
+        Task { [weak self] in _ = await self?.logShipper.sendNow() }
+    }
+
     func setExtendWake(_ value: Bool) {
         extendWake = value
         wakeDiagnostics.extendWake = value
@@ -374,11 +395,13 @@ extension SyncController {
     func deviceWoke(heartbeat: Bool) {
         let active = UIApplication.shared.applicationState == .active
         if !active { backgroundBeats.notification() }
-        // The observer's calls on every wake: always in the background, once a minute while active.
+        // The observer's calls: for a heartbeat wake or while a call exists, at most once per 10 s (a file download wakes
+        // the app on every notification).
         let nowForSnapshot = Date()
-        if BeatLogPolicy.shouldLog(active: active, last: lastSnapshotLine, now: nowForSnapshot) {
+        let snapshot = callMonitor.snapshotLines
+        if SnapshotLogPolicy.shouldLog(heartbeat: heartbeat, callsEmpty: snapshot.isEmpty, last: lastSnapshotLine, now: nowForSnapshot) {
             lastSnapshotLine = nowForSnapshot
-            log(WakeLines.callSnapshot(callMonitor.snapshotLines, state: WakeDiagnostics.currentStateName))
+            log(WakeLines.callSnapshot(snapshot, state: WakeDiagnostics.currentStateName))
         }
         wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
         guard callSettings.enabled else { return }
@@ -821,6 +844,7 @@ extension SyncController {
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording stopped")
+                    logShipper.requestShip()
                     if !deleted {
                         if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }
                         syncAfter = true

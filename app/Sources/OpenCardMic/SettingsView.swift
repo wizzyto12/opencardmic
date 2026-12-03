@@ -260,10 +260,15 @@ struct SettingsView: View {
             NavigationLink(value: SettingsRoute.logs) {
                 Label("Logs", systemImage: "doc.text")
             }
+            Toggle(Copy.Diagnostics.shareToggle, isOn: Binding(get: { controller.shareLogs },
+                                                                set: { controller.setShareLogs($0) }))
         } header: {
             Text("Diagnostics")
         } footer: {
-            if let text = versionText { Text(text) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Copy.Diagnostics.shareFooter)
+                if let text = versionText { Text(text) }
+            }
         }
     }
 }
@@ -582,6 +587,8 @@ struct LogsView: View {
                         .disabled(diagnosticsDisabled)
                     Toggle("Extend wake", isOn: Binding(get: { controller.extendWake },
                                                         set: { controller.setExtendWake($0) }))
+                    Button(Copy.Diagnostics.sendNow) { controller.sendLogsNow() }
+                        .disabled(controller.serverConfig == nil)
                 } label: {
                     Label("Diagnostics", systemImage: "ellipsis.circle")
                 }

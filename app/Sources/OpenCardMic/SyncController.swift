@@ -120,6 +120,9 @@ final class SyncController: ObservableObject {
     @Published var linkProblem: String?
     /// A3 answers but the vendor commands don't: the card needs a restart.
     @Published var deviceStuck = false
+    @Published var shareLogs = false
+    let logShipper = LogShipper()
+    var diagReadThrottle = LogThrottle(interval: 10)
     @Published var restartPhase: RestartPhase = .idle
     var restartTask: Task<Void, Never>?
     var lastE6Sent: [String: Date] = [:]
@@ -266,7 +269,10 @@ final class SyncController: ObservableObject {
             guard let me = self else { return }
             me.logBeat(frame)
             let missed = me.heartbeatTracker.observe(frame)
-            if missed > 0 { me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)") }
+            if missed > 0 {
+                me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)")
+                me.readCardDiagnostics(reason: "heartbeat gap")
+            }
             me.feedBattery(serial: me.selectedSerial, level: Int(frame.battery), charging: me.chargeMemory.chargingNow(at: Date()), usb: false)
             me.deviceWoke(heartbeat: true)
         }
@@ -355,6 +361,12 @@ final class SyncController: ObservableObject {
         liveStreamer.serial = { [weak self] in self?.selectedSerial }
         liveStreamer.callInfo = { [weak self] in self?.callMachine.app?.call ?? self?.callTracker.current }
         liveStreamer.onLog = { [weak self] message in self?.log(message) }
+        logShipper.config = { [weak self] in self?.serverConfig }
+        logShipper.entries = { [weak self] in self?.logStore.entries(forShipping: true) ?? [] }
+        logShipper.serials = { [weak self] in self?.selectedSerial.map { [$0] } ?? [] }
+        logShipper.onLog = { [weak self] message in self?.log(message) }
+        shareLogs = defaults.bool(forKey: LogShipping.settingKey)
+        logShipper.setEnabled(shareLogs)
         liveStreamer.onActiveChanged = { [weak self] active in self?.liveActive = active }
         callMonitor.onChange = { [weak self] in
             self?.wakeDiagnostics.noteCallEvent()
@@ -442,6 +454,7 @@ final class SyncController: ObservableObject {
         if new == .active, old != .active,
            let line = backgroundBeats.foreground(at: Date(), linkOpen: cachedSession?.isOpen == true) {
             log(line)
+            readCardDiagnostics(reason: "foreground")
         }
         applyIdleTimer()
         updateTimer()
@@ -1322,6 +1335,7 @@ final class SyncController: ObservableObject {
                                       pending: pendingUploadCount,
                                       serverStatus: serverStatus)
         log("Result: \(summary.text)")
+        logShipper.requestShip()
         if stopped {
             normalizeRowsAfterStop()
             lastSyncText = summary.text
