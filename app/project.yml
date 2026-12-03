@@ -51,6 +51,23 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OpenCardMic.app/OpenCardMic"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  OpenCardMicUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/OpenCardMicUITests
+    dependencies:
+      - target: OpenCardMic
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wizzyto12.opencardmic.uitests
+        GENERATE_INFOPLIST_FILE: "YES"
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        CODE_SIGNING_ALLOWED: "NO"
+        TARGETED_DEVICE_FAMILY: "1"
+        TEST_TARGET_NAME: OpenCardMic
 schemes:
   OpenCardMic:
     build:
@@ -65,3 +82,13 @@ schemes:
         - OpenCardMicTests
     archive:
       config: Release
+  # Screenshot run only (UI fixtures, Debug): xcodebuild test -scheme OpenCardMicScreens. Kept apart from the unit-test scheme.
+  OpenCardMicScreens:
+    build:
+      targets:
+        OpenCardMic: all
+        OpenCardMicUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - OpenCardMicUITests

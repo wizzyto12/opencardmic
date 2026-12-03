@@ -8,6 +8,10 @@ on:
         description: 'Also run unit tests on the simulator'
         type: boolean
         default: false
+      screens:
+        description: 'Also render the UI fixtures on the simulator and upload their screenshots (artifact "screens")'
+        type: boolean
+        default: true
       runner:
         description: 'macOS runner (use macos-15-intel when arm64 runners are out of capacity)'
         type: choice
@@ -150,4 +154,77 @@ jobs:
         with:
           name: OpenCardMic-logs
           path: app/test.log
+          if-no-files-found: ignore
+
+  screens:
+    if: ${{ inputs.screens }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache XcodeGen
+        id: xcodegen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/xcodegen-bin
+          key: xcodegen-${{ env.XCODEGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install XcodeGen (pinned release)
+        if: steps.xcodegen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/xcodegen-bin
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-unzipped
+          cp -R /tmp/xcodegen-unzipped/xcodegen/. ~/xcodegen-bin/
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          cd app
+          ~/xcodegen-bin/bin/xcodegen generate
+
+      - name: Render UI fixtures (simulator, Debug, dark mode)
+        run: |
+          set -euo pipefail
+          cd app
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone 16 \(' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}' || true)
+          fi
+          if [ -z "$UDID" ]; then
+            echo "No iPhone simulator available"
+            exit 1
+          fi
+          echo "Using simulator $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance dark || true
+          mkdir -p "$GITHUB_WORKSPACE/screens"
+          TEST_RUNNER_SCREENSHOT_DIR="$GITHUB_WORKSPACE/screens" xcodebuild test \
+            -project OpenCardMic.xcodeproj \
+            -scheme OpenCardMicScreens \
+            -destination "id=$UDID" \
+            -resultBundlePath screens.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee screens.log
+          ls -la "$GITHUB_WORKSPACE/screens"
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: screens/*.png
+          if-no-files-found: warn
+
+      - name: Upload screenshot run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCardMic-screens-log
+          path: |
+            app/screens.log
+            app/screens.xcresult
           if-no-files-found: ignore

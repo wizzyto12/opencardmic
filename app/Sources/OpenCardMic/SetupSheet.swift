@@ -8,9 +8,9 @@ struct SetupSheet: View {
     let entry: SetupEntry
     var close: () -> Void
 
-    @State private var route: SetupRoute = .choose
+    @State private var route: SetupRoute = UIFixture.setupRoute
     @State private var serverJustConnected = false
-    @State private var deviceJustAdded = false
+    @State private var deviceJustAdded = UIFixture.setupDeviceJustAdded
     @State private var chosenSerial: String?
     @State private var url = ""
     @State private var token = ""

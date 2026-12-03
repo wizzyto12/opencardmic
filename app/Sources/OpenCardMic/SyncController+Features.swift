@@ -507,6 +507,7 @@ extension SyncController {
 
     /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
     func refreshFeatures() {
+        if UIFixture.active { return }
         updateBatteryPolling()
         if callSettings.keepAlive {
             silentAudio.start()
@@ -940,6 +941,7 @@ extension SyncController {
     /// Finds out whether the selected device is locked without waiting for a sync: connect, A3, read, disconnect.
     /// Runs when the state is unknown (launch, foreground, a newly selected device) and nothing else uses the link.
     func probeLockIfNeeded() {
+        if UIFixture.active { return }
         guard cardLock == .unknown, !probing, linkProblem == nil, bluetooth == .ready, appPhase != .background,
               let card = selectedCard, !selectedReleased, !persistentWanted, !control.running, addTask == nil,
               !firmwareBusy, !pairBusy, !diagnosticBusy,

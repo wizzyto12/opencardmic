@@ -51,6 +51,7 @@ extension SyncController {
 
     /// Recomputes the status of the selected device from its last known version and the last release the server offered.
     func updateFirmwareStatus() {
+        if UIFixture.active { return }
         var new = FirmwareStatus.unknown
         if let card = selectedCard {
             new = FirmwarePolicy.status(device: firmwareVersion,
@@ -84,6 +85,7 @@ extension SyncController {
 
     /// Asks the server for the release that fits the selected device: at most every 6 hours unless forced.
     func checkFirmware(_ trigger: FirmwarePolicy.CheckTrigger) {
+        if UIFixture.active { return }
         guard firmwareCheckTask == nil, !firmwareBusy,
               let card = selectedCard, let version = firmwareVersion, let cfg = serverConfig else { return }
         let attempt = defaults.object(forKey: attemptKey(card.serial)) as? Date
@@ -192,6 +194,7 @@ extension SyncController {
 
     /// Reads the device so the Update screen can show what blocks the update. Keeps the link open while the screen is up.
     func refreshFirmwareSnapshot(maxAge: TimeInterval) async {
+        if UIFixture.active { return }
         guard !firmwareBusy, !control.running, addTask == nil, addPhase == nil,
               !accessLimited, !pairBusy,
               let card = selectedCard, !selectedReleased else { return }

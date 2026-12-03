@@ -85,6 +85,10 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            if UIFixture.active {
+                openFixturePresentation()
+                return
+            }
             if FlowCoordinator.setupShouldOpenForPairing(flowInputs) { setupEntry = .pairAgain }
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
@@ -102,6 +106,16 @@ struct ContentView: View {
         return FlowInputs(accessLimited: controller.accessLimited, pairingRequested: controller.pairingPresented,
                           firmwareRequested: showFirmware, firmwareRunning: running && showFirmware,
                           firmwarePairing: pairing && showFirmware, settingsOpen: showSettings, setupOpen: setupEntry != nil)
+    }
+
+    /// Screenshot run only (`-UIFixture`, DEBUG builds): opens the sheet the fixture is about.
+    private func openFixturePresentation() {
+        switch UIFixture.presentation {
+        case .home: break
+        case .setup(let entry): setupEntry = entry
+        case .firmware: showFirmware = true
+        case .settings: showSettings = true
+        }
     }
 
     private func openServerSetup() {
