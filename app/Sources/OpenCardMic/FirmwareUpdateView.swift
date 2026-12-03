@@ -17,10 +17,15 @@ struct FirmwareUpdateSheet: View {
 
     private var name: String { return controller.selectedCard?.name ?? "Device" }
 
-    private var isRunning: Bool {
-        if case .running = model.state { return true }
-        return false
+    /// The one state machine of the surface; `isRunning` is its lock (device being written or restarted).
+    private var stage: FirmwareUpdateStage {
+        let release = controller.firmwareStatus.release
+        return FirmwareUpdateStage.resolve(state: model.state, hasRelease: release != nil,
+                                           checking: controller.firmwareChecking,
+                                           slot: release.map { controller.firmwareSlot($0) })
     }
+
+    private var isRunning: Bool { return stage.isLocked }
 
     private var versionText: String? {
         guard let release = controller.firmwareStatus.release else { return nil }
@@ -30,7 +35,7 @@ struct FirmwareUpdateSheet: View {
 
     var body: some View {
         content
-            .sheetStyle(dismissable: !isRunning)
+            .modifier(SheetOnlyStyle(active: host == .sheet, dismissable: !isRunning))
             .modifier(PushedFirmwareChrome(active: host == .pushed, locked: isRunning))
             .onAppear { controller.firmwareScreenOpened() }
             .onDisappear { controller.firmwareScreenClosed() }
@@ -49,15 +54,10 @@ struct FirmwareUpdateSheet: View {
             }
     }
 
-    /// Success is shown long enough to be read or announced, then the sheet closes by itself.
+    /// The verified result stays until the user taps Done; nothing closes by itself.
     private func finish(_ version: String) {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         UIAccessibility.post(notification: .announcement, argument: "Updated to v\(version)")
-        let delay: UInt64 = UIAccessibility.isVoiceOverRunning ? 3_000_000_000 : 1_500_000_000
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: delay)
-            if case .done = model.state { close() }
-        }
     }
 
     @ViewBuilder
@@ -68,11 +68,11 @@ struct FirmwareUpdateSheet: View {
         case .running(let progress):
             running(progress)
         case .done(let version):
-            ResultStep(kind: .success, deviceName: nil, title: Copy.Update.updated(version), caption: nil, closeLabel: nil)
+            ResultStep(kind: .success, deviceName: nil, title: Copy.Update.updated(version), caption: nil, closeLabel: nil,
+                       primaryTitle: Copy.Pairing.done, primary: close)
         case .failed(let reason):
             ResultStep(kind: .failure, deviceName: nil, title: Copy.Update.failedTitle,
-                       caption: [Copy.Update.stillOn(controller.firmwareVersion?.description ?? "its previous version"), reason]
-                           .filter { !$0.isEmpty }.joined(separator: "\n"),
+                       caption: FirmwareFailureCaption.make(reason: reason),
                        closeLabel: "Close", onClose: close, primaryTitle: "Try again",
                        primary: { controller.startFirmwareUpdate() })
         case .pairing:
@@ -245,6 +245,22 @@ struct PopGestureLock: UIViewControllerRepresentable {
         }
         func apply() {
             navigationController?.interactivePopGestureRecognizer?.isEnabled = !locked
+        }
+    }
+}
+
+/// The sheet's detent and dismissal policy, only when the update really is a sheet; pushed into Settings the navigation
+/// stack owns those and must not inherit them.
+struct SheetOnlyStyle: ViewModifier {
+    var active: Bool
+    var dismissable: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.sheetStyle(dismissable: dismissable)
+        } else {
+            content
         }
     }
 }

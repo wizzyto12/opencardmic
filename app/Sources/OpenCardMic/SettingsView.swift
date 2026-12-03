@@ -100,12 +100,11 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Form {
-                serverSection
                 devicesSection
-                syncSection
-                callsSection
                 deviceFeaturesSection
+                callsSection
                 storageSection
+                serverSection
                 diagnosticsSection
             }
             .navigationTitle("Settings")
@@ -165,20 +164,6 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private var syncSection: some View {
-        Section {
-            Toggle("Automatic sync", isOn: Binding(get: { controller.autoSync },
-                                                   set: { controller.setAutoSync($0) }))
-        } header: {
-            Text("Sync")
-        } footer: {
-            if controller.autoPausedByStop {
-                Text("Paused because you stopped the sync.")
-            }
-        }
-    }
-
     // MARK: calls, device features, storage
 
     @ViewBuilder
@@ -216,28 +201,34 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
+    /// One "Device" group: the single Automatic sync switch, then the toggles that need a device.
     private var deviceFeaturesSection: some View {
         let hasDevice = controller.selectedSerial != nil
-        if hasDevice || controller.hapticsRowVisible {
-            Section("Device") {
-                if hasDevice {
-                    Toggle(isOn: Binding(get: { controller.liveAudioEnabled },
-                                         set: { controller.setLiveAudioEnabled($0) })) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(Copy.Live.toggle)
-                            Text(Copy.Live.footer)
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                        }
+        return Section {
+            Toggle("Automatic sync", isOn: Binding(get: { controller.autoSync },
+                                                   set: { controller.setAutoSync($0) }))
+            if hasDevice {
+                Toggle(isOn: Binding(get: { controller.liveAudioEnabled },
+                                     set: { controller.setLiveAudioEnabled($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Copy.Live.toggle)
+                        Text(Copy.Live.footer)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
                     }
-                    Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
-                                                                 set: { controller.setLowBatteryAlerts($0) }))
                 }
-                if controller.hapticsRowVisible {
-                    Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
-                                                              set: { controller.setHapticsEnabled($0) }))
-                }
+                Toggle(Copy.LowBattery.toggle, isOn: Binding(get: { controller.lowBatteryAlerts },
+                                                             set: { controller.setLowBatteryAlerts($0) }))
+            }
+            if controller.hapticsRowVisible {
+                Toggle(Copy.Haptics.toggle, isOn: Binding(get: { controller.hapticsEnabled },
+                                                          set: { controller.setHapticsEnabled($0) }))
+            }
+        } header: {
+            Text("Device")
+        } footer: {
+            if controller.autoPausedByStop {
+                Text("Paused because you stopped the sync.")
             }
         }
     }
@@ -398,16 +389,17 @@ struct ServerDetailView: View {
         if let cfg = controller.serverConfig {
             Form {
                 Section {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(cfg.name)
-                        ServerStatusLabel(status: controller.serverStatus)
-                    }
-                    .accessibilityElement(children: .combine)
-                    LabeledContent("Server address") {
+                    LabeledContent("Name", value: cfg.name)
+                    LabeledContent("Status") { ServerStatusLabel(status: controller.serverStatus) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Server address")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
                         Text(cfg.url)
                             .textSelection(.enabled)
-                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .accessibilityElement(children: .combine)
                 }
                 Section {
                     if controller.serverStatus == .unreachable {
@@ -430,7 +422,7 @@ struct ServerDetailView: View {
                 Button("Remove", role: .destructive) { controller.clearServer() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("\(cfg.name)\n\(cfg.url)")
+                Text(cfg.name)
             }
         } else {
             Color.clear
@@ -570,6 +562,7 @@ struct DeviceInfoView: View {
                     Text(card.serial)
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
                                                    set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
@@ -629,7 +622,7 @@ struct LogsView: View {
     /// The same guards the debug actions always had: nothing runs while busy, locked, released or without a device.
     private var diagnosticsDisabled: Bool {
         return controller.diagnosticBusy || controller.running || controller.selectedCard == nil
-            || controller.selectedReleased || controller.addPhase != nil
+            || controller.selectedReleased || controller.addPhase != nil || controller.accessLimited
     }
 
     var body: some View {
