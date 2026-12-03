@@ -20,23 +20,14 @@ struct PairingSheet: View {
     @ViewBuilder
     private var content: some View {
         switch controller.pairingPhase {
-        case .intro:
-            SheetFrame(closeLabel: Copy.Pairing.close, onClose: { controller.pairingSheetDismissed() }, content: {
-                VStack(spacing: 12) {
-                    SheetDeviceArt()
-                    SheetTitle(text: name)
+        case .intro, .waiting, .authenticating, .success:
+            // One view for the whole attempt; "Pair" on Home already was the consent, so the attempt starts here.
+            PairingStage(deviceName: name, phase: controller.pairingPhase, installed: installed,
+                         closeLabel: Copy.Pairing.close, onCancel: { controller.pairingSheetDismissed() },
+                         onDone: { controller.pairingSheetDismissed() })
+                .onAppear {
+                    if controller.pairingPhase == .intro { controller.pairDevice() }
                 }
-            }, actions: {
-                PrimaryActionButton(title: Copy.Pairing.pair) { controller.pairDevice() }
-            })
-        case .waiting, .authenticating:
-            PairingProgressStep(deviceName: name, phase: controller.pairingPhase, installed: installed,
-                                closeLabel: Copy.Pairing.close, onCancel: { controller.pairingSheetDismissed() })
-        case .success:
-            ResultStep(kind: .success, deviceName: nil, title: Copy.Pairing.successTitle,
-                       caption: Copy.Pairing.successCaption(name), closeLabel: Copy.Pairing.close,
-                       onClose: { controller.pairingSheetDismissed() },
-                       primaryTitle: Copy.Pairing.done, primary: { controller.pairingSheetDismissed() }, showDots: true)
         case .timedOut:
             ResultStep(kind: .neutral, deviceName: name, title: Copy.Pairing.timedOutTitle, caption: Copy.Pairing.timedOutCaption,
                        closeLabel: Copy.Pairing.close, onClose: { controller.pairingSheetDismissed() },

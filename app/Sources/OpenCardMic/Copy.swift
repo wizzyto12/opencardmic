@@ -107,7 +107,7 @@ enum Copy {
     }
 
     enum Calls {
-        static let settingsFooter = "Uses noticeably more battery."
+        static let settingsFooter = "Uses significantly more iPhone battery."
         static let closedTitle = "Call recording is off"
         static let closedBody = "OpenCardMic was closed. Open it to keep recording calls."
     }

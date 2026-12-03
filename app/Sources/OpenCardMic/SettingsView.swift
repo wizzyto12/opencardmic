@@ -166,8 +166,8 @@ struct SettingsView: View {
     @ViewBuilder
     private var syncSection: some View {
         Section {
-            Toggle("Automatic", isOn: Binding(get: { controller.autoSync },
-                                              set: { controller.setAutoSync($0) }))
+            Toggle("Automatic sync", isOn: Binding(get: { controller.autoSync },
+                                                   set: { controller.setAutoSync($0) }))
         } header: {
             Text("Sync")
         } footer: {
@@ -572,8 +572,7 @@ struct DeviceInfoView: View {
                 if let battery = meta?.battery {
                     let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
                     LabeledContent("Battery") {
-                        Text(indicator.map { "\(battery)% · \($0.text)" } ?? "\(battery)%")
-                            .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.text.lowercased() } ?? "")")
+                        BatteryReadout(battery: battery, indicator: indicator)
                     }
                 }
             }

@@ -102,6 +102,12 @@ struct ChargeIndicator: Equatable {
         }
     }
 
+    /// What is written next to the battery: charging is shown by the green glyph alone; only a USB connection has a word.
+    var visibleText: String? { return usb ? Copy.Charge.onUSB : nil }
+
+    /// Spoken, because the glyph is hidden from VoiceOver.
+    var spokenText: String { return text.lowercased() }
+
     var symbol: String { return charging ? "battery.100.bolt" : "battery.100" }
     static let plainSymbol = "battery.100"
 }

@@ -48,3 +48,37 @@ extension View {
         modifier(ForgetDeviceDialog(controller: controller, target: target, onForgotten: onForgotten))
     }
 }
+
+/// Battery level with the system battery glyph. While charging the glyph is green and breathes softly (still with Reduce
+/// Motion); the word "Charging" is not written, only "On USB" when that applies.
+struct BatteryReadout: View {
+    var battery: Int
+    var indicator: ChargeIndicator?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dim = false
+
+    private var charging: Bool { return indicator?.charging == true }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label {
+                Text("\(battery)%")
+            } icon: {
+                Image(systemName: indicator?.symbol ?? ChargeIndicator.plainSymbol)
+                    .foregroundColor(charging ? .green : .secondary)
+                    .opacity(charging && dim && !reduceMotion ? 0.55 : 1)
+            }
+            if let text = indicator?.visibleText { Text(text) }
+        }
+        .onAppear { startBreathing() }
+        .onChange(of: charging) { _ in startBreathing() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.spokenText } ?? "")")
+    }
+
+    private func startBreathing() {
+        guard charging, !reduceMotion else { dim = false; return }
+        dim = false
+        withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) { dim = true }
+    }
+}

@@ -194,11 +194,11 @@ struct FirmwareUpdateSheet: View {
                        closeLabel: "Close", onClose: close, primaryTitle: Copy.Pairing.tryAgain,
                        primary: { controller.pairDevice(context: .firmwareInstalled) })
         default:
-            PairingProgressStep(deviceName: name, phase: controller.pairingPhase, installed: true, closeLabel: "Close",
-                                onCancel: {
-                                    controller.cancelPairing()
-                                    close()
-                                })
+            PairingStage(deviceName: name, phase: controller.pairingPhase, installed: true, closeLabel: "Close",
+                         onCancel: {
+                             controller.cancelPairing()
+                             close()
+                         }, onDone: close)
         }
     }
 }

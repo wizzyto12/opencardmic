@@ -78,7 +78,7 @@ final class SheetMotionTests: XCTestCase {
         XCTAssertEqual(Copy.Update.keepOpenAndNear, "Keep the app open and your phone near the device.")
         XCTAssertEqual(Copy.Update.screenStaysAwake, "Your screen will stay awake.")
         XCTAssertEqual(Copy.Update.installEstimate, "About 1 minute")
-        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses noticeably more battery.")
+        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses significantly more iPhone battery.")
         XCTAssertEqual(Copy.DeviceInfo.checkFailed, "Couldn't check for updates.")
         XCTAssertEqual(Copy.DeviceInfo.checking, "Checking…")
         XCTAssertEqual(Copy.Calls.closedTitle, "Call recording is off")

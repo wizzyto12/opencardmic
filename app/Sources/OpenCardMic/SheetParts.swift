@@ -167,16 +167,12 @@ struct ResultStep: View {
     var onClose: () -> Void = {}
     var primaryTitle: String?
     var primary: () -> Void = {}
-    var showDots = false
 
     var body: some View {
         SheetFrame(closeLabel: closeLabel, onClose: onClose, content: {
             VStack(spacing: 12) {
                 if let name = deviceName, kind != .success {
                     Text(name).font(.footnote).foregroundColor(.secondary)
-                }
-                if showDots {
-                    PressDots(filled: PairingFlow.requiredPresses, presses: PairingFlow.requiredPresses, confirmed: true)
                 }
                 switch kind {
                 case .success:
@@ -220,82 +216,64 @@ struct SheetCaption: View {
     }
 }
 
-/// Five dots, filled from the device-reported presses. One accessibility element, individual dots hidden.
-/// Motion follows the spec: each new press fills blue (0.30 s) with a soft 1.10 swell; once all five are in and have
-/// settled, the dots sweep to green left to right; Reduce Motion drops the scale and the stagger.
-struct PressDots: View {
-    var filled: Int
-    var presses: Int?
-    /// Five presses are in and the device is being authenticated or already paired: the dots may turn green.
-    var confirmed = false
+/// The five pairing marks, one persistent view for the whole attempt (never remounted): each device-reported press fills
+/// a neutral mark, the authenticated success sweeps them green once and the same marks morph into a check. Drawn from
+/// elapsed time since real events, so no delayed callback exists to outlive the screen. Reduce Motion: short fades.
+struct PairingMarks: View {
+    var presses: Int
+    var succeeded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var scales: [CGFloat] = Array(repeating: 1, count: PairingFlow.requiredPresses)
-    @State private var seenFilled = 0
-    @State private var green = false
+    @State private var pressTimes: [Date?] = Array(repeating: nil, count: PairingFlow.requiredPresses)
+    @State private var successAt: Date?
 
     var body: some View {
-        HStack(spacing: 14) {
-            ForEach(0..<PairingFlow.requiredPresses, id: \.self) { i in
-                ZStack {
-                    Circle()
-                        .stroke(color(i), lineWidth: 1.5)
-                    Circle()
-                        .fill(color(i))
-                        .opacity(i < filled ? 1 : 0)
-                }
-                .frame(width: 14, height: 14)
-                .scaleEffect(scales[i])
-                .animation(reduceMotion ? .easeInOut(duration: PairingMotion.reducedFade) : .easeInOut(duration: PairingMotion.fillDuration),
-                           value: i < filled)
-                .animation(reduceMotion ? .easeInOut(duration: PairingMotion.reducedFade)
-                                        : .easeInOut(duration: PairingMotion.sweepDuration)
-                                            .delay(PairingMotion.sweepDelay(index: i, reduceMotion: false)),
-                           value: green)
-                .accessibilityHidden(true)
-            }
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            Canvas { context, _ in draw(context, now: timeline.date) }
+                .frame(width: PairingMarksMath.width, height: PairingMarksMath.height)
         }
+        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Device button presses")
-        .accessibilityValue(PairingFlow.progressValue(presses) ?? "Waiting for device")
-        .onAppear {
-            seenFilled = filled
-            if confirmed && filled >= PairingFlow.requiredPresses { green = true }
-        }
-        .onChange(of: filled) { value in pressed(to: value) }
-        .onChange(of: confirmed) { value in settleToGreen(value) }
+        .accessibilityLabel(succeeded ? "Device paired" : "Device button presses")
+        .accessibilityValue(succeeded ? "" : (PairingFlow.progressValue(presses) ?? "Waiting for device"))
+        .onAppear { sync() }
+        .onChange(of: presses) { _ in sync() }
+        .onChange(of: succeeded) { _ in sync() }
     }
 
-    private func color(_ i: Int) -> Color {
-        if i < filled { return green ? .green : .blue }
-        return .secondary
+    private func sync() {
+        pressTimes = PairingMarksMath.updatedPressTimes(pressTimes, presses: presses, now: Date())
+        if succeeded {
+            if successAt == nil { successAt = Date() }
+        } else {
+            successAt = nil
+        }
     }
 
-    /// Only dots that are new swell; polling that repeats the same count animates nothing.
-    private func pressed(to value: Int) {
-        defer { seenFilled = value }
-        guard value > seenFilled, !reduceMotion else { return }
-        for i in seenFilled..<min(value, PairingFlow.requiredPresses) {
-            withAnimation(.spring(response: PairingMotion.popSpringResponse, dampingFraction: PairingMotion.popSpringDamping,
-                                  blendDuration: PairingMotion.popSpringBlend)) {
-                scales[i] = CGFloat(PairingMotion.popScale)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + PairingMotion.popReleaseDelay) {
-                withAnimation(.spring(response: PairingMotion.popSpringResponse, dampingFraction: PairingMotion.popSpringDamping,
-                                      blendDuration: PairingMotion.popSpringBlend)) {
-                    scales[i] = 1
-                }
-            }
-        }
-        if confirmed && value >= PairingFlow.requiredPresses { settleToGreen(true) }
-    }
-
-    private func settleToGreen(_ on: Bool) {
-        guard on, filled >= PairingFlow.requiredPresses else {
-            if !on { green = false }
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + PairingMotion.settleAfterFifth) {
-            if confirmed { green = true }
+    private func draw(_ context: GraphicsContext, now: Date) {
+        let success = successAt.map { now.timeIntervalSince($0) } ?? -1
+        let m = PairingMarksMath.morph(elapsed: success, reduceMotion: reduceMotion)
+        let ink = Color.primary
+        for i in 0..<PairingFlow.requiredPresses {
+            let pressed = pressTimes[i].map { now.timeIntervalSince($0) } ?? -1
+            let fill = PairingMarksMath.fill(elapsed: pressed, reduceMotion: reduceMotion)
+            let green = PairingMarksMath.green(index: i, elapsed: success, reduceMotion: reduceMotion)
+            let scale = PairingMarksMath.scale(elapsed: pressed, reduceMotion: reduceMotion)
+            let seg = PairingMarksMath.segment(index: i, morph: m)
+            var ctx = context
+            let cx = PairingMarksMath.xs[i], cy = PairingMarksMath.baseline
+            ctx.translateBy(x: cx, y: cy)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -cx, y: -cy)
+            let outline = Path(ellipseIn: CGRect(x: cx - 6.25, y: cy - 6.25, width: 12.5, height: 12.5))
+            ctx.stroke(outline, with: .color(Color.secondary.opacity(1 - m)), lineWidth: 1.5)
+            guard fill > 0 || m > 0 else { continue }
+            var line = Path()
+            line.move(to: CGPoint(x: seg.x1, y: seg.y1))
+            line.addLine(to: CGPoint(x: seg.x2, y: seg.y2))
+            let style = StrokeStyle(lineWidth: PairingMarksMath.strokeWidth(morph: m), lineCap: .round, lineJoin: .round)
+            let alpha = max(fill, m)
+            ctx.stroke(line, with: .color(ink.opacity(alpha * (1 - green))), style: style)
+            ctx.stroke(line, with: .color(Color.green.opacity(alpha * green)), style: style)
         }
     }
 }
@@ -325,34 +303,43 @@ struct CheckmarkPop: View {
     }
 }
 
-/// The physical-confirmation step shared by the pairing sheet and the firmware sheet's continuation.
-struct PairingProgressStep: View {
+/// The whole pairing attempt as one surface: intro, five presses, authentication and success are states of this view, so
+/// the marks stay mounted from the first press to the check. Shared by the pairing sheet and the update continuation.
+struct PairingStage: View {
     var deviceName: String
     var phase: PairingPhase
     var installed: Bool
     var closeLabel: String? = nil
     var onCancel: () -> Void
+    var onDone: () -> Void = {}
 
-    private var presses: Int? {
-        if case .waiting(let n) = phase { return n }
-        if phase == .authenticating { return PairingFlow.requiredPresses }
-        return nil
+    private var presses: Int {
+        switch phase {
+        case .waiting(let n): return n ?? 0
+        case .authenticating, .success: return PairingFlow.requiredPresses
+        default: return 0
+        }
     }
 
+    private var succeeded: Bool { return phase == .success }
+
     var body: some View {
-        SheetFrame(closeLabel: closeLabel, onClose: onCancel, content: {
+        SheetFrame(closeLabel: succeeded ? nil : closeLabel, onClose: onCancel, content: {
             VStack(spacing: 12) {
                 Text(deviceName)
                     .font(.footnote)
                     .foregroundColor(.secondary)
-                if installed {
+                if succeeded {
+                    SheetTitle(text: Copy.Pairing.successTitle)
+                    SheetCaption(text: Copy.Pairing.successCaption(deviceName))
+                } else if installed {
                     SheetTitle(text: Copy.Pairing.installedTitle)
                     SheetCaption(text: Copy.Pairing.installedCaption)
                 } else {
                     SheetTitle(text: Copy.Pairing.pressTitle)
                     SheetCaption(text: Copy.Pairing.pressCaption)
                 }
-                PressDots(filled: PairingFlow.filledDots(phase), presses: presses, confirmed: phase == .authenticating)
+                PairingMarks(presses: presses, succeeded: succeeded)
                     .padding(.top, 6)
                 if phase == .authenticating {
                     HStack(spacing: 8) {
@@ -360,14 +347,18 @@ struct PairingProgressStep: View {
                         Text(Copy.Pairing.connecting).font(.subheadline).foregroundColor(.secondary)
                     }
                     .accessibilityElement(children: .combine)
-                } else {
-                    Text(PairingFlow.pressesText(presses))
+                } else if !succeeded {
+                    Text(PairingFlow.pressesText(phase == .intro ? nil : presses))
                         .font(.subheadline.monospacedDigit())
                         .foregroundColor(.secondary)
                 }
             }
         }, actions: {
-            SecondaryActionButton(title: Copy.Pairing.cancel, action: onCancel)
+            if succeeded {
+                PrimaryActionButton(title: Copy.Pairing.done, action: onDone)
+            } else {
+                SecondaryActionButton(title: Copy.Pairing.cancel, action: onCancel)
+            }
         })
     }
 }

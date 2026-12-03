@@ -41,14 +41,9 @@ struct LimitedHomeView: View {
                 if let battery = controller.selectedMeta?.battery {
                     let meta = controller.selectedMeta
                     let indicator = ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date())
-                    HStack(spacing: 6) {
-                        Label("\(battery)%", systemImage: indicator?.symbol ?? ChargeIndicator.plainSymbol)
-                        if let indicator = indicator { Text(indicator.text) }
-                    }
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Battery \(battery) percent\(indicator.map { ", " + $0.text.lowercased() } ?? "")")
+                    BatteryReadout(battery: battery, indicator: indicator)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
                 }
             }
         }

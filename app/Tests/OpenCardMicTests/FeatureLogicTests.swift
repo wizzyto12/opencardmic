@@ -1755,7 +1755,7 @@ final class NativeCopyTests: XCTestCase {
         XCTAssertEqual(Copy.Detection.audioFooter, "Most reliable; uses the most battery.")
         XCTAssertEqual(Copy.Detection.heartbeatFooter, "Uses less battery but may start recording a few seconds late.")
         XCTAssertEqual(Copy.Restart.confirmMessage, "A recording in progress may be lost.")
-        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses noticeably more battery.")
+        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses significantly more iPhone battery.")
         XCTAssertEqual(Copy.Limited.footer, "Recordings stay on the device.")
         XCTAssertEqual(HomeLogic.autoPausedDetail, "Automatic sync is paused until you turn it on in Settings.")
         XCTAssertEqual(HomeLogic.releasedLine, "Other apps can use the device until you reconnect.")
@@ -2245,5 +2245,87 @@ final class SyncStutterTests: XCTestCase {
         XCTAssertEqual(TransferProgressText.fraction(live, for: "a.asr", fallback: 0), 0.25)
         XCTAssertEqual(TransferProgressText.fraction(live, for: "b.asr", fallback: 0), 0, "another file keeps its own value")
         XCTAssertEqual(TransferProgressText.fraction(nil, for: "a.asr", fallback: 0.4), 0.4)
+    }
+}
+
+final class PairingMarksTests: XCTestCase {
+    typealias M = PairingMarksMath
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testPressesFillNeutralMarksAndNeverGoGreen() {
+        XCTAssertEqual(M.fill(elapsed: -1, reduceMotion: false), 0)
+        XCTAssertEqual(M.fill(elapsed: 0.15, reduceMotion: false), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(M.fill(elapsed: 5, reduceMotion: false), 1)
+        XCTAssertEqual(M.fill(elapsed: 0.1, reduceMotion: true), 0.5, accuracy: 1e-9)
+        for i in 0..<5 { XCTAssertEqual(M.green(index: i, elapsed: -1, reduceMotion: false), 0, "no success, no green") }
+        XCTAssertEqual(M.morph(elapsed: -1, reduceMotion: false), 0)
+    }
+
+    func testPopIsSoftAndFinishesAndIsAbsentWithReduceMotion() {
+        XCTAssertEqual(M.scale(elapsed: 0, reduceMotion: false), 1, accuracy: 1e-9)
+        XCTAssertEqual(M.scale(elapsed: 0.35, reduceMotion: false), 1.10, accuracy: 1e-9)
+        XCTAssertEqual(M.scale(elapsed: 0.7, reduceMotion: false), 1)
+        XCTAssertEqual(M.scale(elapsed: 0.35, reduceMotion: true), 1)
+    }
+
+    func testOneGreenSweepThenTheSameMarksMorphIntoTheCheck() {
+        XCTAssertEqual(M.green(index: 0, elapsed: 0.12, reduceMotion: false), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(M.green(index: 4, elapsed: 0.12, reduceMotion: false), 0, "left to right: the last mark waits")
+        XCTAssertEqual(M.green(index: 4, elapsed: 0.5, reduceMotion: false), 1)
+        XCTAssertEqual(M.morph(elapsed: 0.4, reduceMotion: false), 0, "the check forms only after the sweep started")
+        XCTAssertEqual(M.morph(elapsed: 1.05, reduceMotion: false), 1, accuracy: 1e-9)
+        XCTAssertEqual(M.total(reduceMotion: false), 1.05, accuracy: 1e-9)
+        XCTAssertEqual(M.morph(elapsed: 0.1, reduceMotion: true), 0)
+        XCTAssertEqual(M.morph(elapsed: 0.2, reduceMotion: true), 1)
+        XCTAssertEqual(M.green(index: 3, elapsed: 0.2, reduceMotion: true), 1, "Reduce Motion: no stagger")
+    }
+
+    func testGeometryStartsAsDotsAndEndsAsOneCheckPolyline() {
+        for i in 0..<5 {
+            let dot = M.segment(index: i, morph: 0)
+            XCTAssertEqual(dot.x1, dot.x2)
+            XCTAssertEqual(dot.y1, M.baseline)
+            XCTAssertEqual(dot.y2, M.baseline)
+            XCTAssertEqual(dot.x1, M.xs[i])
+            let end = M.segment(index: i, morph: 1)
+            XCTAssertEqual(end.x1, M.check[i].x)
+            XCTAssertEqual(end.x2, M.check[i + 1].x)
+        }
+        for i in 0..<4 {
+            XCTAssertEqual(M.segment(index: i, morph: 1).x2, M.segment(index: i + 1, morph: 1).x1, "the segments join")
+            XCTAssertEqual(M.segment(index: i, morph: 1).y2, M.segment(index: i + 1, morph: 1).y1)
+        }
+        XCTAssertEqual(M.strokeWidth(morph: 0), 14)
+        XCTAssertEqual(M.strokeWidth(morph: 1), 5)
+    }
+
+    func testReportedCountsOnlyTimeNewMarksAndAResetClearsLaterOnes() {
+        var times: [Date?] = Array(repeating: nil, count: 5)
+        times = M.updatedPressTimes(times, presses: 2, now: t0)
+        XCTAssertEqual(times.compactMap { $0 }.count, 2)
+        times = M.updatedPressTimes(times, presses: 2, now: t0.addingTimeInterval(1))
+        XCTAssertEqual(times[0], t0, "a repeated count restarts nothing")
+        times = M.updatedPressTimes(times, presses: 4, now: t0.addingTimeInterval(2))
+        XCTAssertEqual(times[1], t0)
+        XCTAssertEqual(times[3], t0.addingTimeInterval(2))
+        times = M.updatedPressTimes(times, presses: 1, now: t0.addingTimeInterval(3))
+        XCTAssertEqual(times.compactMap { $0 }.count, 1, "the device restarted the attempt")
+        times = M.updatedPressTimes(times, presses: 99, now: t0.addingTimeInterval(4))
+        XCTAssertEqual(times.compactMap { $0 }.count, 5, "clamped to five")
+    }
+
+    func testChargingIsShownByTheGlyphOnlyAndUSBHasAWord() {
+        let both = ChargeIndicator(charging: true, usb: true)
+        let charging = ChargeIndicator(charging: true, usb: false)
+        let usb = ChargeIndicator(charging: false, usb: true)
+        XCTAssertNil(charging.visibleText, "no \"Charging\" text")
+        XCTAssertEqual(both.visibleText, "On USB")
+        XCTAssertEqual(usb.visibleText, "On USB")
+        XCTAssertEqual(charging.spokenText, "charging", "VoiceOver still says it")
+        XCTAssertEqual(charging.symbol, "battery.100.bolt")
+    }
+
+    func testTheBatteryCopyChange() {
+        XCTAssertEqual(Copy.Calls.settingsFooter, "Uses significantly more iPhone battery.")
     }
 }
