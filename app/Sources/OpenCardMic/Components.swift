@@ -1,23 +1,5 @@
 import SwiftUI
 
-struct DeviceGlyph: View {
-    var width: CGFloat = 58
-    var height: CGFloat = 44
-
-    var body: some View {
-        ZStack {
-            Image(systemName: "rectangle")
-                .resizable()
-                .frame(width: width, height: height)
-            Image(systemName: "waveform")
-                .font(.system(size: height * 0.42, weight: .regular))
-        }
-        .foregroundColor(.primary)
-        .frame(width: width, height: height)
-        .accessibilityHidden(true)
-    }
-}
-
 struct ForgetDeviceDialog: ViewModifier {
     @ObservedObject var controller: SyncController
     @Binding var target: PairedCard?

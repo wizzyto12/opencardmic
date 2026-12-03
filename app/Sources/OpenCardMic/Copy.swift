@@ -35,7 +35,6 @@ enum Copy {
         static let restarting = "Restarting the device"
         static func updated(_ version: String) -> String { return "Updated to v\(version)" }
         static let failedTitle = "Update didn't finish"
-        static func stillOn(_ version: String) -> String { return "Your device is still on v\(version)." }
         static let checking = "Checking the update"
         static let keepNearby = "Keep the device nearby."
     }

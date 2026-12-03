@@ -586,8 +586,8 @@ final class SyncController: ObservableObject {
 
     func confirmProposedSetup() {
         guard let p = proposedSetup else { return }
-        proposedSetup = nil
-        setServer(p.config)
+        // The proposal stays up when saving fails (Keychain, a sync still running), with the reason shown on it.
+        if setServer(p.config) { proposedSetup = nil }
     }
 
     func dismissProposedSetup() {

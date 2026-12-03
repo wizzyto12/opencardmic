@@ -359,7 +359,8 @@ struct PairingStage: View {
         }, actions: {
             if succeeded {
                 PrimaryActionButton(title: Copy.Pairing.done, action: onDone)
-            } else {
+            } else if closeLabel == nil {
+                // One visible Cancel: the navigation bar has it whenever there is a close label.
                 SecondaryActionButton(title: Copy.Pairing.cancel, action: onCancel)
             }
         })

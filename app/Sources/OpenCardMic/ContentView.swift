@@ -38,6 +38,9 @@ struct ContentView: View {
             SettingsView(controller: controller, onAddDevice: {
                 addAfterSettings = true
                 showSettings = false
+            }, onServerSetup: {
+                serverAfterSettings = true
+                showSettings = false
             })
         }
         .onChange(of: scenePhase) { phase in

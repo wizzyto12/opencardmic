@@ -85,16 +85,18 @@ struct SettingsView: View {
     let controller: SyncController
     @StateObject private var gate: SettingsGate
     var onAddDevice: () -> Void
+    /// Connect or change the server: the coordinator closes Settings and opens the one setup sheet.
+    var onServerSetup: () -> Void
 
-    init(controller: SyncController, onAddDevice: @escaping () -> Void) {
+    init(controller: SyncController, onAddDevice: @escaping () -> Void, onServerSetup: @escaping () -> Void) {
         self.controller = controller
         self.onAddDevice = onAddDevice
+        self.onServerSetup = onServerSetup
         _gate = StateObject(wrappedValue: SettingsGate(controller))
     }
 
     @Environment(\.dismiss) private var dismiss
     @State private var path: [SettingsRoute] = []
-    @State private var showSetup = false
     @State private var forgetTarget: PairedCard?
 
     var body: some View {
@@ -121,7 +123,7 @@ struct SettingsView: View {
                 case .detection:
                     DetectionView(controller: controller)
                 case .server:
-                    ServerDetailView(controller: controller, showSetup: $showSetup, onRemoved: { path.removeAll() })
+                    ServerDetailView(controller: controller, onChangeServer: onServerSetup, onRemoved: { path.removeAll() })
                 case .logs:
                     LogsView(controller: controller)
                 case .firmware:
@@ -131,11 +133,7 @@ struct SettingsView: View {
                     .environment(\.sheetHost, .pushed)
                 }
             }
-            .sheet(isPresented: $showSetup) {
-                ServerSetupView(controller: controller, close: { showSetup = false })
-            }
             .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: {})
-            .setupConfirmation(controller: controller, active: !showSetup)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -157,7 +155,7 @@ struct SettingsView: View {
             } else {
                 Text("No server connected")
                     .foregroundColor(.secondary)
-                Button { showSetup = true } label: {
+                Button { onServerSetup() } label: {
                     Label("Connect Server", systemImage: "qrcode")
                 }
             }
@@ -380,7 +378,7 @@ struct ServerStatusLabel: View {
 
 struct ServerDetailView: View {
     @ObservedObject var controller: SyncController
-    @Binding var showSetup: Bool
+    var onChangeServer: () -> Void
     var onRemoved: () -> Void
 
     @State private var showRemove = false
@@ -406,7 +404,7 @@ struct ServerDetailView: View {
                         Button("Retry") { controller.recheckServer() }
                             .disabled(controller.running)
                     }
-                    Button("Change Server") { showSetup = true }
+                    Button("Change Server") { onChangeServer() }
                         .disabled(controller.running)
                 }
                 Section {

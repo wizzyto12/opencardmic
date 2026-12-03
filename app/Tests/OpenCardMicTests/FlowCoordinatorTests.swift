@@ -102,7 +102,6 @@ final class CopyTests: XCTestCase {
         XCTAssertEqual(Copy.Pairing.installedCaption, "Press the button on your device 5 times to reconnect.")
         XCTAssertEqual(Copy.Pairing.successCaption("Card"), "Card is ready to sync.")
         XCTAssertEqual(Copy.Update.updated("99.29.13"), "Updated to v99.29.13")
-        XCTAssertEqual(Copy.Update.stillOn("19.29.26"), "Your device is still on v19.29.26.")
         XCTAssertEqual(Copy.Limited.footer, "Recordings stay on the device.")
     }
 }

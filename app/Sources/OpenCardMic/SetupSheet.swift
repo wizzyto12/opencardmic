@@ -194,6 +194,7 @@ struct SetupSheet: View {
                     if let old = proposal.replacingHost {
                         SheetCaption(text: "This replaces the current server (\(old)).")
                     }
+                    errorLine
                 }
             }, actions: {
                 PrimaryActionButton(title: "Connect") { controller.confirmProposedSetup() }
@@ -244,7 +245,6 @@ struct SetupSheet: View {
                     chosenSerial = candidate.serial
                     controller.confirmCandidate(candidate)
                 }
-                SecondaryActionButton(title: "Not Now") { dismissAll() }
             })
         }
     }
@@ -344,19 +344,4 @@ struct SetupSheet: View {
             break
         }
     }
-}
-
-/// Settings' Server rows still present this; it is the server-only entry of the one setup surface.
-struct ServerSetupView: View {
-    @ObservedObject var controller: SyncController
-    var close: () -> Void
-
-    var body: some View {
-        SetupSheet(controller: controller, entry: .serverOnly, close: close)
-    }
-}
-
-/// The confirmation now lives inside the setup sheet; kept so existing call sites compile.
-extension View {
-    func setupConfirmation(controller: SyncController, active: Bool) -> some View { self }
 }
