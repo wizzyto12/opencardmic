@@ -5,6 +5,8 @@ import SwiftUI
 struct CardArt: View {
     var color: CardColor?
     var height: CGFloat = 44
+    /// The card as in the board: turned slightly, with a soft shadow for depth. Off for small list thumbnails.
+    var tilted: Bool = false
 
     static func assetName(_ color: CardColor?) -> String {
         switch color {
@@ -20,6 +22,9 @@ struct CardArt: View {
             .resizable()
             .aspectRatio(240.0 / 378.0, contentMode: .fit)
             .frame(height: height)
+            .rotationEffect(.degrees(tilted ? -6 : 0))
+            .shadow(color: .black.opacity(tilted ? 0.35 : 0), radius: tilted ? 7 : 0, x: 2, y: 5)
+            .padding(tilted ? 6 : 0)
             .accessibilityHidden(true)
     }
 }

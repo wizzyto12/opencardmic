@@ -26,7 +26,9 @@ final class HomeCardLogicTests: XCTestCase {
 
     func testSeparatorStartsUnderTheText() {
         XCTAssertEqual(RecordingRowMetrics.separatorInset,
-                       RecordingRowMetrics.horizontalPadding + RecordingRowMetrics.leadingLane + RecordingRowMetrics.laneGap)
+                       RecordingRowMetrics.leadingPadding + RecordingRowMetrics.leadingLane + RecordingRowMetrics.laneGap)
+        XCTAssertEqual(RecordingRowMetrics.separatorInset, 60)
         XCTAssertGreaterThanOrEqual(RecordingRowMetrics.leadingLane, 44)
+        XCTAssertEqual(RecordingRowMetrics.minimumHeight, 68)
     }
 }

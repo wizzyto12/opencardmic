@@ -564,7 +564,7 @@ struct DeviceInfoView: View {
                 }
                 Picker("Color", selection: Binding(get: { controller.cardColors.chosen[card.serial] },
                                                    set: { controller.setCardColorChoice(serial: card.serial, color: $0) })) {
-                    Text("Automatic").tag(CardColor?.none)
+                    Text(CardColorLabel.automatic(detected: controller.cardColors.detected[card.serial])).tag(CardColor?.none)
                     ForEach(CardColor.allCases, id: \.self) { Text($0.title).tag(CardColor?.some($0)) }
                 }
                 if let battery = meta?.battery {

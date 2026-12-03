@@ -12,20 +12,10 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            HomeView(controller: controller, openSetup: { openServerSetup() }, openFirmware: { showFirmware = true })
-                .navigationTitle("OpenCardMic")
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        // Not even present while the device is locked.
-                        if !controller.accessLimited {
-                            Button { showSettings = true } label: {
-                                Image(systemName: "gearshape")
-                            }
-                            .accessibilityLabel("Settings")
-                            .disabled(controller.addPhase != nil)
-                        }
-                    }
-                }
+            HomeView(controller: controller, openSetup: { openServerSetup() }, openFirmware: { showFirmware = true },
+                     openSettings: { showSettings = true })
+                // Home draws its own title row (title and round settings button on one line); no system bar.
+                .toolbar(.hidden, for: .navigationBar)
                 .sheet(item: $setupEntry, onDismiss: setupDismissed) { entry in
                     SetupSheet(controller: controller, entry: entry, close: { setupEntry = nil })
                 }

@@ -6,21 +6,26 @@ struct HomeView: View {
     @ObservedObject var controller: SyncController
     var openSetup: () -> Void
     var openFirmware: () -> Void = {}
+    var openSettings: () -> Void = {}
     @State private var player = InlinePlayer()
 
     var body: some View {
         ScrollView {
-            if controller.accessLimited {
-                LimitedHomeView(controller: controller)
-                    .padding(HomeSurface.pagePadding)
-            } else {
-                VStack(alignment: .leading, spacing: HomeSurface.spacing) {
+            VStack(alignment: .leading, spacing: HomeSurface.spacing) {
+                HomeTitleRow(showsSettings: !controller.accessLimited,
+                             settingsDisabled: controller.addPhase != nil,
+                             openSettings: openSettings)
+                if controller.accessLimited {
+                    LimitedHomeView(controller: controller)
+                } else {
                     primaryContent
                     bannerSection
                     recordingsSection
                 }
-                .padding(HomeSurface.pagePadding)
             }
+            .padding(.horizontal, HomeSurface.pagePadding)
+            .padding(.top, 8)
+            .padding(.bottom, HomeSurface.pagePadding)
         }
         .background(HomeSurface.page.ignoresSafeArea())
         .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil && !controller.accessLimited) {
@@ -56,7 +61,8 @@ struct HomeView: View {
         case .released(let name):
             RecoveryTile(controller: controller, icon: .device,
                          title: "\(name) is released",
-                         line: HomeLogic.releasedLine) {
+                         line: HomeLogic.releasedLine,
+                         showsMetrics: true) {
                 if let serial = controller.selectedSerial {
                     Button("Reconnect") { controller.reconnectCard(serial) }.cardAction(prominent: true)
                 }
@@ -98,11 +104,12 @@ struct HomeView: View {
                 EmptyView()
             }
         case .cardMissing(let name):
-            RecoveryTile(controller: controller, icon: .symbol("exclamationmark.circle"),
+            RecoveryTile(controller: controller, icon: .symbol("antenna.radiowaves.left.and.right.slash"),
                          title: "\(name) isn't nearby",
-                         line: "Another device may be connected to it.") {
+                         line: "Another device may be connected to it.",
+                         showsMetrics: true) {
                 Button("Search Again") { controller.syncNow() }
-                    .cardAction(prominent: true)
+                    .cardAction()
                     .disabled(controller.running || controller.addPhase != nil)
             }
         }
@@ -116,18 +123,19 @@ struct HomeView: View {
         let footer = HomeLogic.listFooter(status, configured: configured, rowCount: rows.count, noteShown: note != nil)
         let freshness = HomeLogic.freshness(status, configured: configured)
         let checkedAt = controller.deviceCheckedAt
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             RecordingsHeader(rows: rows,
                              deviceCheckedAt: checkedAt,
                              refresh: configured ? { controller.refreshServerList() } : nil)
                 .padding(.horizontal, 4)
+                .padding(.top, 9)
             if note != nil || !rows.isEmpty || footer != .none {
                 RecordingsCard {
                     if let note = note {
                         ServerNoteRow(note: note) { controller.refreshServerList() }
-                            .padding(.horizontal, RecordingRowMetrics.horizontalPadding)
+                            .padding(.horizontal, RecordingRowMetrics.trailingPadding + 2)
                             .padding(.vertical, RecordingRowMetrics.verticalPadding)
-                        if !rows.isEmpty || footer != .none { RecordingSeparator(inset: RecordingRowMetrics.horizontalPadding) }
+                        if !rows.isEmpty || footer != .none { RecordingSeparator(inset: RecordingRowMetrics.trailingPadding + 2) }
                     }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { RecordingSeparator() }
@@ -143,13 +151,17 @@ struct HomeView: View {
                             }
                     }
                     if footer != .none {
-                        if !rows.isEmpty { RecordingSeparator(inset: RecordingRowMetrics.horizontalPadding) }
+                        if !rows.isEmpty { RecordingSeparator(inset: RecordingRowMetrics.trailingPadding + 2) }
                         ListFooterRow(footer: footer,
                                       retryFirst: { controller.refreshServerList() },
                                       retryMore: { controller.loadMoreServerRecordings(retry: true) })
-                            .padding(.horizontal, RecordingRowMetrics.horizontalPadding)
+                            .padding(.horizontal, RecordingRowMetrics.trailingPadding + 2)
                             .padding(.vertical, 14)
                     }
+                }
+                if !rows.isEmpty {
+                    LocationLegend()
+                        .padding(.horizontal, 6)
                 }
             }
         }
@@ -174,7 +186,9 @@ struct RecordingSeparator: View {
     var inset: Double = RecordingRowMetrics.separatorInset
 
     var body: some View {
-        Divider().padding(.leading, CGFloat(inset))
+        Divider()
+            .padding(.leading, CGFloat(inset))
+            .padding(.trailing, CGFloat(RecordingRowMetrics.trailingPadding))
     }
 }
 
@@ -268,13 +282,8 @@ struct RecordingsHeader: View {
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 60)) { context in
-            VStack(alignment: .leading, spacing: 6) {
-                titleBlock(now: context.date)
-                if !rows.isEmpty {
-                    LocationLegend()
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            titleBlock(now: context.date)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -314,12 +323,13 @@ struct LocationLegend: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(HomeLogic.legendAccessibility)
     }
 
     private var horizontal: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 15) {
             item(.device, "Device")
             item(.phone, "iPhone")
             item(.server, "Server")
@@ -335,8 +345,8 @@ struct LocationLegend: View {
     }
 
     private func item(_ kind: LocationKind, _ label: String) -> some View {
-        HStack(spacing: 5) {
-            LocationGlyph(kind: kind, legend: true)
+        HStack(spacing: 4) {
+            LocationGlyph(kind: kind)
             Text(label)
                 .font(.caption2)
                 .foregroundColor(.secondary)
@@ -351,23 +361,15 @@ enum LocationKind {
     case server
 }
 
+/// Small outlined location glyphs (the board's), ~12 pt and secondary, scaling gently with text.
 struct LocationGlyph: View {
     let kind: LocationKind
-    let legend: Bool
     @ScaledMetric(relativeTo: .caption) private var scale: CGFloat = 1
-
-    init(kind: LocationKind, legend: Bool = false) {
-        self.kind = kind
-        self.legend = legend
-    }
-
-    private var cell: CGSize {
-        return legend ? CGSize(width: 15, height: 17) : CGSize(width: 18, height: 20)
-    }
 
     var body: some View {
         glyph
-            .frame(width: cell.width * scale, height: cell.height * scale)
+            .frame(width: 15 * scale, height: 14 * scale)
+            .foregroundColor(.secondary)
             .accessibilityHidden(true)
     }
 
@@ -375,17 +377,12 @@ struct LocationGlyph: View {
     private var glyph: some View {
         switch kind {
         case .device:
-            let width: CGFloat = (legend ? 15 : 17) * scale
             ZStack {
-                Image(systemName: "rectangle.fill")
-                    .resizable()
-                    .frame(width: width, height: width * 12 / 17)
-                    .foregroundColor(.secondary)
+                RoundedRectangle(cornerRadius: 3 * scale, style: .continuous)
+                    .stroke(lineWidth: 1)
+                    .frame(width: 14 * scale, height: 10 * scale)
                 Image(systemName: "waveform")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: width * 9 / 17, height: width * 7 / 17)
-                    .foregroundColor(Color(uiColor: .secondarySystemGroupedBackground))
+                    .font(.system(size: 6 * scale, weight: .regular))
             }
         case .phone:
             symbol("iphone")
@@ -397,11 +394,11 @@ struct LocationGlyph: View {
     private func symbol(_ name: String) -> some View {
         Image(systemName: name)
             .symbolRenderingMode(.monochrome)
-            .font(.system(size: 15 * scale, weight: .regular))
+            .font(.system(size: 12 * scale, weight: .regular))
             .environment(\.symbolVariants, .none)
-            .foregroundColor(.secondary)
     }
 }
+
 /// The device card: identity, one status slot, the transfer integrated when there is one, the action, and the update
 /// notice. Everything is content-sized inside Home's single ScrollView. The transfer reads the small `TransferModel`
 /// here, so only this card (never the recording rows) re-renders as bytes arrive.
@@ -413,7 +410,7 @@ struct HeroView: View {
 
     var body: some View {
         HomeCard {
-            DeviceIdentityView(controller: controller)
+            DeviceIdentityView(info: DeviceIdentityInfo(controller: controller))
             if let t = model.value {
                 DownloadProgressView(transfer: t)
             } else if controller.running {
@@ -446,41 +443,14 @@ struct HeroView: View {
         }
     }
 
-    /// One clearly tappable notice attached to the card, below the action. An optional update never displaces an
-    /// active transfer; a required one says why sync is unavailable. Only for a real device, never while locked.
+    /// Attached to the card below the action. An optional update never displaces an active transfer; a required one says
+    /// why sync is unavailable. Only for a real device, never while locked.
     @ViewBuilder
     private var updateNotice: some View {
         if controller.selectedCard != nil, !controller.selectedReleased, !controller.accessLimited,
            let notice = FirmwarePolicy.notice(controller.firmwareStatus),
            HomeUpdateNotice.visible(required: notice.required, transferActive: controller.running) {
-            Button(action: openFirmware) {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: notice.required ? "exclamationmark.circle" : "arrow.down.circle")
-                        .foregroundColor(notice.required ? .orange : .accentColor)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(notice.text)
-                            .foregroundColor(notice.required ? .orange : .accentColor)
-                        if notice.required {
-                            Text(Copy.Home.updateRequiredWhy)
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.secondary)
-                        .accessibilityHidden(true)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(uiColor: .tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(Copy.Home.updateOpens)
+            UpdateNoticeRow(notice: notice, open: openFirmware)
         }
     }
 
@@ -520,13 +490,12 @@ struct HeroView: View {
             stuckRows
         case .heartbeatDeclined:
             CardStatusLine(icon: .symbol("exclamationmark.circle", .secondary), text: Copy.Detection.heartbeatDeclined)
-                .font(.subheadline)
                 .foregroundColor(.secondary)
         case .linkProblem(let problem):
             CardStatusLine(icon: .symbol("exclamationmark.circle", .secondary), text: problem)
                 .foregroundColor(.secondary)
             Button(Copy.Link.retry) { controller.retryDeviceCheck() }
-                .buttonStyle(.bordered)
+                .cardAction()
         case .headline:
             EmptyView()
         }
@@ -534,13 +503,14 @@ struct HeroView: View {
     }
 
     private var headlineBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(headline.text)
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             if controller.stopState != .stopped, let date = controller.lastSync {
                 TimelineView(.periodic(from: Date(), by: 60)) { context in
                     Text(lastSyncText(date, now: context.date))
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
@@ -560,16 +530,16 @@ struct HeroView: View {
             CardStatusLine(icon: .spinner, text: Copy.Restart.restarting)
                 .foregroundColor(.secondary)
         case .failed(let message):
-            Text(message).font(.subheadline).foregroundColor(.secondary)
+            Text(message).font(.footnote).foregroundColor(.secondary)
             Button(Copy.Link.retry) { controller.dismissRestartFailure(); controller.retryDeviceCheck() }
-                .buttonStyle(.bordered)
+                .cardAction()
         case .idle:
             if controller.stuckAdvice == .restartButton {
                 Button(Copy.Restart.button) { confirmRestart = true }
-                    .buttonStyle(.bordered)
+                    .cardAction()
                     .disabled(!controller.restartAllowedNow)
             } else {
-                Text(Copy.Restart.holdButton).font(.subheadline).foregroundColor(.secondary)
+                Text(Copy.Restart.holdButton).font(.footnote).foregroundColor(.secondary)
             }
         }
     }
@@ -581,7 +551,7 @@ struct HeroView: View {
                 Text(HomeLogic.autoPausedDetail)
             }
         }
-        .font(.subheadline)
+        .font(.footnote)
         .foregroundColor(.secondary)
     }
 
@@ -591,42 +561,39 @@ struct HeroView: View {
     }
 }
 
-/// The transfer inside the device card. Plain stacks that wrap with the text, no `ViewThatFits`, no fixed heights: the
-/// card grows with its content at any text size.
+/// The transfer inside the device card, laid out as the board: "↓ Downloading from device", then the file and its
+/// percentage on one row, the bar, and the file count with speed and time left split left/right (stacked when they do
+/// not fit). Plain stacks, no fixed heights: the card grows with its content at any text size.
 struct DownloadProgressView: View {
     var transfer: TransferProgress
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var percentText: String {
         return "\(Fmt.percent(transfer.fraction))%"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(Copy.Home.downloading)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                Text(percentText)
-                    .monospacedDigit()
-                    .foregroundColor(.secondary)
-                    .fixedSize()
+        VStack(alignment: .leading, spacing: 16) {
+            CardStatusLine(icon: .symbol("arrow.down", .primary), text: Copy.Home.downloading)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Text(percentText)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                .font(.subheadline)
+                .accessibilityHidden(true)
+                ProgressView(value: transfer.fraction)
+                    .accessibilityLabel(Copy.Home.downloading)
+                    .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
+                    .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
+                detail
+                    .accessibilityHidden(true)
             }
-            .accessibilityHidden(true)
-            Text(title)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityHidden(true)
-            ProgressView(value: transfer.fraction)
-                .accessibilityLabel(Copy.Home.downloading)
-                .accessibilityValue("\(Fmt.percent(transfer.fraction)) percent")
-                .accessibilityHint("Recording \(transfer.fileIndex) of \(transfer.fileCount), \(transfer.fileName)")
-            Text(detailLine)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .monospacedDigit()
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityHidden(true)
         }
     }
 
@@ -635,18 +602,44 @@ struct DownloadProgressView: View {
         return transfer.fileName
     }
 
-    /// One wrapping line: file count, then speed and time left when known.
-    private var detailLine: String {
-        var parts = ["Recording \(transfer.fileIndex) of \(transfer.fileCount)"]
+    private var countText: String { return "Recording \(transfer.fileIndex) of \(transfer.fileCount)" }
+
+    /// Speed and time left, or the measuring note.
+    private var rateText: String {
         let speed = Fmt.speed(transfer.bytesPerSecond)
         let eta = Fmt.eta(transfer.etaSeconds)
-        if speed == nil && eta == nil {
-            parts.append(Copy.Home.measuring)
+        if speed == nil && eta == nil { return Copy.Home.measuring }
+        return [speed, eta].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if typeSize.isAccessibilitySize {
+            stackedDetail
         } else {
-            if let speed = speed { parts.append(speed) }
-            if let eta = eta { parts.append(eta) }
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(countText)
+                    Spacer(minLength: 8)
+                    Text(rateText)
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .monospacedDigit()
+                stackedDetail
+            }
         }
-        return parts.joined(separator: " · ")
+    }
+
+    private var stackedDetail: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(countText)
+            Text(rateText)
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -679,17 +672,17 @@ struct RecordingRowView: View {
     private var playbackActive: Bool { return phase == .playing || phase == .paused }
 
     var body: some View {
-        HStack(alignment: .top, spacing: CGFloat(RecordingRowMetrics.laneGap)) {
+        HStack(alignment: .center, spacing: CGFloat(RecordingRowMetrics.laneGap)) {
             leadingIcon
             VStack(alignment: .leading, spacing: 6) {
                 content
-                    .frame(minHeight: CGFloat(RecordingRowMetrics.leadingLane) - 6, alignment: .center)
                 if playbackActive { progressLine }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, CGFloat(RecordingRowMetrics.horizontalPadding))
-        .padding(.vertical, CGFloat(RecordingRowMetrics.verticalPadding) - 3)
+        .padding(.leading, CGFloat(RecordingRowMetrics.leadingPadding))
+        .padding(.trailing, CGFloat(RecordingRowMetrics.trailingPadding))
+        .padding(.vertical, CGFloat(RecordingRowMetrics.verticalPadding))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(HomeLogic.recordingAccessibility(row: row,
                                                               playback: phase,
@@ -713,9 +706,9 @@ struct RecordingRowView: View {
     }
 
     private var inline: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     titleText
                     metaLine
                 }
@@ -728,7 +721,7 @@ struct RecordingRowView: View {
     }
 
     private var stacked: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             titleText
             metaLine
             if hasLocations {
@@ -743,7 +736,7 @@ struct RecordingRowView: View {
 
     private var titleText: some View {
         Text(title)
-            .font(.body.weight(.medium))
+            .font(.subheadline.weight(.medium))
             .foregroundColor(.primary)
     }
 
@@ -756,7 +749,7 @@ struct RecordingRowView: View {
                 TransferSuffix(transfer: row.transfer, name: row.name, model: progress)
                     .padding(.leading, row.transfer.isActive ? 7 : 0)
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(metaText)
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -775,7 +768,8 @@ struct RecordingRowView: View {
         }
     }
 
-    /// The leading lane: a full 44 pt hit area for the real Button, or the plain glyph of the same width.
+    /// The leading lane: the play control with a full 44 pt hit area. A recording that cannot be played keeps the empty
+    /// lane (no glyph), so the text and the separators still line up.
     @ViewBuilder
     private var leadingIcon: some View {
         let lane = CGFloat(RecordingRowMetrics.leadingLane)
@@ -788,9 +782,8 @@ struct RecordingRowView: View {
             .buttonStyle(.borderless)
             .accessibilityHidden(true)
         } else {
-            Image(systemName: "waveform")
+            Color.clear
                 .frame(width: lane, height: lane)
-                .foregroundColor(.secondary)
                 .accessibilityHidden(true)
         }
     }
@@ -799,13 +792,13 @@ struct RecordingRowView: View {
     private var playGlyph: some View {
         switch phase {
         case .idle, .paused:
-            Image(systemName: "play.fill")
+            Image(systemName: "play.fill").font(.system(size: 16))
         case .playing:
-            Image(systemName: "pause.fill")
+            Image(systemName: "pause.fill").font(.system(size: 16))
         case .loading:
             ProgressView()
         case .failed:
-            Image(systemName: "arrow.clockwise").foregroundColor(.red)
+            Image(systemName: "arrow.clockwise").font(.system(size: 16)).foregroundColor(.red)
         }
     }
 
@@ -838,7 +831,7 @@ struct LocationsGroup: View {
     var row: UnifiedRow
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             if row.onDevice { LocationGlyph(kind: .device) }
             if row.onPhone { LocationGlyph(kind: .phone) }
             if row.onServer { LocationGlyph(kind: .server) }
@@ -877,7 +870,7 @@ struct TransferSuffix: View {
 
     private func arrow(_ name: String) -> some View {
         Image(systemName: name)
-            .font(.callout)
+            .font(.caption)
             .foregroundColor(.accentColor)
     }
 }

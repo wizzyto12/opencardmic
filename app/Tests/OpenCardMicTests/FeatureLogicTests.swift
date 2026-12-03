@@ -2338,6 +2338,24 @@ final class CardColorTests: XCTestCase {
         XCTAssertEqual(CardColorParser.parse(blob("SZDJiangRP300000A0000001YARP301163A39\r\n")), .silver, "ACC4")
     }
 
+    func testTheLoggedB20EAdvertisementIsBlackAndKeysBySerial() throws {
+        let hex = "53 5a 44 4a 69 61 6e 67 52 50 33 30 31 30 31 30 42 30 30 32 36 32 31 39 59 41 52 50 33 30 31 31 36 32 41 33 39 0d 0a"
+        let bytes = hex.split(separator: " ").map { UInt8($0, radix: 16)! }
+        XCTAssertEqual(CardColorParser.parse(bytes), .black)
+        let adv = try XCTUnwrap(CardProtocol.decodeManufacturer(bytes))
+        XCTAssertTrue(adv.known)
+        let serial = try XCTUnwrap(CardMatcher.normalizeSerial(adv.serial))
+        XCTAssertEqual(serial, "RP301010B0026219")
+        var store = CardColorStore()
+        store.detect(serial: serial, color: .black)
+        XCTAssertEqual(store.effective("RP301010B0026219"), .black)
+    }
+
+    func testAutomaticColorLabel() {
+        XCTAssertEqual(CardColorLabel.automatic(detected: nil), "Automatic (not detected yet)")
+        XCTAssertEqual(CardColorLabel.automatic(detected: .black), "Automatic (Black)")
+    }
+
     func testOrangeAndUnknownDigits() {
         XCTAssertEqual(CardColorParser.parse(blob("SZDJiangRP300000A0000003YARP301161A39\r\n")), .orange)
         for digit in ["0", "4", "9", "A", " "] {

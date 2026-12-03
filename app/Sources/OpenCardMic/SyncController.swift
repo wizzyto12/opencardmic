@@ -274,6 +274,9 @@ final class SyncController: ObservableObject {
             self?.handleBluetoothState(state)
         })
         s.onHeartbeatDeclined = { [weak self] declined in self?.heartbeatDeclined = declined }
+        // Every scan that sees the card learns its color, including the add-device scan (which never goes through
+        // configureDeviceFeatures) and a first pairing.
+        s.onColorSeen = { [weak self] serial, color in self?.cardColorSeen(serial: serial, color: color) }
         s.onLivePacket = { [weak self] bytes in self?.liveStreamer.feed(bytes) }
         s.onRecordStateFrame = { [weak self] report in
             // The card's file name travels in the state push; the stream is linked to it before it ends.

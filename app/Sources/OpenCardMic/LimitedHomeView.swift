@@ -46,6 +46,6 @@ struct LimitedHomeView: View {
     }
 
     private var identity: some View {
-        DeviceIdentityView(controller: controller, metrics: true, showsStorage: false)
+        DeviceIdentityView(info: DeviceIdentityInfo(controller: controller), showsMetrics: true, showsStorage: false)
     }
 }

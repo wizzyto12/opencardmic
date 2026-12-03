@@ -30,12 +30,15 @@ enum HomeUpdateNotice {
     }
 }
 
-/// Shared geometry of the recording rows, so every row and separator lines up: a leading lane for the play control
-/// (a full 44 pt hit area), the row text starting after it, and the separator starting under the text.
+/// Shared geometry of the recording rows (the board's): a 44 pt lane for the play control, the text after an 8 pt gap, and
+/// the separator starting under the text and ending at the trailing padding, the same for every row.
 enum RecordingRowMetrics {
-    static let horizontalPadding: Double = 16
+    static let leadingPadding: Double = 8
+    static let trailingPadding: Double = 14
     static let leadingLane: Double = 44
     static let laneGap: Double = 8
-    static let verticalPadding: Double = 10
-    static var separatorInset: Double { return horizontalPadding + leadingLane + laneGap }
+    static let verticalPadding: Double = 12
+    static var separatorInset: Double { return leadingPadding + leadingLane + laneGap }
+    /// Row height with the usual two text lines (44 lane + padding): ~68 pt.
+    static var minimumHeight: Double { return leadingLane + 2 * verticalPadding }
 }

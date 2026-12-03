@@ -63,3 +63,12 @@ struct CardColorStore: Codable, Equatable {
         chosen.removeValue(forKey: serial)
     }
 }
+
+enum CardColorLabel {
+    /// The "Automatic" choice in Device Info says what was detected, or that nothing was yet (a connected device does not
+    /// advertise, so the color is read the next time a scan sees it).
+    static func automatic(detected: CardColor?) -> String {
+        guard let detected = detected else { return "Automatic (not detected yet)" }
+        return "Automatic (\(detected.title))"
+    }
+}

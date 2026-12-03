@@ -15,16 +15,18 @@ struct RecoveryTile<Actions: View>: View {
     var title: String
     var line: String?
     var showsIdentity: Bool = true
+    /// Battery and storage under the name (cached values, as on the board); name and art only when false.
+    var showsMetrics: Bool = false
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
         HomeCard {
             if showsIdentity, controller.selectedCard != nil {
-                DeviceIdentityView(controller: controller, metrics: false)
+                DeviceIdentityView(info: DeviceIdentityInfo(controller: controller), showsMetrics: showsMetrics)
                 CardStatusLine(icon: statusIcon, text: title, detail: line)
             } else {
                 HStack(alignment: .center, spacing: 14) {
-                    if case .device = icon { CardArt(color: nil, height: 64) }
+                    if case .device = icon { CardArt(color: nil, height: 80, tilted: true) }
                     CardStatusLine(icon: otherIcon, text: title, detail: line)
                 }
             }
@@ -81,7 +83,7 @@ struct AddingTile: View {
     }
 
     private var searchAgainButton: some View {
-        Button("Search Again") { controller.startAddCard() }.cardAction(prominent: true)
+        Button("Search Again") { controller.startAddCard() }.cardAction()
     }
 
     private var cancelButton: some View {
