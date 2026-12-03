@@ -972,7 +972,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -1402,5 +1402,135 @@ final class WakeWindowTests: XCTestCase {
         w.tick(at: t.addingTimeInterval(1), remaining: 9)
         XCTAssertFalse(w.isOver(at: t.addingTimeInterval(4)))
         XCTAssertTrue(w.isOver(at: t.addingTimeInterval(5)))
+    }
+}
+
+final class DeviceRestartTests: XCTestCase {
+    private let v24 = FirmwareVersion(major: 99, minor: 29, patch: 24)
+
+    // MARK: frame and allowlist
+
+    func testRestartFrameIsExactlyAF5242AndOnlyInTheFirmwareScope() {
+        XCTAssertEqual(DeviceRestart.frame, [0xAF, 0x52, 0x42])
+        XCTAssertNoThrow(try CardProtocol.validate([0xAF, 0x52, 0x42], scope: .firmware))
+        for bad in [[0xAF], [0xAF, 0x52], [0xAF, 0x42, 0x52], [0xAF, 0x52, 0x42, 0x00], [0xAF, 0x00, 0x00], [0xAF, 0x52, 0x43]] as [[UInt8]] {
+            XCTAssertThrowsError(try CardProtocol.validate(bad, scope: .firmware), CardProtocol.hex(bad))
+        }
+        for scope in [CommandScope.read, .recording, .cleanup, .lock] {
+            XCTAssertThrowsError(try CardProtocol.validate([0xAF, 0x52, 0x42], scope: scope), "never from an ordinary scope")
+        }
+        XCTAssertTrue(DeviceRestart.confirmed(reply: [0x01]))
+        XCTAssertFalse(DeviceRestart.confirmed(reply: [0x00]))
+        XCTAssertFalse(DeviceRestart.confirmed(reply: nil))
+        XCTAssertTrue(DeviceRestart.prefersWithoutResponse(0xAF), "the card resets before the ATT write response")
+        XCTAssertFalse(DeviceRestart.prefersWithoutResponse(0xE6))
+    }
+
+    func testRecordModeQueryAllowlistAndParsing() {
+        for scope in [CommandScope.read, .recording, .firmware] {
+            XCTAssertNoThrow(try CardProtocol.validate([0x0E], scope: scope))
+            XCTAssertThrowsError(try CardProtocol.validate([0x0E, 0x01], scope: scope))
+        }
+        XCTAssertEqual(RecordModeRecovery.parse(reply: [0x10]), 0x10)
+        XCTAssertNil(RecordModeRecovery.parse(reply: nil))
+        XCTAssertNil(RecordModeRecovery.parse(reply: []))
+    }
+
+    // MARK: gating by version
+
+    func testRestartIsOfferedOnlyOnLockCapableFirmware99_29_24OrNewer() {
+        XCTAssertTrue(DeviceRestart.supported(knowledge: .lockCapable, version: v24))
+        XCTAssertTrue(DeviceRestart.supported(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 30, patch: 0)))
+        XCTAssertFalse(DeviceRestart.supported(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 23)), "no AF on older firmware")
+        XCTAssertFalse(DeviceRestart.supported(knowledge: .lockCapable, version: nil), "unknown version counts as too old")
+        XCTAssertFalse(DeviceRestart.supported(knowledge: .stock, version: v24))
+        XCTAssertEqual(StuckAdvice.advice(knowledge: .lockCapable, version: v24), .restartButton)
+        XCTAssertEqual(StuckAdvice.advice(knowledge: .lockCapable, version: FirmwareVersion(major: 99, minor: 29, patch: 20)), .holdTheButton)
+        XCTAssertEqual(Copy.Restart.holdButton, "Restart it by holding its button for 10 seconds.")
+        XCTAssertEqual(Copy.Restart.stuckTitle, "Your device isn't responding")
+    }
+
+    // MARK: stuck detection
+
+    func testStuckNeedsA3WithoutE1AndWithoutStatus() {
+        XCTAssertTrue(StuckDetector.isStuck(a3Answered: true, batteryAnswered: false, statusAnswered: false, locked: false))
+        XCTAssertTrue(StuckDetector.isStuck(a3Answered: true, batteryAnswered: false, statusAnswered: false, locked: true), "a locked card drops 24 anyway; E1 is allowed")
+        XCTAssertFalse(StuckDetector.isStuck(a3Answered: true, batteryAnswered: false, statusAnswered: true, locked: false), "24 answers: a link problem")
+        XCTAssertFalse(StuckDetector.isStuck(a3Answered: true, batteryAnswered: true, statusAnswered: false, locked: false), "E1 answers")
+        XCTAssertFalse(StuckDetector.isStuck(a3Answered: false, batteryAnswered: false, statusAnswered: false, locked: false), "nothing answers: not 'stuck'")
+        XCTAssertTrue(StuckRetry.shouldRetry(elapsed: 5))
+        XCTAssertFalse(StuckRetry.shouldRetry(elapsed: 20), "then the prompt shows")
+        XCTAssertTrue(LinkRetry.shouldRetry(error: DeviceStuck(), elapsed: 5))
+        XCTAssertFalse(LinkRetry.shouldRetry(error: DeviceStuck(), elapsed: 25))
+    }
+
+    // MARK: restart sequence
+
+    private final class Script {
+        var events: [String] = []
+        var states: [RecordState?]
+        var signal: DeviceRestarter.Signal
+        init(states: [RecordState?], signal: DeviceRestarter.Signal) { self.states = states; self.signal = signal }
+        func restarter() -> DeviceRestarter {
+            return DeviceRestarter(
+                recordState: { [self] in
+                    events.append("state")
+                    return states.isEmpty ? nil : states.removeFirst()
+                },
+                stopRecording: { [self] in events.append("02 00") },
+                sendRestart: { [self] in events.append("AF"); return signal },
+                sleep: { [self] in events.append("wait \($0)") })
+        }
+    }
+
+    func testAnIdleCardIsRestartedAtOnceAndAReplyOrALinkDropIsSuccess() async {
+        let idle = Script(states: [.idle], signal: .reply([0x01]))
+        let r1 = await idle.restarter().run()
+        XCTAssertEqual(r1, .restarted)
+        XCTAssertEqual(idle.events, ["state", "AF"])
+        let dropped = Script(states: [.idle], signal: .linkDropped)
+        let r2 = await dropped.restarter().run()
+        XCTAssertEqual(r2, .restarted, "a link drop within 2 s is success, never an error")
+        let silent = Script(states: [.idle], signal: .nothing)
+        let r3 = await silent.restarter().run()
+        XCTAssertEqual(r3, .notConfirmed)
+        let refused = Script(states: [.idle], signal: .reply([0x00]))
+        let r4 = await refused.restarter().run()
+        XCTAssertEqual(r4, .notConfirmed)
+        XCTAssertEqual(DeviceRestart.successWindow, 2)
+    }
+
+    func testARunningRecordingIsStoppedFirstAndWaitedForUpTo3Seconds() async {
+        let s = Script(states: [.recording, .recording, .idle], signal: .linkDropped)
+        let r = await s.restarter().run()
+        XCTAssertEqual(r, .restarted)
+        XCTAssertEqual(s.events, ["state", "02 00", "wait 0.5", "state", "wait 0.5", "state", "AF"], "02 00 before AF, AF after state 00")
+        let stuck = Script(states: [.recording], signal: .linkDropped)   // later reads get no answer
+        let r2 = await stuck.restarter().run()
+        XCTAssertEqual(r2, .restarted, "a card that stops answering is restarted anyway")
+        XCTAssertEqual(stuck.events.filter { $0 == "02 00" }.count, 1)
+        XCTAssertEqual(stuck.events.filter { $0.hasPrefix("wait") }.count, 6, "gives up after 3 s")
+        XCTAssertEqual(stuck.events.last, "AF")
+        let paused = Script(states: [.paused, .idle], signal: .reply([1]))
+        _ = await paused.restarter().run()
+        XCTAssertTrue(paused.events.contains("02 00"))
+        let silentCard = Script(states: [], signal: .reply([1]))
+        _ = await silentCard.restarter().run()
+        XCTAssertEqual(silentCard.events, ["state", "AF"], "no answer at all: nothing to stop first")
+    }
+
+    func testReconnectBudgetKeepsTheNinetySeconds() {
+        XCTAssertEqual(DeviceRestart.reconnectBudget, 90)
+    }
+
+    // MARK: 0E record mode recovery
+
+    func testAStreamModeCardIsPutBackToLocal() {
+        XCTAssertTrue(RecordModeRecovery.needsReset(mode: 0x10), "mode 10 leaves no files: back to 0D 01")
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x01))
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: nil), "no answer: nothing is sent")
+        XCTAssertTrue(RecordModeRecovery.needsReset(mode: 0x11, liveAvailable: false), "realtime left over while live audio is off")
+        XCTAssertFalse(RecordModeRecovery.needsReset(mode: 0x11, liveAvailable: true))
+        XCTAssertNoThrow(try CardProtocol.validate(RecordModeFrame.frame(stream: false), scope: .read), "0D 01 is on the allowlist")
     }
 }

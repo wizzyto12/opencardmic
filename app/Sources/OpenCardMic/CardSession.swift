@@ -61,6 +61,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// Live audio: whether the user wants it, and whether this connection put the card into stream mode (it is RAM-only on
     /// the card and resets to local on every disconnect).
     var liveWanted = false
+    /// A restart of a stuck card needs the link open after the unlock even though 24 stays silent.
+    var tolerateStuck = false
     private(set) var streamModeSet = false
     var onLivePacket: (@MainActor ([UInt8]) -> Void)?
     var onRecordStateFrame: (@MainActor (RecordStateReport) -> Void)?
@@ -90,7 +92,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, DeviceRestart.opRestart, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -478,6 +480,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             case .needsPairing: throw CardLockFailure(status: .needsPairing)
             case .pairRejected: throw CardLockFailure(status: .pairRejected)
             case .pairTimedOut: throw CardLockFailure(status: .pairTimedOut)
+            case .unresponsive:
+                if tolerateStuck { return }
+                throw DeviceStuck()
             default: throw DeviceUnreachable()
             }
         case .noStatusReply:
@@ -515,7 +520,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         case .pairTimedOut:
             log("Pairing window didn't open in time")
             onLockStatus?(targetSerial, .pairTimedOut)
-        case .noResponse:
+        case .noResponse, .unresponsive:
             break
         }
         return outcome
@@ -556,6 +561,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             throw SyncFailure("No connection for writing")
         }
         let wantNoResponse = frame[0] == CardProtocol.opBind || frame[0] == CardProtocol.opRtc
+            || DeviceRestart.prefersWithoutResponse(frame[0])
         let canResp = ch.properties.contains(.write)
         let canNoResp = ch.properties.contains(.writeWithoutResponse)
         var order: [CBCharacteristicWriteType] = []
@@ -634,11 +640,74 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let version = info?.version
         let sequence = PostUnlockSequence(steps: [
             { [self] in await applyHaptics(version: version.flatMap { FirmwareVersion($0) }) },
+            { [self] in await recoverRecordMode() },
             { [self] in await applyRecordMode(recording: false) },
             { [self] in await applyHeartbeat(firmware: version) },
             { [self] in await verifyClock() }
         ])
         await sequence.run(isOpen: isOpen)
+    }
+
+    /// 0E after every connect and unlock: a card left in stream mode (10) writes no files, so it is put back to local.
+    /// Lock-capable cards only (our firmware); a failure is logged and ignored.
+    func recoverRecordMode() async {
+        guard isOpen, lockKnowledge == .lockCapable else { return }
+        do {
+            let got = try await ReplyRetry.firstReply(waits: [1.5, 1.5]) { [self] w in
+                drain(RecordModeRecovery.opQuery)
+                try await send([RecordModeRecovery.opQuery])
+                return try await wait(RecordModeRecovery.opQuery, timeout: w)
+            }
+            guard let mode = RecordModeRecovery.parse(reply: got.reply) else { return }
+            log("Record mode 0x\(String(format: "%02X", Int(mode)))")
+            if RecordModeRecovery.needsReset(mode: mode) {
+                log("Card is in record mode 0x\(String(format: "%02X", Int(mode))): setting local mode (0D 01)")
+                drain(CardProtocol.opRecordMode)
+                try await send(RecordModeFrame.frame(stream: false))
+                let reply = try await wait(CardProtocol.opRecordMode, timeout: 3)
+                log("0D 01 \(RecordModeFrame.confirmed(reply: reply, stream: false) ? "confirmed" : "not confirmed")")
+            }
+        } catch {
+            if !isCancellationError(error) { log("Record mode check failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// One short look at the record state (a single 24, 1.5 s); nil when the card doesn't answer.
+    func quickRecordState() async -> RecordState? {
+        do {
+            drain(CardProtocol.opDeviceInfo)
+            try await send(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo))
+            if let payload = try await wait(CardProtocol.opDeviceInfo, timeout: 1.5), let info = CardProtocol.parseDeviceInfo(payload) {
+                return RecordState(code: info.recState)
+            }
+        } catch {}
+        return lastRecordState?.state
+    }
+
+    /// Restarts an unlocked card with `AF 52 42`. A running recording is stopped first (02 00, up to 3 s); the command is
+    /// sent without response when the characteristic allows it, and `af 01` or a link drop within 2 s is success.
+    func restartDevice() async -> Bool {
+        let restarter = DeviceRestarter(
+            recordState: { [self] in await quickRecordState() },
+            stopRecording: { [self] in _ = try? await stopRecording() },
+            sendRestart: { [self] in
+                drain(DeviceRestart.opRestart)
+                do {
+                    try await send(DeviceRestart.frame, scope: .firmware)
+                } catch {
+                    // The card resets before it answers the write: a dropped link is the expected outcome.
+                    if disconnected { return .linkDropped }
+                    if isCancellationError(error) { return .nothing }
+                    log("Restart write failed: \(error.localizedDescription)")
+                    return .nothing
+                }
+                if disconnected { return .linkDropped }
+                if let r = try? await wait(DeviceRestart.opRestart, timeout: DeviceRestart.successWindow) { return .reply(r) }
+                return disconnected ? .linkDropped : .nothing
+            })
+        let result = await restarter.run()
+        log("Restart: \(result == .restarted ? "the device is restarting" : "not confirmed")")
+        return result == .restarted
     }
 
     /// 0D after the unlock: stream mode when the user wants live audio, local mode only when this connection had set stream

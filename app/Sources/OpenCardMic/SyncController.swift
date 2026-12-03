@@ -115,6 +115,10 @@ final class SyncController: ObservableObject {
     var lastWakeHandled = Date.distantPast
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
     @Published var linkProblem: String?
+    /// A3 answers but the vendor commands don't: the card needs a restart.
+    @Published var deviceStuck = false
+    @Published var restartPhase: RestartPhase = .idle
+    var restartTask: Task<Void, Never>?
     var probeTask: Task<Void, Never>?
     /// The pairing sheet, its content and what it was opened for.
     @Published var pairingPresented = false

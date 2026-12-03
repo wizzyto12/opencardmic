@@ -85,6 +85,17 @@ enum Copy {
         static let footer = "The device vibrates when recording starts or stops from the app."
     }
 
+    enum Restart {
+        static let stuckTitle = "Your device isn't responding"
+        static let button = "Restart device"
+        static let holdButton = "Restart it by holding its button for 10 seconds."
+        static let confirmTitle = "Restart your device?"
+        static let confirmMessage = "A recording in progress may be lost. The device reconnects by itself in a moment."
+        static let restarting = "Restarting…"
+        static let failed = "The device didn't restart. Hold its button for 10 seconds."
+        static let rowFooter = "Restarts the device if it stops responding."
+    }
+
     enum Link {
         static let checking = "Checking device…"
         static let connecting = "Connecting…"

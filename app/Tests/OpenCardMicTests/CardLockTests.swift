@@ -834,3 +834,46 @@ final class LostReplyTests: XCTestCase {
         XCTAssertEqual(calls, 3)
     }
 }
+
+final class StuckUnlockTests: XCTestCase {
+    /// A3 answers, E1 and 24 do not.
+    private final class StuckCard: CardLockTransport {
+        var sent: [UInt8] = []
+        var locked: Bool
+        init(locked: Bool) { self.locked = locked }
+        func exchange(_ frame: [UInt8], reply: UInt8, timeout: Double) async throws -> [UInt8]? {
+            sent.append(frame[0])
+            return frame[0] == 0xA3 ? [2, locked ? 1 : 0] + [UInt8](repeating: 0, count: 17) : nil
+        }
+    }
+
+    func testA3AnsweredButE1And24SilentIsUnresponsiveNotNoResponse() async throws {
+        let card = StuckCard(locked: false)
+        var u = CardUnlocker(transport: card, store: MemoryKeyStore())
+        u.knowledge = .lockCapable
+        u.pollInterval = 0; u.sleep = { _ in }
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .unresponsive)
+        XCTAssertTrue(card.sent.contains(0x24), "24 is tried before the card is called stuck")
+        XCTAssertFalse(card.sent.contains(0xAF), "never a restart on its own")
+    }
+
+    func testALockedCardNeedsNoStatusReadToBeStuck() async throws {
+        let card = StuckCard(locked: true)
+        var u = CardUnlocker(transport: card, store: MemoryKeyStore())
+        u.knowledge = .lockCapable
+        u.pollInterval = 0; u.sleep = { _ in }
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .unresponsive)
+        XCTAssertFalse(card.sent.contains(0x24), "a locked card drops 24 anyway")
+    }
+
+    func testSilenceFromEverythingIsStillNoResponse() async throws {
+        let card = FakeCard(); card.noA3 = true
+        var u = CardUnlocker(transport: card, store: MemoryKeyStore())
+        u.knowledge = .lockCapable
+        u.pollInterval = 0; u.sleep = { _ in }
+        let r = try await u.unlock()
+        XCTAssertEqual(r, .noResponse, "A3 silent: a link problem, not a stuck card")
+    }
+}

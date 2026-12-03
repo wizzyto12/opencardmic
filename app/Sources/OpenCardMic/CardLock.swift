@@ -195,6 +195,8 @@ enum UnlockOutcome: Equatable {
     case pairTimedOut
     /// The card stopped answering: a link problem, not a lock problem.
     case noResponse
+    /// A3 answers but E1 (and, when unlocked, 24) do not: the card's firmware is stuck.
+    case unresponsive
 }
 
 /// Newer firmware sends each reply as one notification and drops it when its buffer pool is momentarily empty (no retry
@@ -261,9 +263,15 @@ struct DeviceUnreachable: Error, LocalizedError {
     var errorDescription: String? { return DeviceUnreachable.message }
 }
 
+/// The device answers A3 but not its vendor commands: it needs a restart.
+struct DeviceStuck: Error, LocalizedError {
+    var errorDescription: String? { return Copy.Restart.stuckTitle }
+}
+
 enum LinkRetry {
     /// Silence (not a lock, not a refusal) is retried by reconnecting until the budget is used up.
     static func shouldRetry(error: Error, elapsed: TimeInterval, budget: TimeInterval = LinkTimeouts.silentRetryBudget) -> Bool {
+        if error is DeviceStuck { return StuckRetry.shouldRetry(elapsed: elapsed) }
         return error is DeviceUnreachable && elapsed < budget
     }
 }
@@ -326,6 +334,17 @@ struct CardUnlocker {
         onKnowledge(.lockCapable)
         // E1 is on the allowed list while locked (s6a), so it works as the liveness check either way.
         guard try await transport.exchangeRetrying([CardProtocol.opBattery], reply: CardProtocol.opBattery, total: replyTimeout).reply != nil else {
+            // E1 is allowed while locked and A3 just answered: if 24 is silent too (or the card is locked and drops it
+            // anyway) the firmware is stuck, not the link.
+            var statusAnswered = false
+            if !d.locked {
+                statusAnswered = try await transport.exchangeRetrying(CardProtocol.encodeSimple(CardProtocol.opDeviceInfo),
+                                                                      reply: CardProtocol.opDeviceInfo, total: replyTimeout).reply != nil
+            }
+            if StuckDetector.isStuck(a3Answered: true, batteryAnswered: false, statusAnswered: statusAnswered, locked: d.locked) {
+                log("A3 answers but E1 and 24 do not: the device is stuck")
+                return .unresponsive
+            }
             return .noResponse
         }
         if !d.locked { return .unlocked(.notLocked) }

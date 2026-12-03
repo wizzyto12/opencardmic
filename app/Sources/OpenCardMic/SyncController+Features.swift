@@ -144,6 +144,94 @@ extension SyncController {
         defaults.set(value, forKey: "diag.extendWake")
     }
 
+    // MARK: restart a stuck device
+
+    /// The selected card can be restarted from the app (firmware 99.29.24 or newer, lock-capable).
+    var restartSupported: Bool {
+        guard let serial = selectedSerial else { return false }
+        return DeviceRestart.supported(knowledge: lockKnowledge(serial), version: cardMeta[serial]?.firmware.flatMap { FirmwareVersion($0) })
+    }
+
+    var stuckAdvice: StuckAdvice {
+        guard let serial = selectedSerial else { return .holdTheButton }
+        return StuckAdvice.advice(knowledge: lockKnowledge(serial), version: cardMeta[serial]?.firmware.flatMap { FirmwareVersion($0) })
+    }
+
+    var restartAllowedNow: Bool {
+        return restartSupported && restartTask == nil && !firmwareBusy && !pairBusy && !cardLock.isLocked && addTask == nil
+            && !selectedReleased && selectedCard != nil
+    }
+
+    /// Only ever started by the user's tap on the confirmation. Restarts, then reconnects, unlocks and reads 24 again.
+    func confirmRestart() {
+        guard restartAllowedNow, let card = selectedCard else { return }
+        restartPhase = .restarting
+        restartTask = Task { [weak self] in
+            guard let self = self else { return }
+            await self.runRestart(card)
+            self.restartTask = nil
+        }
+    }
+
+    private func runRestart(_ card: PairedCard) async {
+        log("Restart requested for \(card.name)")
+        guard let lease = await deviceLease.acquire(.firmware) else {
+            restartPhase = .failed(Copy.Link.unreachable)
+            return
+        }
+        defer { deviceLease.release(lease) }
+        await pausePersistentLoop()
+        let s = session
+        var sent = false
+        do {
+            s.tolerateStuck = true
+            defer { s.tolerateStuck = false }
+            if !(s.isOpen && s.openPeripheralID == card.peripheralUUID) {
+                try await openLink(card, connectTimeout: 20, scan: false)
+            }
+            s.resetForNewOperation(keepLink: true)
+            sent = await s.restartDevice()
+        } catch {
+            if !isCancellationError(error) { log("Restart: \(error.localizedDescription)") }
+        }
+        await s.disconnect()
+        guard sent else {
+            restartPhase = .failed(Copy.Restart.failed)
+            startPersistentLoop()
+            return
+        }
+        // The card is rebooting: reconnect, unlock (the key normally survives) and read 24 again.
+        let deadline = Date().addingTimeInterval(DeviceRestart.reconnectBudget)
+        var attempt = 0
+        while !Task.isCancelled {
+            attempt += 1
+            do {
+                try await openLink(card, connectTimeout: 10, scan: true)
+                let info = try await s.deviceInfo()
+                recordMeta(serial: card.serial, info: info, storage: nil)
+                deviceStuck = false
+                restartPhase = .idle
+                log("Restart finished: the device answers again (attempt \(attempt))")
+                startPersistentLoop()
+                return
+            } catch {
+                if error is CardLockFailure {
+                    // It came back locked: the pairing prompt takes over.
+                    deviceStuck = false
+                    restartPhase = .idle
+                    return
+                }
+                if Date() > deadline || Task.isCancelled { break }
+                await s.disconnect()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        restartPhase = .failed(Copy.Restart.failed)
+        startPersistentLoop()
+    }
+
+    func dismissRestartFailure() { if case .failed = restartPhase { restartPhase = .idle } }
+
     // MARK: live audio
 
     /// The card is streaming (no file on the device) on this connection.
@@ -452,6 +540,11 @@ extension SyncController {
                     await s.disconnect()
                     break
                 }
+                if error is DeviceStuck {
+                    log("Device isn't responding; waiting for the user to restart it")
+                    await s.disconnect()
+                    break
+                }
                 failures += 1
                 log("Keeping the device connected failed: \(error.localizedDescription)")
                 await s.disconnect()
@@ -474,8 +567,13 @@ extension SyncController {
                 try await openLinkOnce(card, connectTimeout: max(connectTimeout, LinkTimeouts.connect), scan: scan,
                                        allowPairing: pairing, onPairProgress: onPairProgress)
                 linkProblem = nil
+                deviceStuck = false
                 return
             } catch {
+                if error is DeviceStuck, !LinkRetry.shouldRetry(error: error, elapsed: Date().timeIntervalSince(started)) {
+                    deviceStuck = true
+                    linkProblem = nil
+                }
                 guard LinkRetry.shouldRetry(error: error, elapsed: Date().timeIntervalSince(started)) else {
                     if error is DeviceUnreachable { linkProblem = DeviceUnreachable.message }
                     throw error

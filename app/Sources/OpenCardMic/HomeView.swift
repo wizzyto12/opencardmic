@@ -515,6 +515,43 @@ struct HeroView: View {
                                       syncPaused: FirmwarePolicy.syncPaused(controller.firmwareStatus))
     }
 
+    @State private var confirmRestart = false
+
+    private var stuckView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle").foregroundColor(.orange).accessibilityHidden(true)
+                Text(Copy.Restart.stuckTitle).font(.subheadline.weight(.semibold))
+            }
+            switch controller.restartPhase {
+            case .restarting:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(Copy.Restart.restarting).font(.subheadline).foregroundColor(.secondary)
+                }
+            case .failed(let message):
+                Text(message).font(.subheadline).foregroundColor(.secondary)
+                Button(Copy.Link.retry) { controller.dismissRestartFailure(); controller.retryDeviceCheck() }
+                    .font(.subheadline).frame(minHeight: 44)
+            case .idle:
+                if controller.stuckAdvice == .restartButton {
+                    Button(Copy.Restart.button) { confirmRestart = true }
+                        .font(.subheadline).frame(minHeight: 44)
+                        .disabled(!controller.restartAllowedNow)
+                } else {
+                    Text(Copy.Restart.holdButton).font(.subheadline).foregroundColor(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .confirmationDialog(Copy.Restart.confirmTitle, isPresented: $confirmRestart, titleVisibility: .visible) {
+            Button(Copy.Restart.button, role: .destructive) { controller.confirmRestart() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Copy.Restart.confirmMessage)
+        }
+    }
+
     private var idleView: some View {
         VStack(alignment: .leading, spacing: 22) {
             if controller.probing {
@@ -523,6 +560,8 @@ struct HeroView: View {
                     Text(Copy.Link.checking).font(.subheadline).foregroundColor(.secondary)
                 }
                 .accessibilityElement(children: .combine)
+            } else if controller.deviceStuck || controller.restartPhase != .idle {
+                stuckView
             } else if let problem = controller.linkProblem {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle").foregroundColor(.secondary).accessibilityHidden(true)

@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var showSetup = false
     @State private var showFirmware = false
     @State private var forgetTarget: PairedCard?
+    @State private var confirmRestart = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -546,6 +547,15 @@ struct DeviceInfoView: View {
             if meta?.storage != nil || (meta?.cleanupDeleted ?? 0) > 0 {
                 storageSection(meta?.storage, deleted: meta?.cleanupDeleted ?? 0)
             }
+            if card.serial == controller.selectedSerial, controller.restartSupported {
+                Section {
+                    Button(Copy.Restart.button) { confirmRestart = true }
+                        .frame(minHeight: 44)
+                        .disabled(!controller.restartAllowedNow)
+                } footer: {
+                    Text(Copy.Restart.rowFooter)
+                }
+            }
             releaseSection(card)
             Section {
                 Button("Forget This Device", role: .destructive) {
@@ -559,6 +569,12 @@ struct DeviceInfoView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if card.serial == controller.selectedSerial { controller.checkFirmware(.appeared) } }
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: onGone)
+        .confirmationDialog(Copy.Restart.confirmTitle, isPresented: $confirmRestart, titleVisibility: .visible) {
+            Button(Copy.Restart.button, role: .destructive) { controller.confirmRestart() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Copy.Restart.confirmMessage)
+        }
     }
 }
 
