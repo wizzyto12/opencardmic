@@ -57,6 +57,9 @@ enum Copy {
         static let updateRequired = "Update required"
         static let checkFailed = "Couldn't check for updates."
         static let tryAgain = "Try again"
+        static let find = "Find device"
+        static let findStop = "Stop finding"
+        static let findFooter = "Makes the device flash and buzz for 10 seconds."
     }
 
     enum Charge {
@@ -93,6 +96,8 @@ enum Copy {
 
     enum Haptics {
         static let toggle = "Vibrate on record start and stop"
+        static let appToggle = "Haptics"
+        static let appFooter = "Feedback on this iPhone while the app is open."
     }
 
     enum Restart {

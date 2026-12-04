@@ -974,7 +974,7 @@ final class DangerousOpcodeTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B3", "B4", "B6", "B7", "B8", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
+        XCTAssertTrue(allowed.isSubset(of: ["01", "02", "03", "04", "0A", "0B", "24", "A3", "A8", "0D", "0E", "AF", "B0", "B1", "B3", "B4", "B6", "B7", "B8", "E1", "E4", "E6", "E8", "F3"]), "\(allowed.sorted())")
     }
 
     func testSwitchOffFramesAreFirmwareScopeOnlyAndOnlyOffOrQuery() {
@@ -999,7 +999,7 @@ final class DangerousOpcodeTests: XCTestCase {
             for ok in [[0xB0], [0xB0, 0x00], [0xB0, 0x01], [0xB0, 0x02], [0xB0, 0x03], [0xB3]] as [[UInt8]] {
                 XCTAssertNoThrow(try CardProtocol.validate(ok, scope: scope), "\(CardProtocol.hex(ok)) \(scope)")
             }
-            for bad in [[0xB0, 0x04], [0xB0, 0xFF], [0xB0, 0x01, 0x00], [0xB3, 0x00], [0xB1], [0xB1, 0x01], [0xB2, 0, 0, 1]] as [[UInt8]] {
+            for bad in [[0xB0, 0x04], [0xB0, 0xFF], [0xB0, 0x01, 0x00], [0xB3, 0x00], [0xB1], [0xB1, 0x04], [0xB2], [0xB2, 0, 0, 0xFF]] as [[UInt8]] {
                 XCTAssertThrowsError(try CardProtocol.validate(bad, scope: scope), "\(CardProtocol.hex(bad))")
             }
         }

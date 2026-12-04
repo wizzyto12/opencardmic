@@ -30,6 +30,7 @@ struct SettingsFacts: Equatable {
     var runMode: RunMode?
     var hapticsRowVisible: Bool
     var hapticsEnabled: Bool
+    var appHapticsEnabled: Bool
     var showHeartbeatNotice: Bool
     var shareLogs: Bool
     var lowBatteryAlerts: Bool
@@ -54,6 +55,7 @@ struct SettingsFacts: Equatable {
         runMode = c.runMode
         hapticsRowVisible = c.hapticsRowVisible
         hapticsEnabled = c.hapticsEnabled
+        appHapticsEnabled = c.appHapticsEnabled
         showHeartbeatNotice = c.showHeartbeatNotice
         shareLogs = c.shareLogs
         lowBatteryAlerts = c.lowBatteryAlerts
@@ -110,6 +112,7 @@ struct SettingsView: View {
                 serverSection
                 callsSection
                 deviceFeaturesSection
+                appHapticsSection
                 recordingsSection
                 diagnosticsSection
             }
@@ -207,6 +210,15 @@ struct SettingsView: View {
             }
         } header: {
             Text("Calls")
+        }
+    }
+
+    private var appHapticsSection: some View {
+        Section {
+            Toggle(Copy.Haptics.appToggle, isOn: Binding(get: { controller.appHapticsEnabled },
+                                                         set: { controller.setAppHapticsEnabled($0) }))
+        } footer: {
+            Text(Copy.Haptics.appFooter)
         }
     }
 
@@ -717,6 +729,13 @@ struct DeviceInfoView: View {
             if meta?.storage != nil || (meta?.cleanupDeleted ?? 0) > 0 {
                 storageSection(meta?.storage, deleted: meta?.cleanupDeleted ?? 0)
             }
+            if card.serial == controller.selectedSerial, controller.findAvailable || controller.findActive {
+                Section {
+                    Button(controller.findActive ? Copy.DeviceInfo.findStop : Copy.DeviceInfo.find) { controller.toggleFind() }
+                } footer: {
+                    Text(Copy.DeviceInfo.findFooter)
+                }
+            }
             if card.serial == controller.selectedSerial, controller.restartSupported {
                 Section {
                     Button(Copy.Restart.button) { confirmRestart = true }
@@ -735,6 +754,7 @@ struct DeviceInfoView: View {
         .navigationTitle("Device Info")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if card.serial == controller.selectedSerial { controller.checkFirmware(.appeared) } }
+        .onDisappear { controller.stopFind() }
         .forgetDeviceDialog(controller: controller, target: $forgetTarget, onForgotten: onGone)
         .confirmationDialog(Copy.Restart.confirmTitle, isPresented: $confirmRestart, titleVisibility: .visible) {
             Button(Copy.Restart.button, role: .destructive) { controller.confirmRestart() }

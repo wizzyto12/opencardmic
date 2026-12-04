@@ -111,7 +111,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, CardDiagPages.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardCue.opVibrate, CardCue.opLed, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, CardDiagPages.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -677,7 +677,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             { [self] in await recoverRecordMode() },
             { [self] in await applyRecordMode(recording: false) },
             { [self] in await applyHeartbeat(firmware: version) },
-            { [self] in await verifyClock() }
+            { [self] in await verifyClock() },
+            { [self] in await playQueuedCue() }
         ])
         await sequence.run(isOpen: isOpen)
     }
@@ -821,6 +822,52 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             log("Haptics mask \(mask): \(Haptics.accepted(reply: got.reply, mask: mask) ? "accepted" : "not confirmed")")
         } catch {
             if !isCancellationError(error) { log("Haptics: B0 failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// The B3 bits remembered for this link's device (nil when never read), for UI that needs no new exchange.
+    var knownCaps: DeviceCaps? {
+        guard let c = cachedCaps else { return nil }
+        return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+    }
+
+    var isRecordingKnown: Bool { return lastRecordState?.state == .recording }
+
+    /// A cue to play once the link is open and unlocked (a verdict that arrives during the handshake).
+    private var queuedCue: (cue: CardCue, at: Date)?
+
+    func queueCue(_ cue: CardCue) {
+        queuedCue = (cue, Date())
+    }
+
+    /// Plays the cue queued during the handshake, if it is still fresh.
+    func playQueuedCue() async {
+        guard let q = queuedCue else { return }
+        queuedCue = nil
+        guard Date().timeIntervalSince(q.at) < CardCuePolicy.queuedLifetime else { return }
+        await playCue(q.cue)
+    }
+
+    /// Fire-and-forget cue: the frames the policy allows, each with a short reply wait. The reply is logged and ignored;
+    /// no failure is thrown. `recording` overrides the last known record state (a stop that was just confirmed).
+    func playCue(_ cue: CardCue, recording: Bool? = nil) async {
+        guard isOpen, lockKnowledge == .lockCapable else { return }
+        let caps = await capabilities(firmware: knownFirmware ?? freshHandshakeInfo?.0.version)
+        let frames = CardCuePolicy.frames(cue, knowledge: lockKnowledge, linkOpen: isOpen, caps: caps,
+                                          recording: recording ?? isRecordingKnown)
+        for frame in frames {
+            do {
+                let reply = try await ReplyRetry.firstReply(waits: [CardCuePolicy.replyTimeout]) { [self] w in
+                    drain(frame[0])
+                    try await send(frame)
+                    return try await wait(frame[0], timeout: w)
+                }.reply
+                log("Cue \(cue.name) \(CardProtocol.hex(frame)): \(CardCueReply.parse(op: frame[0], payload: reply).text)")
+            } catch {
+                if isCancellationError(error) { return }
+                log("Cue \(cue.name) failed: \(error.localizedDescription)")
+                return
+            }
         }
     }
 

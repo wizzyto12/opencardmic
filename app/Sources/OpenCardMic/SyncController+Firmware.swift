@@ -72,10 +72,12 @@ extension SyncController {
             log("Firmware: the pending update finished, device is on \(v)")
             firmwareModel.state = .done(v.description)
             firmwareAttention = true
+            Task { [weak self] in await self?.firmwareVerdict(success: true) }
         case .notFinished:
             log("Firmware: the pending update did not finish, device still on \(version.map { $0.description } ?? "?")")
             firmwareModel.state = .failed("The update didn't finish")
             firmwareAttention = true
+            Task { [weak self] in await self?.firmwareVerdict(success: false) }
         case .discard:
             log("Firmware: discarded a stale pending update")
         }
@@ -426,6 +428,7 @@ extension SyncController {
         if !PendingInstallResolver.keepsRecordAfterRun(succeeded: succeeded, phase: storedPhase) {
             defaults.removeObject(forKey: pendingKey)
         }
+        if case .failed = result, cachedSession?.isOpen == true { await firmwareVerdict(success: false) }
         if !keepLink { await session.disconnect() }
         UIApplication.shared.isIdleTimerDisabled = false
         if backgroundID != .invalid {
@@ -436,6 +439,7 @@ extension SyncController {
         firmwareModel.state = result
         firmwareBusy = false
         firmwareTask = nil
+        if case .done = result { await firmwareVerdict(success: true) }
         updateFirmwareStatus()
         refreshFeatures()
         if case .done = result { autoSyncNow() }

@@ -27,6 +27,7 @@ extension SyncController {
         call.normalize()
         callSettings = call
         hapticsEnabled = d.object(forKey: "haptics.record") as? Bool ?? true
+        appHapticsEnabled = d.object(forKey: "haptics.app") as? Bool ?? true
         lowBatteryAlerts = d.object(forKey: "battery.alerts") as? Bool ?? true
         lastE6Sent = RestartGuard.decode(d.dictionary(forKey: "firmware.e6At") as? [String: Double])
         // Live audio is unavailable until realtime mode is verified on hardware: whatever was stored is switched off.
@@ -864,6 +865,7 @@ extension SyncController {
                     saveCallApp()
                     updateLimitWatchdog()
                     log("Call recording stopped")
+                    await s.playCue(.recordingStopped, recording: false)
                     logShipper.requestShip()
                     if !deleted {
                         if settings.notify { Notifier.post(title: CallNotice.savedTitle, body: CallNotice.savedBody) }

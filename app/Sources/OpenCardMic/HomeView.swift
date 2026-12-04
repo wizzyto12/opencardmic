@@ -110,7 +110,7 @@ struct HomeView: View {
                          title: "\(name) isn't nearby",
                          line: "Another device may be connected to it.",
                          showsMetrics: true) {
-                Button("Search Again") { controller.syncNow() }
+                Button("Search Again") { controller.syncNow(userInitiated: true) }
                     .cardAction()
                     .disabled(controller.running || controller.addPhase != nil)
             }
@@ -442,7 +442,7 @@ struct HeroView: View {
                 .disabled(!controller.canStop)
                 .accessibilityLabel(controller.stopState == .stopping ? "Stopping" : "Stop sync")
         } else {
-            Button(Copy.Home.syncNow) { controller.syncNow() }
+            Button(Copy.Home.syncNow) { controller.syncNow(userInitiated: true) }
                 .cardAction()
                 .disabled(controller.running || !controller.canSync)
         }

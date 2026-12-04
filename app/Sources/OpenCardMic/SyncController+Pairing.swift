@@ -147,6 +147,7 @@ extension SyncController {
         let token = pairToken
         pairBusy = true
         pairingPhase = PairingFlow.phase(forPresses: nil)
+        lastPairPresses = nil
         log("Pairing attempt \(request.id) starts (source \(request.source.rawValue))")
         let previous = pairTask
         pairTask = Task { [weak self] in
@@ -189,9 +190,14 @@ extension SyncController {
                 try await self.openLink(card, connectTimeout: 20, scan: false, allowPairing: true, onPairProgress: { [weak self] status in
                     guard let self = self, token == self.pairToken else { return }
                     self.pairingPhase = PairingFlow.advance(self.pairingPhase, with: status)
+                    if self.pairingPresented, AppHaptics.pressIncreased(previous: self.lastPairPresses, now: status.presses) {
+                        self.appHaptic(.tick)
+                    }
+                    self.lastPairPresses = status.presses
                 })
                 guard token == self.pairToken else { return }
                 self.log("Device paired")
+                await s.playCue(.pairingSucceeded)
                 await self.afterPairing(card: card, context: ctx)
                 if !self.persistentWanted { await s.disconnect(reason: "pairing attempt \(request.id) finished") }
             } catch {
@@ -207,8 +213,10 @@ extension SyncController {
             self.releasePairLease()
             if failed {
                 self.pairingPhase = PairingFlow.phase(afterFailure: failure)
+                if self.pairingPresented { self.appHaptic(.error) }
             } else if ctx == .normal {
                 self.pairingPhase = .success
+                if self.pairingPresented { self.appHaptic(.success) }
             } else {
                 self.pairingPresented = false
                 self.pairingPhase = .intro

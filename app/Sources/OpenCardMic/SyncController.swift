@@ -107,6 +107,12 @@ final class SyncController: ObservableObject {
     /// A background check of the lock state (connect, A3, read) is running.
     @Published var probing = false
     @Published var hapticsEnabled = true
+    @Published var appHapticsEnabled = true
+    @Published var findActive = false
+    var findTimer: Task<Void, Never>?
+    var lastFirmwareVerdict: Date?
+    var lastPairPresses: Int?
+    var runUserInitiated = false
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
     var backgroundBeats = BackgroundBeatCounter()
@@ -1288,9 +1294,9 @@ final class SyncController: ObservableObject {
             && !liveActive
     }
 
-    func syncNow() {
+    func syncNow(userInitiated: Bool = false) {
         guard canSync else { return }
-        startRun(.sync)
+        startRun(.sync, userInitiated: userInitiated)
     }
 
     func retryUploads() {
@@ -1298,7 +1304,7 @@ final class SyncController: ObservableObject {
         startRun(.uploadsOnly)
     }
 
-    func startRun(_ mode: RunMode) {
+    func startRun(_ mode: RunMode, userInitiated: Bool = false) {
         if firmwareBusy { return }
         if mode == .sync && (FirmwarePolicy.syncPaused(firmwareStatus) || accessLimited || pairBusy) { return }
         if mode == .sync {
@@ -1310,6 +1316,7 @@ final class SyncController: ObservableObject {
         }
         let gen = control.begin()
         runMode = mode
+        runUserInitiated = userInitiated && mode == .sync
         stopState = control.stopState
         status = "Checking server…"
         runTask = Task { [weak self] in
@@ -1389,6 +1396,10 @@ final class SyncController: ObservableObject {
         if outcome.linkHeld, let card = selectedCard, let up = uploader, control.isCurrent(gen) {
             await runCleanup(card: card, uploader: up, gen: gen)
         }
+        if outcome.linkHeld, control.stopState != .stopping, mode == .sync,
+           CardCuePolicy.syncCueWanted(downloaded: outcome.downloaded, userInitiated: runUserInitiated) {
+            await cardCue(.syncFinished, recording: cardIsRecordingNow)
+        }
         if outcome.linkHeld {
             let keep = persistentWanted && control.isCurrent(gen) && session.isOpen
             if !keep { await session.disconnect() }
@@ -1428,7 +1439,9 @@ final class SyncController: ObservableObject {
             }
             lastSyncText = summary.text
             status = summary.ok ? "Done" : summary.text
+            if runUserInitiated { appHaptic(summary.ok ? .success : .error) }
         }
+        runUserInitiated = false
         deviceLease.release(syncLease)
         syncLease = nil
         control.finish()
