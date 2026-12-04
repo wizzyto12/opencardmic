@@ -2,7 +2,7 @@ import XCTest
 @testable import OpenCardMic
 
 final class PerfCachesTests: XCTestCase {
-    private func name(_ i: Int) -> String { String(format: "20261201_%06d.asr", 100_000 + i) }
+    private func name(_ i: Int) -> String { String(format: "20261201_10%02d%02d.asr", i / 60, i % 60) }
 
     private func serverCache(count: Int, hasMore: Bool) -> ServerListCache {
         var c = ServerListCache(serverKey: "k")
