@@ -56,15 +56,25 @@ actor FirmwareInstaller {
                                                           cancelable: true))
                     await hooks.persist(.installing, index)
                     await say("\(part.target.rawValue): prepare (attempt \(attempt))")
-                    switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
-                    case .ready:
-                        await say("\(part.target.rawValue): device ready")
-                    case .notReady(let code):
-                        await say("\(part.target.rawValue): not ready, reply F6 \(String(format: "%02x", Int(code)))")
-                        throw SyncFailure("Device not ready")
-                    case .noReply:
-                        await say("\(part.target.rawValue): no reply to prepare")
-                        throw SyncFailure("No reply from the device")
+                    var busyRetries = 0
+                    prepare: while true {
+                        switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
+                        case .ready:
+                            await say("\(part.target.rawValue): device ready")
+                            break prepare
+                        case .notReady(let code):
+                            if OtaPrepareBusyPolicy.shouldRetry(code: code, retriesDone: busyRetries) {
+                                busyRetries += 1
+                                await say("\(part.target.rawValue): device busy (F6 00), asking again (\(busyRetries)/\(OtaPrepareBusyPolicy.maxRetries))")
+                                try await Task.sleep(nanoseconds: OtaPrepareBusyPolicy.pauseNanoseconds)
+                                continue prepare
+                            }
+                            await say("\(part.target.rawValue): not ready, reply F6 \(String(format: "%02x", Int(code)))")
+                            throw SyncFailure("Device not ready")
+                        case .noReply:
+                            await say("\(part.target.rawValue): no reply to prepare")
+                            throw SyncFailure("No reply from the device")
+                        }
                     }
 
                     try await hooks.session.otaSendFile(url: url, size: part.size) { sent in

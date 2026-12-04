@@ -111,15 +111,30 @@ final class OtaGateTests: XCTestCase {
         XCTAssertEqual(ok.cleanups, 0)
     }
 
-    func testB8PageThreeParsesAndPageFourIsUnknown() {
-        let payload: [UInt8] = [0x02, 0x03, 1, 2, 3, 4, 5, 6, 7, 1, 2, 1] + [UInt8](repeating: 0, count: 7)
+    func testB8PageThreeParsesTheS9xLayout() {
+        let payload: [UInt8] = [0x02, 0x03, 1, 2, 3, 4, 2, 5, 6, 7, 8, 1, 2, 1] + [UInt8](repeating: 0, count: 5)
         let o = CardDiagPages.parseOta(payload)
-        XCTAssertEqual(o, CardDiagPages.Ota(gen: 1, fgen: 2, req: 3, done: 4, last: 5, e6: 6, att: 7, applyCommitted: true, phase: 2, fileOpen: true))
-        XCTAssertTrue(CardDiagPages.otaLine(o!, reason: "x").contains("phase=2 (final)"))
-        XCTAssertNil(CardDiagPages.parseOta([0x02, 0x03, 1, 2]))
+        XCTAssertEqual(o, CardDiagPages.Ota(gen: 1, target: 2, req: 3, done: 4, verdict: 2, verdictGen: 5, verdictTarget: 6,
+                                            e6Record: 7, attempt: 8, applyCommitted: true, phase: 2, fileOpen: true))
+        let line = CardDiagPages.otaLine(o!, reason: "x")
+        XCTAssertTrue(line.contains("verdict=2 (ok)"))
+        XCTAssertTrue(line.contains("phase=2 (final)"))
+        XCTAssertNotNil(CardDiagPages.parseOta(Array(payload.prefix(14))), "exactly the 14 payload bytes")
+        XCTAssertNotNil(CardDiagPages.parseOta(payload + [9, 9]), "longer replies are tolerated")
+        XCTAssertNil(CardDiagPages.parseOta(Array(payload.prefix(13))))
         XCTAssertNil(CardDiagPages.parseOta([0x02, 0x02] + [UInt8](repeating: 0, count: 17)))
+        XCTAssertEqual(CardDiagPages.verdictName(3), "bad")
         XCTAssertEqual(CardDiagPages.parse([0x02, 0x04, 0xFF]), .unknown(page: 4))
         XCTAssertNoThrow(try CardProtocol.validate([0xB8, 3]))
         XCTAssertThrowsError(try CardProtocol.validate([0xB8, 4]))
+    }
+
+    func testBusyPrepareIsRetriedFiveTimesAtOneSecond() {
+        for done in 0..<5 { XCTAssertTrue(OtaPrepareBusyPolicy.shouldRetry(code: 0x00, retriesDone: done)) }
+        XCTAssertFalse(OtaPrepareBusyPolicy.shouldRetry(code: 0x00, retriesDone: 5))
+        XCTAssertFalse(OtaPrepareBusyPolicy.shouldRetry(code: 0x04, retriesDone: 0), "only f6 00 means busy")
+        XCTAssertFalse(OtaPrepareBusyPolicy.shouldRetry(code: 0xFF, retriesDone: 0))
+        XCTAssertEqual(OtaPrepareBusyPolicy.pauseNanoseconds, 1_000_000_000)
+        XCTAssertEqual(FirmwareReply.parse([0x00]), .notReady(0x00))
     }
 }

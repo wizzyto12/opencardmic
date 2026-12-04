@@ -80,33 +80,58 @@ struct B4CleanupRetry {
     }
 }
 
+/// `f6 00` on a prepare (firmware s9x): a finalize or apply is still in flight. Asked again after a pause, a few times.
+enum OtaPrepareBusyPolicy {
+    static let busyCode: UInt8 = 0x00
+    static let maxRetries = 5
+    static let pauseNanoseconds: UInt64 = 1_000_000_000
+
+    static func shouldRetry(code: UInt8, retriesDone: Int) -> Bool {
+        return code == busyCode && retriesDone < maxRetries
+    }
+}
+
 extension CardDiagPages {
-    /// Page 3 (firmware s9w): the OTA state machine. Frame bytes 3...12; page 4 and up answer `ff`.
+    /// Page 3 (firmware s9x): the OTA state machine. Frame bytes 3...14; page 4 and up answer `ff`.
     static let otaPage: UInt8 = 3
 
     struct Ota: Equatable {
         var gen: UInt8
-        var fgen: UInt8
+        var target: UInt8
         var req: UInt8
         var done: UInt8
-        var last: UInt8
-        var e6: UInt8
-        var att: UInt8
+        /// 2 ok, 3 bad, 0 none.
+        var verdict: UInt8
+        var verdictGen: UInt8
+        var verdictTarget: UInt8
+        var e6Record: UInt8
+        var attempt: UInt8
         var applyCommitted: Bool
         var phase: UInt8
         var fileOpen: Bool
     }
 
-    /// Payload without the opcode: `ver page gen fgen req done last e6 att applyCommitted phase fileOpen ...`.
+    /// Payload without the opcode: `ver page gen target req done verdict verdictGen verdictTarget e6 attempt applyCommitted
+    /// phase fileOpen ...`. Longer replies are accepted; a shorter one is not.
     static func parseOta(_ payload: [UInt8]?) -> Ota? {
-        guard let p = payload, p.count >= 12, p[1] == otaPage else { return nil }
-        return Ota(gen: p[2], fgen: p[3], req: p[4], done: p[5], last: p[6], e6: p[7], att: p[8],
-                   applyCommitted: p[9] != 0, phase: p[10], fileOpen: p[11] != 0)
+        guard let p = payload, p.count >= 14, p[1] == otaPage else { return nil }
+        return Ota(gen: p[2], target: p[3], req: p[4], done: p[5], verdict: p[6], verdictGen: p[7], verdictTarget: p[8],
+                   e6Record: p[9], attempt: p[10], applyCommitted: p[11] != 0, phase: p[12], fileOpen: p[13] != 0)
+    }
+
+    static func verdictName(_ v: UInt8) -> String {
+        switch v {
+        case 0: return "none"
+        case 2: return "ok"
+        case 3: return "bad"
+        default: return "?\(v)"
+        }
     }
 
     static func otaLine(_ o: Ota, reason: String) -> String {
-        return "B8 p3 (\(reason)): gen=\(o.gen) fgen=\(o.fgen) req=\(o.req) done=\(o.done) last=\(o.last) e6=\(o.e6) att=\(o.att) "
-            + "applyCommitted=\(o.applyCommitted ? "yes" : "no") phase=\(o.phase) (\(otaPhaseName(o.phase))) "
-            + "fileOpen=\(o.fileOpen ? "yes" : "no")"
+        return "B8 p3 (\(reason)): gen=\(o.gen) target=\(o.target) req=\(o.req) done=\(o.done) "
+            + "verdict=\(o.verdict) (\(verdictName(o.verdict))) verdictGen=\(o.verdictGen) verdictTarget=\(o.verdictTarget) "
+            + "e6=\(o.e6Record) attempt=\(o.attempt) applyCommitted=\(o.applyCommitted ? "yes" : "no") "
+            + "phase=\(o.phase) (\(otaPhaseName(o.phase))) fileOpen=\(o.fileOpen ? "yes" : "no")"
     }
 }
