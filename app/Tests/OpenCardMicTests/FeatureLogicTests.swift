@@ -2614,7 +2614,8 @@ final class HeartbeatT1Tests: XCTestCase {
         XCTAssertThrowsError(try CardProtocol.validate([0xB4, 61, 0x04]))
         XCTAssertNoThrow(try CardProtocol.validate([0xB8]))
         XCTAssertNoThrow(try CardProtocol.validate([0xB8, 2]))
-        XCTAssertThrowsError(try CardProtocol.validate([0xB8, 3]))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB8, 3]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB8, 4]))
         XCTAssertThrowsError(try CardProtocol.validate([0xB8, 0, 0]))
     }
 

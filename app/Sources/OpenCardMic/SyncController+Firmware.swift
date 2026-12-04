@@ -72,6 +72,7 @@ extension SyncController {
             log("Firmware: the pending update finished, device is on \(v)")
             firmwareModel.state = .done(v.description)
             firmwareAttention = true
+            if let serial = selectedSerial { OtaCleanupFlags(defaults: defaults).clear(serial: serial) }
             Task { [weak self] in await self?.firmwareVerdict(success: true) }
         case .notFinished:
             log("Firmware: the pending update did not finish, device still on \(version.map { $0.description } ?? "?")")
@@ -439,7 +440,10 @@ extension SyncController {
         firmwareModel.state = result
         firmwareBusy = false
         firmwareTask = nil
-        if case .done = result { await firmwareVerdict(success: true) }
+        if case .done = result {
+            if let serial = selectedSerial { OtaCleanupFlags(defaults: defaults).clear(serial: serial) }
+            await firmwareVerdict(success: true)
+        }
         updateFirmwareStatus()
         refreshFeatures()
         if case .done = result { autoSyncNow() }

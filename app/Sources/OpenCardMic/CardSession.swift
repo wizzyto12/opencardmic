@@ -52,6 +52,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private var cachedCueMask: (firmware: String, mask: UInt8?)?
     /// The cue bits of the last B3 read on this link: what `send` lets B1/B2 frames use.
     private(set) var currentCueMask: UInt8 = 0
+    var otaCleanupFlags = OtaCleanupFlags()
+    private var otaCleanupDoneThisLink = false
     /// A heartbeat that was refused for a pending update (02) or stopped by a fault (04) is armed again at the next
     /// foreground. Once per link for a fault, so there is never a retry loop.
     private(set) var heartbeatRearmWanted = false
@@ -114,7 +116,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardProtocol.opChannel, CardProtocol.opStorage,
                                                 CardProtocol.opStartRecord, CardProtocol.opRecordControl,
                                                 CardProtocol.opDelete, CardProtocol.opOtaPrepare,
-                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardCue.opVibrate, CardCue.opLed, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, CardDiagPages.op, DeviceRestart.opRestart, CardLock.opDiagnostics,
+                                                CardProtocol.opBattery, CardProtocol.opHaptics, CardCue.opVibrate, CardCue.opLed, CardProtocol.opCapability, HeartbeatProtocol.opInterval, CardProtocol.opRtcRead, CardProtocol.opRecordMode, RecordModeRecovery.opQuery, CardDiag.op, CardDiagPages.op, CardProtocol.opOtaTrigger, DeviceRestart.opRestart, CardLock.opDiagnostics,
                                                 CardLock.opProvision, CardLock.opChallenge, CardLock.opAuth,
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
@@ -378,6 +380,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 try await openSession(p)
                 isOpen = true
                 faultRearmedThisLink = false
+                otaCleanupDoneThisLink = false
                 // After the link is open (the configurators need it) and after the unlock, still under the caller's
                 // operation lease. Haptics first, then the heartbeat; neither throws.
                 await postUnlockConfiguration()
@@ -676,6 +679,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         let info = freshHandshakeInfo?.0
         let version = info?.version
         let sequence = PostUnlockSequence(steps: [
+            { [self] in await runOtaCleanupIfNeeded() },
             { [self] in await applyHaptics(version: version.flatMap { FirmwareVersion($0) }) },
             { [self] in await recoverRecordMode() },
             { [self] in await applyRecordMode(recording: false) },
@@ -750,6 +754,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// Restarts an unlocked card with `AF 52 42`. A running recording is stopped first (02 00, up to 3 s); the command is
     /// sent without response when the characteristic allows it, and `af 01` or a link drop within 2 s is success.
     func restartDevice() async -> DeviceRestarter.Result {
+        await runOtaCleanupIfNeeded()
         let restarter = DeviceRestarter(
             recordState: { [self] in await quickRecordState() },
             stopRecording: { [self] in _ = try? await stopRecording() },
@@ -852,15 +857,21 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         await playCue(q.cue)
     }
 
+    /// B3 with the cue byte. Caps restored from the stored record carry none: one B3 read learns it (an older, shorter
+    /// reply means none). Also tells `send` which B1/B2 forms the card accepts.
+    func cueCaps() async -> DeviceCaps? {
+        let firmware = knownFirmware ?? freshHandshakeInfo?.0.version
+        var caps = await capabilities(firmware: firmware)
+        if let c = caps, c.cueMask == nil, c.bits != 0 { caps = await queryCapabilities(firmware: firmware) ?? c }
+        currentCueMask = caps?.cues ?? 0
+        return caps
+    }
+
     /// Fire-and-forget cue: the frames the policy allows, each with a short reply wait. The reply is logged and ignored;
     /// no failure is thrown. `recording` overrides the last known record state (a stop that was just confirmed).
     func playCue(_ cue: CardCue, recording: Bool? = nil) async {
         guard isOpen, lockKnowledge == .lockCapable else { return }
-        let firmware = knownFirmware ?? freshHandshakeInfo?.0.version
-        var caps = await capabilities(firmware: firmware)
-        // Caps restored from the stored record carry no cue byte: one B3 read learns it (an older reply means none).
-        if let c = caps, c.cueMask == nil, c.led || c.vibrate { caps = await queryCapabilities(firmware: firmware) ?? c }
-        currentCueMask = caps?.cues ?? 0
+        let caps = await cueCaps()
         let frames = CardCuePolicy.frames(cue, knowledge: lockKnowledge, linkOpen: isOpen, caps: caps,
                                           recording: recording ?? isRecordingKnown)
         for frame in frames {
@@ -989,7 +1000,15 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         })
         let version = firmware.flatMap { FirmwareVersion($0) }
         let t1 = HeartbeatPolicy.usesT1(caps: caps, version: version, wanted: wanted)
-        switch await configurator.apply(knowledge: lockKnowledge, caps: caps, version: version, wanted: wanted) {
+        let outcome = await B4CleanupRetry(
+            gate: lockKnowledge == .lockCapable && caps?.otaGate == true,
+            cleanupAlreadyDone: otaCleanupDoneThisLink,
+            apply: { [self] in await configurator.apply(knowledge: lockKnowledge, caps: caps, version: version, wanted: wanted) },
+            cleanup: { [self] in
+                log("Heartbeat: B4 was refused (status 02) on a card with the OTA gate: cleaning up an open transfer, then asking again")
+                await sendOtaCleanup()
+            }).run()
+        switch outcome {
         case .skipped: break
         case .confirmed(let s):
             log("Heartbeat: device set to \(s == 0 ? "off" : "every \(s) s")\(s != 0 && t1 ? " (T1 hrtimer)" : "")")
@@ -1052,12 +1071,15 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         guard isOpen, lockKnowledge == .lockCapable else { return }
         let caps = await capabilities(firmware: knownFirmware)
         guard CardDiagPages.mayRead(knowledge: lockKnowledge, caps: caps) else { return }
-        for page in CardDiagPages.pages {
+        let pages = Array(CardDiagPages.pages) + (caps?.otaGate == true ? [CardDiagPages.otaPage] : [])
+        for page in pages {
             do {
                 drain(CardDiagPages.op)
                 try await send(CardDiagPages.encode(page: page))
                 let payload = try await wait(CardDiagPages.op, timeout: 3)
-                if let parsed = CardDiagPages.parse(payload) {
+                if page == CardDiagPages.otaPage, let ota = CardDiagPages.parseOta(payload) {
+                    log(CardDiagPages.otaLine(ota, reason: reason))
+                } else if let parsed = CardDiagPages.parse(payload) {
                     log(CardDiagPages.line(parsed, reason: reason))
                 } else {
                     log("B8 p\(page) (\(reason)): no usable reply")
@@ -1295,7 +1317,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         guard let payload = got.reply else { return .noReply }
         switch FirmwareReply.parse(payload) {
-        case .ready: return .ready
+        case .ready:
+            if let serial = targetSerial,
+               OtaCleanupPolicy.shouldMarkTransfer(knowledge: lockKnowledge, caps: await cueCaps()) {
+                otaCleanupFlags.set(serial: serial)
+            }
+            return .ready
         case .notReady(let code): return .notReady(code)
         default: return .notReady(payload.first ?? 0xFF)
         }
@@ -1362,6 +1389,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         drain(CardProtocol.opOtaPrepare)
         try await send(CardProtocol.encodeOtaFinalize(), scope: .firmware)
         guard let payload = try await wait(CardProtocol.opOtaPrepare, timeout: 60) else { return nil }
+        if let serial = targetSerial { otaCleanupFlags.clear(serial: serial) }
         switch FirmwareReply.parse(payload) {
         case .verified: return true
         case .mismatch: return false
@@ -1371,15 +1399,52 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
 
     /// `E6 <sel>`: the device sends no reply, drops the link about half a second later and restarts to apply the
     /// package. Returns once the link dropped, or after 10 s without a drop; either way the link is then cut.
-    func otaTrigger(target: OtaTarget) async throws {
+    /// A card with the OTA gate (s9w) may answer `e6 <sel> 00`: refused, nothing applied, the link stays up.
+    func otaTrigger(target: OtaTarget) async throws -> OtaTriggerOutcome {
+        let gated = lockKnowledge == .lockCapable && (await cueCaps())?.otaGate == true
+        drain(CardProtocol.opOtaTrigger)
         do {
             try await send(CardProtocol.encodeOtaTrigger(target: target), scope: .firmware)
         } catch {
             guard disconnected, !isCancellationError(error) else { throw error }
             log("Link dropped while sending E6 (expected)")
         }
+        if gated, !disconnected {
+            let reply = try await wait(CardProtocol.opOtaTrigger, timeout: OtaTriggerReply.refusalWindow)
+            if OtaTriggerReply.isRefusal(payload: reply, selector: target.triggerSelector) {
+                log("E6 \(String(format: "%02x", Int(target.triggerSelector))) was refused by the device: update not applied")
+                return .refused
+            }
+        }
         await waitForLinkDrop(timeout: 10)
         await disconnect()
+        return .applying
+    }
+
+    /// An authenticated `F6 02` that closes whatever transfer an interrupted install left open on a card with the OTA
+    /// gate. The `F6 03` reply is expected and ignored. Once per link; the card stays silent about it (no red cue).
+    func sendOtaCleanup() async {
+        otaCleanupDoneThisLink = true
+        guard isOpen else { return }
+        do {
+            drain(CardProtocol.opOtaPrepare)
+            try await send(CardProtocol.encodeOtaFinalize(), scope: .firmware)
+            let reply = try await wait(CardProtocol.opOtaPrepare, timeout: 3)
+            log("OTA cleanup (F6 02): \(reply.map { CardProtocol.hex($0) } ?? "no reply")")
+            if reply != nil, let serial = targetSerial { otaCleanupFlags.clear(serial: serial) }
+        } catch {
+            if !isCancellationError(error) { log("OTA cleanup failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// First step after an unlock and before a restart: runs the cleanup when the card's transfer was interrupted.
+    func runOtaCleanupIfNeeded() async {
+        guard isOpen, lockKnowledge == .lockCapable, let serial = targetSerial, otaCleanupFlags.isSet(serial: serial) else { return }
+        let caps = await cueCaps()
+        guard OtaCleanupPolicy.shouldRunOnConnect(flagSet: true, knowledge: lockKnowledge, caps: caps,
+                                                  doneThisLink: otaCleanupDoneThisLink) else { return }
+        log("An earlier firmware transfer was interrupted: closing it on the card")
+        await sendOtaCleanup()
     }
 
     // MARK: CBCentralManagerDelegate

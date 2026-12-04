@@ -168,7 +168,7 @@ enum CardProtocol {
         case opCapability, opRtcRead, CardDiag.op:
             ok = payload.isEmpty
         case CardDiagPages.op:
-            ok = payload.isEmpty || (payload.count == 1 && CardDiagPages.pages.contains(payload[0]))
+            ok = payload.isEmpty || (payload.count == 1 && (CardDiagPages.pages.contains(payload[0]) || payload[0] == CardDiagPages.otaPage))
         case DeviceRestart.opRestart:
             // Restart: exactly `AF 52 42`, only from the firmware installer's scope (an unlocked link, user-confirmed).
             ok = scope == .firmware && payload == DeviceRestart.magic

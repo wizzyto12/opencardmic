@@ -45,48 +45,62 @@ actor FirmwareInstaller {
             let isLast = index == release.parts.count - 1
             let base = completed
 
-            var attempt = 0
+            var redos = 0
             while true {
-                attempt += 1
-                try Task.checkCancellation()
-                await hooks.progress(FirmwareProgress(phase: .installing,
-                                                      fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: 0, totalBytes: total),
-                                                      cancelable: true))
-                await hooks.persist(.installing, index)
-                await say("\(part.target.rawValue): prepare (attempt \(attempt))")
-                switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
-                case .ready:
-                    await say("\(part.target.rawValue): device ready")
-                case .notReady(let code):
-                    await say("\(part.target.rawValue): not ready, reply F6 \(String(format: "%02x", Int(code)))")
-                    throw SyncFailure("Device not ready")
-                case .noReply:
-                    await say("\(part.target.rawValue): no reply to prepare")
-                    throw SyncFailure("No reply from the device")
+                var attempt = 0
+                while true {
+                    attempt += 1
+                    try Task.checkCancellation()
+                    await hooks.progress(FirmwareProgress(phase: .installing,
+                                                          fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: 0, totalBytes: total),
+                                                          cancelable: true))
+                    await hooks.persist(.installing, index)
+                    await say("\(part.target.rawValue): prepare (attempt \(attempt))")
+                    switch try await hooks.session.otaPrepare(target: part.target, md5: md5) {
+                    case .ready:
+                        await say("\(part.target.rawValue): device ready")
+                    case .notReady(let code):
+                        await say("\(part.target.rawValue): not ready, reply F6 \(String(format: "%02x", Int(code)))")
+                        throw SyncFailure("Device not ready")
+                    case .noReply:
+                        await say("\(part.target.rawValue): no reply to prepare")
+                        throw SyncFailure("No reply from the device")
+                    }
+
+                    try await hooks.session.otaSendFile(url: url, size: part.size) { sent in
+                        hooks.progress(FirmwareProgress(phase: .installing,
+                                                        fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: sent, totalBytes: total),
+                                                        cancelable: true))
+                    }
+                    await hooks.progress(FirmwareProgress(phase: .installing,
+                                                          fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: part.size, totalBytes: total),
+                                                          cancelable: false))
+                    await say("\(part.target.rawValue): sent, verifying")
+                    let matches = try await hooks.session.otaFinalize()
+                    await say("\(part.target.rawValue): device checksum \(matches.map { $0 ? "matches (F6 02)" : "mismatch (F6 03)" } ?? "reply lost")")
+                    if matches == true { break }
+                    // A lost reply is handled like a mismatch: the part is prepared and sent again once. E6 is never sent
+                    // on anything but a verified F6 02.
+                    if attempt >= 2 { throw SyncFailure(matches == nil ? "No reply from the device" : "The device rejected the file") }
                 }
 
-                try await hooks.session.otaSendFile(url: url, size: part.size) { sent in
-                    hooks.progress(FirmwareProgress(phase: .installing,
-                                                    fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: sent, totalBytes: total),
-                                                    cancelable: true))
+                await hooks.persist(.restarting, index + 1)
+                await hooks.progress(FirmwareProgress(phase: .restarting, fraction: 1, cancelable: false))
+                await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
+                let outcome = try await hooks.session.otaTrigger(target: part.target)
+                if outcome == .refused {
+                    // E6 is never sent again blindly: the part is transferred anew (F6 01, data, F6 02, E6), once.
+                    redos += 1
+                    guard OtaRefusalPolicy.decide(redosDone: redos - 1) == .redoTransfer else {
+                        await say("\(part.target.rawValue): E6 refused again, update not applied")
+                        throw SyncFailure(OtaRefusalPolicy.failureText)
+                    }
+                    await say("\(part.target.rawValue): E6 refused, update not applied; transferring the part again")
+                    continue
                 }
-                await hooks.progress(FirmwareProgress(phase: .installing,
-                                                      fraction: FirmwareProgressMath.overall(completedBytes: base, currentBytes: part.size, totalBytes: total),
-                                                      cancelable: false))
-                await say("\(part.target.rawValue): sent, verifying")
-                let matches = try await hooks.session.otaFinalize()
-                await say("\(part.target.rawValue): device checksum \(matches.map { $0 ? "matches (F6 02)" : "mismatch (F6 03)" } ?? "reply lost")")
-                if matches == true { break }
-                // A lost reply is handled like a mismatch: the part is prepared and sent again once. E6 is never sent
-                // on anything but a verified F6 02.
-                if attempt >= 2 { throw SyncFailure(matches == nil ? "No reply from the device" : "The device rejected the file") }
+                await say("\(part.target.rawValue): link dropped, waiting for the device")
+                break
             }
-
-            await hooks.persist(.restarting, index + 1)
-            await hooks.progress(FirmwareProgress(phase: .restarting, fraction: 1, cancelable: false))
-            await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
-            try await hooks.session.otaTrigger(target: part.target)
-            await say("\(part.target.rawValue): link dropped, waiting for the device")
 
             let triggerAt = Date()
             let deadline = triggerAt.addingTimeInterval(isLast ? FirmwareInstaller.applyWindow : FirmwareInstaller.reconnectWindow)
