@@ -818,16 +818,17 @@ struct LogsView: View {
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
                 Button {
-                    controller.copyLog()
-                    copied = true
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        copied = false
+                    store.copy {
+                        copied = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            copied = false
+                        }
                     }
                 } label: {
-                    Text(copied ? "Copied" : "Copy Log")
+                    Text(store.isCopying ? "Copying…" : (copied ? "Copied" : "Copy Log"))
                 }
-                .disabled(store.isEmpty)
+                .disabled(store.isEmpty || store.isCopying)
                 Spacer()
                 Menu {
                     Button("Start test recording") { controller.runDiagnostic(.startTest) }

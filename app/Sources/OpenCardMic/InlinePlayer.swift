@@ -50,8 +50,20 @@ enum AudioFetcher {
 }
 
 @MainActor
+final class PlaybackProgressModel: ObservableObject {
+    @Published var fraction: Double = 0
+}
+
+@MainActor
 final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var state = InlinePlaybackState()
+    /// Phase and current row. The 250 ms progress ticks do NOT publish through this (rows observing the player stay
+    /// quiet); the fraction is mirrored to `progress`, which only the active row's progress line observes.
+    private(set) var state = InlinePlaybackState() {
+        willSet { if !quietUpdate { objectWillChange.send() } }
+        didSet { if progress.fraction != state.fraction { progress.fraction = state.fraction } }
+    }
+    let progress = PlaybackProgressModel()
+    private var quietUpdate = false
     var keepAliveRunning: () -> Bool = { false }
 
     private var player: AVAudioPlayer?
@@ -188,7 +200,9 @@ final class InlinePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func publishProgress() {
         guard let p = player else { return }
+        quietUpdate = true
         state.progress(position: p.currentTime, duration: p.duration)
+        quietUpdate = false
     }
 
     private func interruption(_ raw: UInt?) {

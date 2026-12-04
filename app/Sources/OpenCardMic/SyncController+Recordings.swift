@@ -5,38 +5,6 @@ enum ServerListLoad: Equatable {
     case more
 }
 
-final class RecordingsCacheStore {
-    private let dir: URL
-    private let queue = DispatchQueue(label: "opencardmic.recordings-cache", qos: .utility)
-
-    init() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        dir = base.appendingPathComponent("OpenCardMic", isDirectory: true)
-            .appendingPathComponent("recordings", isDirectory: true)
-    }
-
-    func load<T: Decodable>(_ type: T.Type, file: String) -> T? {
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent(file)) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
-    }
-
-    func save<T: Encodable>(_ value: T, file: String) {
-        guard let data = try? JSONEncoder().encode(value) else { return }
-        let dir = self.dir
-        queue.async {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: dir.appendingPathComponent(file), options: .atomic)
-        }
-    }
-
-    func remove(file: String) {
-        let url = dir.appendingPathComponent(file)
-        queue.async {
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-}
-
 extension SyncController {
     private static let deviceListingsFile = "device-listings.json"
     private static let serverListFile = "server-list.json"
