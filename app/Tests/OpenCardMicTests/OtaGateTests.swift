@@ -137,4 +137,53 @@ final class OtaGateTests: XCTestCase {
         XCTAssertEqual(OtaPrepareBusyPolicy.pauseNanoseconds, 1_000_000_000)
         XCTAssertEqual(FirmwareReply.parse([0x00]), .notReady(0x00))
     }
+
+    private func pending(_ phase: FirmwarePhase, doneParts: Int) -> PendingInstall {
+        var p = PendingInstall(releaseId: "r", toVersion: FirmwareVersion(major: 99, minor: 29, patch: 41), serial: "S1", phase: phase,
+                               startedAt: Date(timeIntervalSinceReferenceDate: 1000), doneParts: doneParts, totalParts: 1)
+        if phase == .restarting { p.restartedAt = Date(timeIntervalSinceReferenceDate: 1000) }
+        return p
+    }
+
+    func testRefusedE6RollsTheMarkerBackToARetryableFailure() {
+        let m = OtaLifecycle.marker(after: .refused, partIndex: 0)
+        XCTAssertEqual(m.phase, .installing)
+        XCTAssertEqual(m.doneParts, 0)
+        XCTAssertTrue(FirmwareContinuation.failureIsSafe(pendingPhase: m.phase), "the failure may offer Try again")
+        XCTAssertFalse(PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: m.phase), "the record is dropped")
+    }
+
+    func testAcceptedE6KeepsRestartingAndEndsInVerifyingUntilTheVersionIsRead() {
+        let m = OtaLifecycle.marker(after: .applying, partIndex: 0)
+        XCTAssertEqual(m.phase, .restarting)
+        XCTAssertEqual(m.doneParts, 1)
+        XCTAssertFalse(FirmwareContinuation.failureIsSafe(pendingPhase: m.phase), "unknown outcome: verifying, no retry")
+        XCTAssertTrue(PendingInstallResolver.keepsRecordAfterRun(succeeded: false, phase: m.phase))
+        let p = pending(m.phase, doneParts: m.doneParts)
+        let now = Date(timeIntervalSinceReferenceDate: 1060)
+        let old = FirmwareVersion(major: 99, minor: 29, patch: 40)
+        XCTAssertNil(PendingInstallResolver.resolve(p, serial: "S1", deviceVersion: old, now: now), "within the grace: still verifying")
+        XCTAssertEqual(PendingInstallResolver.resolve(p, serial: "S1", deviceVersion: p.toVersion, now: now), .updated(p.toVersion))
+    }
+
+    func testARolledBackMarkerNeverResolvesAsRestarting() {
+        let m = OtaLifecycle.marker(after: .refused, partIndex: 0)
+        let p = pending(m.phase, doneParts: m.doneParts)
+        let old = FirmwareVersion(major: 99, minor: 29, patch: 40)
+        XCTAssertEqual(PendingInstallResolver.resolve(p, serial: "S1", deviceVersion: old, now: Date(timeIntervalSinceReferenceDate: 1060)), .notFinished)
+        XCTAssertFalse(FirmwareContinuation.isAwaitingPairing(pending: p, serial: "S1", now: Date(timeIntervalSinceReferenceDate: 1060)))
+    }
+
+    func testInstallerRollsTheMarkerBackBeforeDecidingOnARefusal() throws {
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]
+        guard let dir = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("FirmwareInstaller.swift").path) }) else { throw XCTSkip("source not found") }
+        let installer = try String(contentsOf: dir.appendingPathComponent("FirmwareInstaller.swift"), encoding: .utf8)
+        let r = try XCTUnwrap(installer.range(of: "if outcome == .refused"))
+        let tail = String(installer[r.lowerBound...].prefix(500))
+        let rollback = try XCTUnwrap(tail.range(of: "hooks.persist(rolledBack.phase"))
+        let decide = try XCTUnwrap(tail.range(of: "OtaRefusalPolicy.decide"))
+        XCTAssertTrue(rollback.lowerBound < decide.lowerBound)
+        XCTAssertTrue(installer.contains("await hooks.persist(.restarting, index + 1)"), "still saved before E6 for a real apply")
+    }
 }

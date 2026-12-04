@@ -99,6 +99,8 @@ actor FirmwareInstaller {
                 await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
                 let outcome = try await hooks.session.otaTrigger(target: part.target)
                 if outcome == .refused {
+                    let rolledBack = OtaLifecycle.marker(after: outcome, partIndex: index)
+                    await hooks.persist(rolledBack.phase, rolledBack.doneParts)
                     // The session already asked twice (the second after a short pause): the part is transferred anew (F6 01, data, F6 02, E6), once.
                     redos += 1
                     guard OtaRefusalPolicy.decide(redosDone: redos - 1) == .redoTransfer else {

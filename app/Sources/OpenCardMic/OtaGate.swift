@@ -25,6 +25,18 @@ enum OtaTriggerReply {
     static let refusalWindow: Double = 1.5
 }
 
+/// The install-lifecycle marker around E6. `.restarting` is saved before E6 so that an app kill during a real apply
+/// still resolves to "verifying"; a terminal refusal means nothing was applied, so the marker goes back to `.installing`
+/// (a clean, retryable failure) instead of staying `.restarting`.
+enum OtaLifecycle {
+    static func marker(after outcome: OtaTriggerOutcome, partIndex: Int) -> (phase: FirmwarePhase, doneParts: Int) {
+        switch outcome {
+        case .applying: return (.restarting, partIndex + 1)
+        case .refused: return (.installing, partIndex)
+        }
+    }
+}
+
 /// A refused E6 is never repeated. The part is transferred again (F6 01, data, F6 02, E6) once; a second refusal fails.
 enum OtaRefusalPolicy {
     static let maxRedos = 1
