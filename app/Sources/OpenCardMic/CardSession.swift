@@ -49,6 +49,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var cachedCaps: (firmware: String, bits: UInt8)?
     /// The B4 flag byte of the last B3 reply (6-byte reply), for the same firmware version. Not persisted: read again when needed.
     private var cachedFlagMask: (firmware: String, mask: UInt8?)?
+    private var cachedCueMask: (firmware: String, mask: UInt8?)?
+    /// The cue bits of the last B3 read on this link: what `send` lets B1/B2 frames use.
+    private(set) var currentCueMask: UInt8 = 0
     /// A heartbeat that was refused for a pending update (02) or stopped by a fault (04) is armed again at the next
     /// foreground. Once per link for a fault, so there is never a retry loop.
     private(set) var heartbeatRearmWanted = false
@@ -590,7 +593,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private func send(_ frame: [UInt8], scope: CommandScope = .read) async throws {
         if let e = terminalError { throw e }
         try Task.checkCancellation()
-        try CardProtocol.validate(frame, scope: scope)
+        try CardProtocol.validate(frame, scope: scope, cueMask: currentCueMask)
         guard let p = peripheral, let ch = chars[CardProtocol.char(3)] else {
             throw SyncFailure("No connection for writing")
         }
@@ -828,7 +831,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// The B3 bits remembered for this link's device (nil when never read), for UI that needs no new exchange.
     var knownCaps: DeviceCaps? {
         guard let c = cachedCaps else { return nil }
-        return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0)
+        let cue = cachedCueMask.flatMap { $0.firmware == c.firmware ? $0.mask : nil }
+        return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0, cueMask: cue)
     }
 
     var isRecordingKnown: Bool { return lastRecordState?.state == .recording }
@@ -852,7 +856,11 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// no failure is thrown. `recording` overrides the last known record state (a stop that was just confirmed).
     func playCue(_ cue: CardCue, recording: Bool? = nil) async {
         guard isOpen, lockKnowledge == .lockCapable else { return }
-        let caps = await capabilities(firmware: knownFirmware ?? freshHandshakeInfo?.0.version)
+        let firmware = knownFirmware ?? freshHandshakeInfo?.0.version
+        var caps = await capabilities(firmware: firmware)
+        // Caps restored from the stored record carry no cue byte: one B3 read learns it (an older reply means none).
+        if let c = caps, c.cueMask == nil, c.led || c.vibrate { caps = await queryCapabilities(firmware: firmware) ?? c }
+        currentCueMask = caps?.cues ?? 0
         let frames = CardCuePolicy.frames(cue, knowledge: lockKnowledge, linkOpen: isOpen, caps: caps,
                                           recording: recording ?? isRecordingKnown)
         for frame in frames {
@@ -940,6 +948,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
             else { cachedCaps = ("", caps?.bits ?? 0) }
             cachedFlagMask = (firmware ?? "", caps?.flagMask)
+            var caps = caps
+            if caps != nil, caps?.cueMask == nil { caps?.cueMask = 0 }
+            cachedCueMask = (firmware ?? "", caps?.cueMask)
             return caps
         } catch {
             if !isCancellationError(error) { log("Capability query failed: \(error.localizedDescription)") }
@@ -951,7 +962,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private func capabilities(firmware: String?) async -> DeviceCaps? {
         if let c = cachedCaps, let f = firmware, c.firmware == f {
             let mask = cachedFlagMask.flatMap { $0.firmware == f ? $0.mask : nil }
-            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0, flagMask: mask)
+            let cue = cachedCueMask.flatMap { $0.firmware == f ? $0.mask : nil }
+            return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0, flagMask: mask, cueMask: cue)
         }
         return await queryCapabilities(firmware: firmware)
     }

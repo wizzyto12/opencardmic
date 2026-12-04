@@ -113,6 +113,7 @@ final class SyncController: ObservableObject {
     var lastFirmwareVerdict: Date?
     var lastPairPresses: Int?
     var runUserInitiated = false
+    var syncProgressSentAt: Date?
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
     var backgroundBeats = BackgroundBeatCounter()
@@ -1528,6 +1529,7 @@ final class SyncController: ObservableObject {
                 log("BLE error: \(error.localizedDescription)")
             }
         }
+        await syncProgressEnd()
         if o.bleError == nil && s.isOpen && control.isCurrent(gen) && (cleanup.enabled || persistentWanted) {
             o.linkHeld = true
         } else {
@@ -1634,6 +1636,7 @@ final class SyncController: ObservableObject {
                 continue
             }
             status = "Downloading from device"
+            syncProgressTick()
             updateRow(id, .downloading(0))
             rate.reset()
             rate.add(bytes: 0, at: Date().timeIntervalSinceReferenceDate)
@@ -1648,6 +1651,7 @@ final class SyncController: ObservableObject {
             let part = dir.appendingPathComponent(f.name + ".part")
             do {
                 let received = try await session.fetch(name: f.name, expectedSize: expected, part: part) { [weak self] n in
+                    self?.syncProgressTick()
                     self?.publishProgress(id: id, received: n, total: total, index: i + 1, count: count)
                 }
                 if Task.isCancelled || !control.isCurrent(gen) {

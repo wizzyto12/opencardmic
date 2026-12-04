@@ -127,7 +127,7 @@ enum CardProtocol {
     // F6 02 and E6 <01|02|03>, plus the pre-install switch-offs E4 / E4 00 (USB disk mode) and F3 / F3 00 (Wi-Fi), query and off only. The lock opcodes A5 <32-byte key>, A6 and A7 <32-byte HMAC> are allowed only with scope `.lock`, used by the unlock step in
     // CardSession alone; A3 (read-only counters) is allowed with an empty payload. Everything else stays forbidden.
     @discardableResult
-    static func validate(_ frame: [UInt8], scope: CommandScope = .read) throws -> [UInt8] {
+    static func validate(_ frame: [UInt8], scope: CommandScope = .read, cueMask: UInt8 = 0) throws -> [UInt8] {
         guard let op = frame.first else {
             throw ForbiddenCommand("empty command")
         }
@@ -163,8 +163,8 @@ enum CardProtocol {
             // B0 queries (no payload) or sets the 2-bit mask. Only bits 0 and 1 exist.
             ok = payload.isEmpty || (payload.count == 1 && payload[0] <= 0x03)
         case CardCue.opVibrate, CardCue.opLed:
-            // Card cues: B1 <id> [ms hi lo], B2 <colour> <mode> <ticks>, range-checked by CardCueFrameCheck.
-            ok = CardCueFrameCheck.isValid(frame)
+            // Card cues: B1 <id> [ms hi lo], B2 <colour> <mode> <ticks>, range-checked by CardCueFrameCheck; B2 modes 3-4 and B1 id 4 only with the matching B3 cue bit.
+            ok = CardCueFrameCheck.isValid(frame, cueMask: cueMask)
         case opCapability, opRtcRead, CardDiag.op:
             ok = payload.isEmpty
         case CardDiagPages.op:

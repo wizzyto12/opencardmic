@@ -56,6 +56,23 @@ extension SyncController {
         }
     }
 
+    /// While files download the card shows a slow blue flash; this refreshes it before it lapses. Fire and forget.
+    func syncProgressTick() {
+        let now = Date()
+        guard CardCuePolicy.shouldRefreshProgress(lastSent: syncProgressSentAt, now: now) else { return }
+        syncProgressSentAt = now
+        let rec = cardIsRecordingNow
+        Task { [weak self] in await self?.cardCue(.syncProgress, recording: rec) }
+    }
+
+    /// The download phase is over (finished, failed or stopped): the card's own light takes over again.
+    func syncProgressEnd() async {
+        guard syncProgressSentAt != nil else { return }
+        syncProgressSentAt = nil
+        let rec = cardIsRecordingNow
+        await Task { [weak self] in await self?.cardCue(.syncProgressEnd, recording: rec) }.value
+    }
+
     /// "Find device" is offered only for a selected, connected, unlocked card that reports an LED.
     var findAvailable: Bool {
         guard !UIFixture.active, let s = cachedSession, selectedCard != nil, !selectedReleased, !accessLimited,

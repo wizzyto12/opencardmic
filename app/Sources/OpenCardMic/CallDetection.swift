@@ -43,6 +43,17 @@ struct DeviceCaps: Equatable {
     var maxLedDur: UInt8
     /// B3 payload byte 5 (firmware s9q and later, a 6-byte reply): the B4 flag bits the card accepts. nil on shorter replies.
     var flagMask: UInt8? = nil
+    /// B3 payload byte 6 (firmware s9u and later, a 7-byte reply): the cue capabilities. nil on shorter replies.
+    var cueMask: UInt8? = nil
+
+    /// The cue bits with an absent byte read as none.
+    var cues: UInt8 { return cueMask ?? 0 }
+    /// B2 modes 3 (one flash every 2 s) and 4 (double flash every 2 s).
+    var cueSlowModes: Bool { return cues & 0x01 != 0 }
+    /// B1 id 4: three short buzzes.
+    var cueThreeBuzz: Bool { return cues & 0x02 != 0 }
+    /// The card plays its own cues for pairing and OTA; the app must not repeat the update-failure cue.
+    var cueAutonomous: Bool { return cues & 0x04 != 0 }
 
     var haptics: Bool { return bits & 0x01 != 0 }
     var vibrate: Bool { return bits & 0x02 != 0 }
@@ -62,7 +73,7 @@ struct DeviceCaps: Equatable {
     static func parse(_ payload: [UInt8]?) -> DeviceCaps? {
         guard let p = payload, p.count >= 2 else { return nil }
         return DeviceCaps(version: p[0], bits: p[1], maxVib: p.count > 2 ? p[2] : 0, maxLedDur: p.count > 3 ? p[3] : 0,
-                          flagMask: p.count > 4 ? p[4] : nil)
+                          flagMask: p.count > 4 ? p[4] : nil, cueMask: p.count > 5 ? p[5] : nil)
     }
 }
 

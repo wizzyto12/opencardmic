@@ -12,13 +12,15 @@ enum CardCue: Equatable {
     /// "Find device": ten seconds of yellow flashes and two short buzzes.
     case find
     case cancelFind
+    case syncProgress
+    case syncProgressEnd
 
     static let opVibrate: UInt8 = 0xB1
     static let opLed: UInt8 = 0xB2
 
     enum Colour: UInt8 { case red = 0, green, blue, yellow, white, magenta }
-    enum LedMode: UInt8 { case solid = 0, blink400, blink200 }
-    enum Buzz: UInt8 { case cancel = 0, long = 1, twoShort = 2, custom = 3 }
+    enum LedMode: UInt8 { case solid = 0, blink400, blink200, flash2s, doubleFlash2s }
+    enum Buzz: UInt8 { case cancel = 0, long = 1, twoShort = 2, custom = 3, threeShort = 4 }
 
     /// One frame sent to the card; B2 frames need the LED capability bit, B1 frames the vibrate bit.
     struct Step: Equatable {
@@ -39,8 +41,8 @@ enum CardCue: Equatable {
         return Step(frame: [opVibrate, b.rawValue])
     }
 
-    /// The frames of the cue in sending order (LED first, then vibration).
-    var steps: [Step] {
+    /// The frames of the cue in sending order (LED first, then vibration), for what the card reports it can do.
+    func steps(caps: DeviceCaps) -> [Step] {
         switch self {
         case .pairingSucceeded:
             return [CardCue.led(.green, .solid, ticks: 3), CardCue.buzz(.twoShort)]
@@ -51,11 +53,16 @@ enum CardCue: Equatable {
         case .updateSucceeded:
             return [CardCue.led(.green, .blink200, ticks: 6), CardCue.buzz(.twoShort)]
         case .updateFailed:
-            return [CardCue.led(.red, .blink200, ticks: 6), CardCue.buzz(.long)]
+            if caps.cueAutonomous { return [] }
+            return [CardCue.led(.red, .blink200, ticks: 6), CardCue.buzz(caps.cueThreeBuzz ? .threeShort : .long)]
         case .find:
-            return [CardCue.led(.yellow, .blink200, ticks: 50), CardCue.buzz(.twoShort)]
+            return [CardCue.led(.yellow, .blink200, ticks: 50), CardCue.buzz(caps.cueThreeBuzz ? .threeShort : .twoShort)]
         case .cancelFind:
             return [CardCue.ledRelease(), CardCue.buzz(.cancel)]
+        case .syncProgress:
+            return caps.cueSlowModes ? [CardCue.led(.blue, .flash2s, ticks: 150)] : []
+        case .syncProgressEnd:
+            return caps.cueSlowModes ? [CardCue.ledRelease()] : []
         }
     }
 
@@ -68,6 +75,8 @@ enum CardCue: Equatable {
         case .updateFailed: return "update failed"
         case .find: return "find"
         case .cancelFind: return "cancel find"
+        case .syncProgress: return "sync in progress"
+        case .syncProgressEnd: return "sync progress end"
         }
     }
 }
@@ -80,13 +89,13 @@ enum CardCuePolicy {
     static func frames(_ cue: CardCue, knowledge: LockKnowledge, linkOpen: Bool, caps: DeviceCaps?, recording: Bool) -> [[UInt8]] {
         guard linkOpen, knowledge == .lockCapable, let caps = caps else { return [] }
         var out: [[UInt8]] = []
-        for step in cue.steps {
+        for step in cue.steps(caps: caps) {
             if step.isLed {
                 if recording || !caps.led { continue }
             } else if !caps.vibrate {
                 continue
             }
-            out.append(step.frame)
+            if CardCueFrameCheck.isValid(step.frame, cueMask: caps.cues) { out.append(step.frame) }
         }
         return out
     }
@@ -101,6 +110,14 @@ enum CardCuePolicy {
     /// The "sync finished" flash follows a sync that fetched something, or any sync the user started.
     static func syncCueWanted(downloaded: Int, userInitiated: Bool) -> Bool {
         return downloaded >= 1 || userInitiated
+    }
+
+    /// The download keeps the "sync in progress" light alive: at most every 25 s (the cue lasts 30 s).
+    static let progressRefresh: TimeInterval = 25
+
+    static func shouldRefreshProgress(lastSent: Date?, now: Date) -> Bool {
+        guard let last = lastSent else { return true }
+        return now < last || now.timeIntervalSince(last) >= progressRefresh
     }
 
     /// How long a cue waits for the card's reply, per frame. A cue never holds anything up for longer.
@@ -159,12 +176,13 @@ enum CardCueReply: Equatable {
 
 /// Allowlist check for the B1/B2 frames `CardProtocol.validate` lets through.
 enum CardCueFrameCheck {
-    static func isValid(_ frame: [UInt8]) -> Bool {
+    static func isValid(_ frame: [UInt8], cueMask: UInt8 = 0) -> Bool {
         guard let op = frame.first else { return false }
         let p = Array(frame.dropFirst())
         switch op {
         case CardCue.opVibrate:
-            guard let id = p.first, id <= CardCue.Buzz.custom.rawValue else { return false }
+            let maxId = cueMask & 0x02 != 0 ? CardCue.Buzz.threeShort.rawValue : CardCue.Buzz.custom.rawValue
+            guard let id = p.first, id <= maxId else { return false }
             if id == CardCue.Buzz.custom.rawValue {
                 guard p.count == 3 else { return false }
                 let ms = Int(p[1]) << 8 | Int(p[2])
@@ -173,7 +191,8 @@ enum CardCueFrameCheck {
             return p.count == 1
         case CardCue.opLed:
             guard p.count == 3 else { return false }
-            return p[0] <= CardCue.Colour.magenta.rawValue && p[1] <= CardCue.LedMode.blink200.rawValue && p[2] <= 150
+            let maxMode = cueMask & 0x01 != 0 ? CardCue.LedMode.doubleFlash2s.rawValue : CardCue.LedMode.blink200.rawValue
+            return p[0] <= CardCue.Colour.magenta.rawValue && p[1] <= maxMode && p[2] <= 150
         default:
             return false
         }

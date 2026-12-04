@@ -22,7 +22,7 @@ final class CardCueTests: XCTestCase {
     func testEveryCueFrameIsAllowedByTheProtocolAllowlist() throws {
         let cues: [CardCue] = [.pairingSucceeded, .recordingStopped, .syncFinished, .updateSucceeded, .updateFailed, .find, .cancelFind]
         for cue in cues {
-            for step in cue.steps { XCTAssertNoThrow(try CardProtocol.validate(step.frame), "\(cue)") }
+            for step in cue.steps(caps: allCaps) { XCTAssertNoThrow(try CardProtocol.validate(step.frame), "\(cue)") }
         }
         XCTAssertNoThrow(try CardProtocol.validate(CardCue.buzz(.custom, ms: 500).frame))
         XCTAssertEqual(CardCue.buzz(.custom, ms: 500).frame, [0xB1, 3, 0x01, 0xF4])
@@ -106,5 +106,76 @@ final class CardCueTests: XCTestCase {
         XCTAssertTrue(AppHaptics.pressIncreased(previous: 1, now: 2))
         XCTAssertFalse(AppHaptics.pressIncreased(previous: 2, now: 2))
         XCTAssertFalse(AppHaptics.pressIncreased(previous: 4, now: 0))
+    }
+
+    private func caps(cue: UInt8?, bits: UInt8 = 0x0F) -> DeviceCaps {
+        return DeviceCaps(version: 1, bits: bits, maxVib: 4, maxLedDur: 150, flagMask: 5, cueMask: cue)
+    }
+
+    func testB3ParsesFiveAndSixPayloadByteReplies() {
+        let long = DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x05, 0x07])
+        XCTAssertEqual(long?.cueMask, 7)
+        XCTAssertEqual(long?.flagMask, 5)
+        XCTAssertEqual(long?.cueSlowModes, true)
+        XCTAssertEqual(long?.cueThreeBuzz, true)
+        XCTAssertEqual(long?.cueAutonomous, true)
+        let old = DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x05])
+        XCTAssertNil(old?.cueMask)
+        XCTAssertEqual(old?.cues, 0)
+        XCTAssertEqual(old?.cueSlowModes, false)
+        XCTAssertEqual(DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96])?.cues, 0)
+        XCTAssertEqual(DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x05, 0x02])?.cueThreeBuzz, true)
+        XCTAssertEqual(DeviceCaps.parse([0x01, 0xFF, 0x04, 0x96, 0x05, 0x02])?.cueSlowModes, false)
+    }
+
+    func testNewFramesAreGatedByTheirBits() {
+        XCTAssertThrowsError(try CardProtocol.validate([0xB2, 4, 3, 150]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB2, 4, 4, 150]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB1, 4]))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB2, 4, 3, 150], cueMask: 0x02))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB1, 4], cueMask: 0x01))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB2, 2, 3, 150], cueMask: 0x01))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB2, 2, 4, 150], cueMask: 0x01))
+        XCTAssertNoThrow(try CardProtocol.validate([0xB1, 4], cueMask: 0x02))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB2, 2, 5, 150], cueMask: 0x07))
+        XCTAssertThrowsError(try CardProtocol.validate([0xB1, 5], cueMask: 0x07))
+        let none = CardCuePolicy.frames(.syncProgress, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x06), recording: false)
+        XCTAssertEqual(none, [])
+        let some = CardCuePolicy.frames(.syncProgress, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x01), recording: false)
+        XCTAssertEqual(some, [[0xB2, 2, 3, 150]])
+        XCTAssertEqual(CardCuePolicy.frames(.syncProgress, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: nil), recording: false), [])
+        XCTAssertEqual(CardCuePolicy.frames(.syncProgressEnd, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x01), recording: false), [[0xB2, 4, 0, 0]])
+        XCTAssertEqual(CardCuePolicy.frames(.syncProgressEnd, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0), recording: false), [])
+        XCTAssertEqual(CardCuePolicy.frames(.syncProgress, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x01), recording: true), [])
+        XCTAssertEqual(CardCuePolicy.frames(.syncProgress, knowledge: .stock, linkOpen: true, caps: caps(cue: 0x01), recording: false), [])
+    }
+
+    func testThreeBuzzReplacesTheFallbackOnlyWithItsBit() {
+        func f(_ cue: CardCue, _ mask: UInt8?) -> [[UInt8]] {
+            return CardCuePolicy.frames(cue, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: mask), recording: false)
+        }
+        XCTAssertEqual(f(.find, nil), [[0xB2, 3, 2, 50], [0xB1, 2]])
+        XCTAssertEqual(f(.find, 0x02), [[0xB2, 3, 2, 50], [0xB1, 4]])
+        XCTAssertEqual(f(.updateFailed, nil), [[0xB2, 0, 2, 6], [0xB1, 1]])
+        XCTAssertEqual(f(.updateFailed, 0x02), [[0xB2, 0, 2, 6], [0xB1, 4]])
+        XCTAssertEqual(f(.updateSucceeded, 0x07), [[0xB2, 1, 2, 6], [0xB1, 2]])
+    }
+
+    func testAutonomousCardSkipsTheAppsOwnUpdateFailureCue() {
+        for mask in [UInt8(0x04), 0x05, 0x06, 0x07] {
+            XCTAssertEqual(CardCuePolicy.frames(.updateFailed, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: mask), recording: false), [], "mask \(mask)")
+        }
+        XCTAssertFalse(CardCuePolicy.frames(.updateFailed, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x03), recording: false).isEmpty)
+        XCTAssertFalse(CardCuePolicy.frames(.updateSucceeded, knowledge: .lockCapable, linkOpen: true, caps: caps(cue: 0x04), recording: false).isEmpty)
+    }
+
+    func testSyncProgressRefreshTiming() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 1000)
+        XCTAssertTrue(CardCuePolicy.shouldRefreshProgress(lastSent: nil, now: t0))
+        XCTAssertFalse(CardCuePolicy.shouldRefreshProgress(lastSent: t0, now: t0.addingTimeInterval(1)))
+        XCTAssertFalse(CardCuePolicy.shouldRefreshProgress(lastSent: t0, now: t0.addingTimeInterval(24.9)))
+        XCTAssertTrue(CardCuePolicy.shouldRefreshProgress(lastSent: t0, now: t0.addingTimeInterval(25)))
+        XCTAssertTrue(CardCuePolicy.shouldRefreshProgress(lastSent: t0, now: t0.addingTimeInterval(-5)))
+        XCTAssertLessThan(CardCuePolicy.progressRefresh, 30)
     }
 }
