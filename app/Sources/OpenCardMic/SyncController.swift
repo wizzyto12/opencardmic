@@ -269,6 +269,10 @@ final class SyncController: ObservableObject {
     var serverListLoad: ServerListLoad?
     var serverListSeq = 0
     var serverListDirty = false
+    var stopPlan = StopSyncPlan()
+    var stopSyncTask: Task<Void, Never>?
+    var listPoll = ServerListPoll()
+    var listPollTask: Task<Void, Never>?
     var serverLoadMoreFailed = false
     let recordingsStore = RecordingsCacheStore()
     private var inventoryTask: Task<Void, Never>?
@@ -336,6 +340,9 @@ final class SyncController: ObservableObject {
         }
         s.onDeviceStoppedRecording = { [weak self] reply in
             self?.deviceStoppedRecording(reply)
+        }
+        s.onRecordingStopCompleted = { [weak self] stopped in
+            self?.noteRecordingStopped(stopped)
         }
         cachedSession = s
         return s
@@ -513,6 +520,7 @@ final class SyncController: ObservableObject {
         }
         applyIdleTimer()
         updateTimer()
+        if new == .active { startListPoll() } else if new == .background { stopListPoll() }
         switch LifecyclePolicy.action(from: old, to: new) {
         case .stopRun:
             if addPhase != nil { cancelAddCard() }
@@ -1779,6 +1787,7 @@ final class SyncController: ObservableObject {
                 receipts.add(server: serverKeys().first ?? "", serial: id.cardSerial, name: id.name, size: job.size, sha256: sha)
                 scheduleReceiptSave()
                 confirmedOnServer.insert(id.key)
+                if listPoll.allowsRefreshAfterUpload(at: Date()) { refreshServerList() }
                 if inventory.complete(job) {
                     if let err = await storage.remove(job.url) {
                         inventory.commit(id: id, url: job.url, size: job.size)
