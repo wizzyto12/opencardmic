@@ -82,6 +82,7 @@ struct ContentView: View {
             if FlowCoordinator.setupShouldOpenForPairing(flowInputs) { setupEntry = .pairAgain }
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
+            controller.startStatusLoop()
         }
     }
 

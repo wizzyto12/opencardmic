@@ -90,6 +90,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private(set) var streamModeSet = false
     var onLivePacket: (@MainActor ([UInt8]) -> Void)?
     var onRecordStateFrame: (@MainActor (RecordStateReport) -> Void)?
+    /// A battery (E1) or USB-disk (21) frame: seen by the app first, then still delivered to a request waiting for it.
+    var onLiveFrame: (@MainActor (CardPush) -> Void)?
     /// The haptics mask to give a supporting device after every unlock (nil: leave the device alone).
     var hapticsMask: UInt8?
     /// Set by the controller from the device's record.
@@ -1691,6 +1693,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         let shown = bytes.count > 40 ? Array(bytes[0..<40]) : bytes
         log("<- \(CardProtocol.hex(shown))\(bytes.count > 40 ? " … (\(bytes.count) B)" : "")")
+        if let frame = LiveTelemetry.parse(op: op, payload: payload) { onLiveFrame?(frame) }
         deliver(op, payload)
     }
 }

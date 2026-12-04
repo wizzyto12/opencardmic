@@ -657,6 +657,7 @@ extension SyncController {
                                    scan: BackgroundLinkPolicy.allowScan(wanted: failures > 0 && failures % 3 == 0, background: background))
                 failures = 0
                 log("Device connected and kept open")
+                statusReadSoon()
                 evaluateCallSoon()
             } catch {
                 if Task.isCancelled || isCancellationError(error) { break }

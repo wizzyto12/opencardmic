@@ -56,6 +56,14 @@ final class SyncController: ObservableObject {
         }
     }
     @Published var cardMeta: [String: CardMeta]
+    /// A recording the device reports right now, per serial. Cleared when the link drops.
+    @Published var liveRecording: [String: LiveRecording] = [:]
+    var statusTask: Task<Void, Never>?
+    var statusConnectFailures = 0
+    var lastStatusConnectAttempt: Date?
+    var statusStorageDue = false
+    var statusOpTask: Task<Void, Never>?
+    var lastStatusRead: Date?
     @Published private(set) var releasedSerials: Set<String>
     @Published private(set) var addPhase: AddPhase?
     /// The device search has ended (candidates shown while it ran are not final until then).
@@ -295,7 +303,9 @@ final class SyncController: ObservableObject {
         // configureDeviceFeatures) and a first pairing.
         s.onColorSeen = { [weak self] serial, color in self?.cardColorSeen(serial: serial, color: color) }
         s.onLivePacket = { [weak self] bytes in self?.liveStreamer.feed(bytes) }
+        s.onLiveFrame = { [weak self] frame in self?.liveFrame(frame) }
         s.onRecordStateFrame = { [weak self] report in
+            self?.liveFrame(.record(report))
             // The card's file name travels in the state push; the stream is linked to it before it ends.
             self?.liveStreamer.noteCardFilename(report.filename)
             guard report.state.isIdle else { return }
@@ -304,6 +314,7 @@ final class SyncController: ObservableObject {
         }
         s.onLinkLost = { [weak self] in
             self?.heartbeatDeclined = false
+            self?.liveRecording = [:]
             self?.linkLost()
         }
         s.onLockStatus = { [weak self] serial, status in
@@ -317,7 +328,7 @@ final class SyncController: ObservableObject {
                 me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)")
                 me.readCardDiagnostics(reason: "heartbeat gap")
             }
-            me.feedBattery(serial: me.selectedSerial, level: Int(frame.battery), charging: me.chargeMemory.chargingNow(at: Date()), usb: false)
+            me.liveFrame(.heartbeat(battery: Int(frame.battery), recordState: Int(frame.recState)))
             me.deviceWoke(heartbeat: true)
         }
         s.onAnyUpdate = { [weak self] in self?.deviceWoke(heartbeat: false) }
@@ -335,6 +346,7 @@ final class SyncController: ObservableObject {
             self?.refreshFeatures()
         }
         s.onDeviceStoppedRecording = { [weak self] reply in
+            self?.liveFrame(.record(RecordStateReport(state: .idle, durationS: nil, filename: reply.filename)))
             self?.deviceStoppedRecording(reply)
         }
         cachedSession = s
@@ -513,6 +525,7 @@ final class SyncController: ObservableObject {
         }
         applyIdleTimer()
         updateTimer()
+        if new == .active { startStatusLoop() } else if new == .background { stopStatusLoop() }
         switch LifecyclePolicy.action(from: old, to: new) {
         case .stopRun:
             if addPhase != nil { cancelAddCard() }
@@ -1316,7 +1329,12 @@ final class SyncController: ObservableObject {
             // A sync can be preempted by a call or a firmware update; its lease is released when the run ends.
             guard let token = deviceLease.tryAcquire(.sync, onPreempt: { [weak self] by in
                 self?.requestStop(by == .firmware ? .firmware : .preemptedByCall)
-            }) else { return }
+            }) else {
+                if deviceLease.isHeld(by: .status) {
+                    yieldStatus { [weak self] in self?.startRun(mode, userInitiated: userInitiated) }
+                }
+                return
+            }
             syncLease = token
         }
         let gen = control.begin()

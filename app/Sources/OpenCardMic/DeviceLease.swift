@@ -1,11 +1,12 @@
 import Foundation
 
-/// Who wants the single link to the device. Higher rank wins: firmware > call > pair/add > probe/diagnostics/snapshot > sync.
+/// Who wants the single link to the device. Higher rank wins: firmware > call > pair/add > probe/diagnostics/snapshot > sync > status.
 enum DeviceOp: Equatable {
-    case sync, probe, diagnostics, snapshot, pair, add, call, firmware
+    case status, sync, probe, diagnostics, snapshot, pair, add, call, firmware
 
     var rank: Int {
         switch self {
+        case .status: return 0
         case .sync: return 1
         case .probe, .diagnostics, .snapshot: return 2
         case .pair, .add: return 3

@@ -68,6 +68,11 @@ enum Copy {
         static let chargingOnUSB = "Charging · On USB"
     }
 
+    enum Record {
+        static let recording = "Recording"
+        static let paused = "Paused"
+    }
+
     enum Live {
         static let toggle = "Live audio"
         static let footer = "The device keeps the full recording."

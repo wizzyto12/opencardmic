@@ -38,6 +38,7 @@ extension SyncController {
     func deviceInfoRead(serial: String?, info: DeviceInfo) {
         guard let serial = serial, pairedCards.contains(where: { $0.serial == serial }) else { return }
         recordMeta(serial: serial, info: info, storage: nil)
+        liveRecordFromRead(serial: serial, recordState: info.recState)
     }
 
     func cardLockChanged(from old: CardLockStatus) {

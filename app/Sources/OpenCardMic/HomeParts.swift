@@ -212,6 +212,7 @@ struct DeviceIdentityInfo: Equatable {
     var battery: Int?
     var indicator: ChargeIndicator?
     var storage: StorageInfo?
+    var recording: LiveRecording?
 }
 
 /// The device as one object: its tilted coloured card art (120 pt, 90 pt at accessibility sizes), name, battery and
@@ -234,6 +235,7 @@ struct DeviceIdentityView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if showsMetrics {
                 battery
+                recording
                 if showsStorage { storage }
             }
         }
@@ -274,6 +276,25 @@ struct DeviceIdentityView: View {
     }
 
     @ViewBuilder
+    private var recording: some View {
+        if let r = info.recording {
+            HStack(spacing: 6) {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 8))
+                    .foregroundColor(r.state == .recording ? .red : .secondary)
+                    .accessibilityHidden(true)
+                Text(r.state == .recording ? Copy.Record.recording : Copy.Record.paused)
+                if r.state == .recording, let start = r.startedAt {
+                    Text(start, style: .timer).monospacedDigit()
+                }
+            }
+            .font(.footnote)
+            .foregroundColor(.secondary)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    @ViewBuilder
     private var storage: some View {
         if let snap = info.storage {
             Text(Fmt.storageCompact(snap))
@@ -293,7 +314,8 @@ extension DeviceIdentityInfo {
                   battery: meta?.battery,
                   indicator: meta?.battery == nil ? nil
                       : ChargeIndicator.make(charging: meta?.charging, usb: meta?.usb, at: meta?.batteryAt, now: Date()),
-                  storage: meta?.storage?.info)
+                  storage: meta?.storage?.info,
+                  recording: controller.selectedSerial.flatMap { controller.liveRecording[$0] })
     }
 }
 
