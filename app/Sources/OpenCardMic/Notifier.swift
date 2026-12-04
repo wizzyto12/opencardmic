@@ -26,6 +26,15 @@ enum Notifier {
         _ = done.wait(timeout: .now() + 1.5)
     }
 
+    /// A quiet notification that fires `delay` seconds from now. The same identifier replaces the pending one.
+    static func schedule(id: String, title: String, body: String, after delay: TimeInterval) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, delay), repeats: false)
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: trigger)) { _ in }
+    }
+
     static func remove(id: String) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])

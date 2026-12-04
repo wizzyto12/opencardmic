@@ -136,6 +136,6 @@ final class SheetMotionTests: XCTestCase {
         XCTAssertEqual(Copy.DeviceInfo.checkFailed, "Couldn't check for updates.")
         XCTAssertEqual(Copy.DeviceInfo.checking, "Checking…")
         XCTAssertEqual(Copy.Calls.closedTitle, "Call recording is off")
-        XCTAssertEqual(Copy.Calls.closedBody, "OpenCardMic was closed. Open it to keep recording calls.")
+        XCTAssertEqual(Copy.Calls.closedBody, "Open OpenCardMic to turn it back on.")
     }
 }

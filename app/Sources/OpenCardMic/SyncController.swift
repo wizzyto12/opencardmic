@@ -62,6 +62,8 @@ final class SyncController: ObservableObject {
     var statusConnectFailures = 0
     var lastStatusConnectAttempt: Date?
     var statusStorageDue = false
+    var deadMan = DeadManSwitch()
+    var deadManTask: Task<Void, Never>?
     var statusOpTask: Task<Void, Never>?
     var lastStatusRead: Date?
     @Published private(set) var releasedSerials: Set<String>
@@ -532,6 +534,7 @@ final class SyncController: ObservableObject {
         }
         applyIdleTimer()
         updateTimer()
+        deadManTouch(force: true)
         if new == .active {
             startStatusLoop()
             startListPoll()
@@ -540,12 +543,9 @@ final class SyncController: ObservableObject {
             stopListPoll()
         }
         switch LifecyclePolicy.action(from: old, to: new) {
-        case .stopRun:
+        case .enterBackground:
             if addPhase != nil { cancelAddCard() }
-            if runMode != nil {
-                beginBackgroundCleanup()
-                requestStop(.background)
-            }
+            if runMode != nil { beginBackgroundCleanup() }
         case .resume:
             wakeDiagnostics.foreground()
             recheckFirmwareOnForeground()
@@ -564,7 +564,7 @@ final class SyncController: ObservableObject {
     private func updateTimer() {
         timer?.invalidate()
         timer = nil
-        guard autoSync, appPhase != .background else { return }
+        guard autoSync else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.autoSyncNow()
@@ -604,7 +604,10 @@ final class SyncController: ObservableObject {
 
     func autoSyncNow() {
         if UIFixture.active { return }
-        guard autoSync, appPhase != .background, callMachine.app == nil, !cardLock.isLocked, !pairBusy else { return }
+        guard autoSync, BackgroundSyncPolicy.mayStart(phase: appPhase, awakeForCalls: awakeForCalls),
+              !BackgroundSyncPolicy.deferredByCall(callRecordingEnabled: callSettings.enabled, activeCalls: callMonitor.activeCallCount,
+                                                   appRecording: callMachine.app != nil),
+              !cardLock.isLocked, !pairBusy else { return }
         if HomeLogic.mayAutoSync(autoSync: autoSync, selectedReleased: selectedReleased, hasCard: selectedCard != nil)
             && !FirmwarePolicy.syncPaused(firmwareStatus) {
             syncNow()
@@ -1389,6 +1392,7 @@ final class SyncController: ObservableObject {
 
     private func runSync(mode: RunMode, gen: Int) async {
         UIApplication.shared.isIdleTimerDisabled = true
+        beginBackgroundCleanup()
         log(mode == .sync ? "=== Sync ===" : "=== Uploading pending ===")
         let info = Bundle.main.infoDictionary
         let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "?"
@@ -1446,6 +1450,7 @@ final class SyncController: ObservableObject {
         transferModel.value = nil
         publishPendingCount()
         UIApplication.shared.isIdleTimerDisabled = false
+        endBackgroundCleanup()
         saveReceipts()
 
         let summary = RunSummary.make(sync: mode == .sync,
@@ -1517,28 +1522,34 @@ final class SyncController: ObservableObject {
                 status = "Looking for device…"
                 try await s.ensurePoweredOn()
                 try checkRun(gen)
-                var kind = CardMatch.noMatch
-                let found = try await s.scan(timeout: SyncController.scanSeconds) { hit in
-                    let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
-                    if m.isMatch {
-                        kind = m
-                        return true
+                // A scan finds nothing in the background; the saved identifier is the way to the device there.
+                let knownInBackground = appPhase == .background && (try? s.selectKnown(card.peripheralUUID)) != nil
+                if knownInBackground {
+                    touchLastSeen(card.serial)
+                } else {
+                    var kind = CardMatch.noMatch
+                    let found = try await s.scan(timeout: SyncController.scanSeconds) { hit in
+                        let m = CardMatcher.decide(advertSerial: hit.serial, advertID: hit.id, paired: card)
+                        if m.isMatch {
+                            kind = m
+                            return true
+                        }
+                        return false
                     }
-                    return false
+                    try checkRun(gen)
+                    guard let id = found else {
+                        o.cardFound = false
+                        cardMissing = true
+                        log("Device \(card.name) (\(card.serial)) not found")
+                        await s.disconnect()
+                        return o
+                    }
+                    if kind == .exactNewUUID {
+                        updatePeripheralUUID(serial: card.serial, uuid: id)
+                    }
+                    touchLastSeen(card.serial)
+                    try s.select(id)
                 }
-                try checkRun(gen)
-                guard let id = found else {
-                    o.cardFound = false
-                    cardMissing = true
-                    log("Device \(card.name) (\(card.serial)) not found")
-                    await s.disconnect()
-                    return o
-                }
-                if kind == .exactNewUUID {
-                    updatePeripheralUUID(serial: card.serial, uuid: id)
-                }
-                touchLastSeen(card.serial)
-                try s.select(id)
 
                 status = "Connecting…"
                 try await s.connectAndOpen()

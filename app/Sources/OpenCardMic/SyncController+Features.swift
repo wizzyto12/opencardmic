@@ -62,9 +62,9 @@ extension SyncController {
         callSettings.enabled = value
         defaults.set(value, forKey: "call.enabled")
         // Off stops the automatic/background capability together and removes any pending closure reminder.
-        if !value { clearAppClosedWarning() }
-        // The app-closed warning needs the permission as much as the start/end notices do.
+        // The closure reminder needs the permission as much as the start/end notices do.
         if value { Notifier.requestPermission() }
+        updateDeadMan()
         refreshFeatures()
         pushHeartbeat()
     }
@@ -450,6 +450,7 @@ extension SyncController {
             }
         }
         wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
+        deadManTouch()
         guard callSettings.enabled else { return }
         let now = Date()
         telemetry.woke(at: now)
@@ -630,7 +631,7 @@ extension SyncController {
                                         runActive: control.running || addTask != nil || addPhase != nil,
                                         firmwareBusy: firmwareBusy || FirmwarePolicy.syncPaused(firmwareStatus),
                                         lockedOrPairing: cardLock.isLocked || pairBusy || accessLimited,
-                                        background: appPhase == .background)
+                                        background: appPhase == .background && !awakeForCalls)
         guard stopPlan.evaluate(at: Date(), blockers: blockers) == .fire else { return }
         log("Syncing after the recording stopped")
         autoSyncNow()
@@ -1230,11 +1231,7 @@ extension SyncController {
         logStore.flushSync()
         guard AppClosedWarning.shouldPost(callRecordingEnabled: callSettings.enabled,
                                           keepAliveRunning: silentAudio.isRunning || callSettings.backgroundServiceActive, terminating: true) else { return }
-        Notifier.postNow(id: AppClosedWarning.identifier, title: Copy.Calls.closedTitle, body: Copy.Calls.closedBody)
-    }
-
-    /// Next launch: the notice has done its job.
-    func clearAppClosedWarning() {
-        Notifier.remove(id: AppClosedWarning.identifier)
+        // The same identifier as the pending reminder: it is replaced, so the notice comes once, now.
+        Notifier.postNow(id: DeadManSwitch.identifier, title: Copy.Calls.closedTitle, body: Copy.Calls.closedBody)
     }
 }

@@ -23,15 +23,15 @@ enum AppPhase: Equatable {
 enum BackgroundAction: Equatable {
     case none
     case resume
-    case stopRun
+    case enterBackground
 }
 
 enum LifecyclePolicy {
-    /// Only an actual background transition interrupts a run; `.inactive` (permission prompt, Control Center,
-    /// app switcher) must not.
+    /// Going to the background ends the add-device search but never a sync run: it carries on under a background task.
+    /// `.inactive` (permission prompt, Control Center, app switcher) does nothing.
     static func action(from old: AppPhase, to new: AppPhase) -> BackgroundAction {
         switch new {
-        case .background: return .stopRun
+        case .background: return .enterBackground
         case .active: return old == .background ? .resume : .none
         case .inactive: return .none
         }

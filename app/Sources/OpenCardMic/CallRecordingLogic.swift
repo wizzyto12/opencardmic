@@ -262,7 +262,7 @@ struct CallRecordingMachine {
 
 /// When to tell the user that closing the app switched call recording off.
 enum AppClosedWarning {
-    static let identifier = "opencardmic.app-closed"
+    static let identifier = DeadManSwitch.identifier
 
     /// Only on termination (never normal suspension), only while automatic call recording was on and the keep-alive was
     /// actually running, i.e. the app had been kept alive to catch calls.

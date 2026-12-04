@@ -29,7 +29,7 @@ struct OpenCardMicApp: App {
             ContentView(controller: controller)
                 .onAppear {
                     AppDelegate.controller = controller
-                    controller.clearAppClosedWarning()
+                    controller.rearmDeadMan()
                 }
                 .onOpenURL { url in
                     _ = controller.proposeSetup(url.absoluteString, source: .link)

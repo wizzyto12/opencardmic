@@ -19,6 +19,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     private let onState: @MainActor (CBManagerState) -> Void
 
     private var central: CBCentralManager?
+    private let sendGate = AsyncGate()
     private var peripheral: CBPeripheral?
     private var chars: [String: CBCharacteristic] = [:]
     private(set) var disconnected = false
@@ -600,6 +601,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     // MARK: sending (the only path to characteristic 0003)
 
     private func send(_ frame: [UInt8], scope: CommandScope = .read) async throws {
+        await sendGate.acquire()
+        defer { sendGate.release() }
         if let e = terminalError { throw e }
         try Task.checkCancellation()
         try CardProtocol.validate(frame, scope: scope, cueMask: currentCueMask)

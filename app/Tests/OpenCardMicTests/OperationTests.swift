@@ -140,7 +140,7 @@ final class RunControlTests: XCTestCase {
     func testLifecyclePolicy() {
         XCTAssertEqual(LifecyclePolicy.action(from: .active, to: .inactive), .none)
         XCTAssertEqual(LifecyclePolicy.action(from: .inactive, to: .active), .none)
-        XCTAssertEqual(LifecyclePolicy.action(from: .inactive, to: .background), .stopRun)
+        XCTAssertEqual(LifecyclePolicy.action(from: .inactive, to: .background), .enterBackground, "a sync run is not stopped by the background; only the add-device search ends")
         XCTAssertEqual(LifecyclePolicy.action(from: .background, to: .active), .resume)
     }
 
