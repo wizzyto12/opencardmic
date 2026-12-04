@@ -163,15 +163,15 @@ final class LiveTelemetryTests: XCTestCase {
         XCTAssertEqual(StatusPolicy.decide(i, lastConnectAttempt: now.addingTimeInterval(-1), failures: 0, now: now), .connectThenRead)
     }
 
-    func testReadsAreSpacedByFifteenSecondsAndStorageIsRare() {
+    func testReadsAreSpacedAndStorageOnlyFollowsEvents() {
         XCTAssertTrue(StatusPolicy.readDue(last: nil, now: now))
-        XCTAssertFalse(StatusPolicy.readDue(last: now.addingTimeInterval(-14), now: now))
-        XCTAssertTrue(StatusPolicy.readDue(last: now.addingTimeInterval(-15), now: now))
+        XCTAssertFalse(StatusPolicy.readDue(last: now.addingTimeInterval(-299), now: now))
+        XCTAssertTrue(StatusPolicy.readDue(last: now.addingTimeInterval(-300), now: now))
         let recent = now.addingTimeInterval(-60)
         XCTAssertFalse(StatusPolicy.shouldReadStorage(lastStorage: recent, recordingEnded: false, afterConnect: false, now: now))
+        XCTAssertFalse(StatusPolicy.shouldReadStorage(lastStorage: now.addingTimeInterval(-3000), recordingEnded: false, afterConnect: false, now: now))
         XCTAssertTrue(StatusPolicy.shouldReadStorage(lastStorage: recent, recordingEnded: true, afterConnect: false, now: now))
         XCTAssertTrue(StatusPolicy.shouldReadStorage(lastStorage: recent, recordingEnded: false, afterConnect: true, now: now))
-        XCTAssertTrue(StatusPolicy.shouldReadStorage(lastStorage: now.addingTimeInterval(-301), recordingEnded: false, afterConnect: false, now: now))
         XCTAssertTrue(StatusPolicy.shouldReadStorage(lastStorage: nil, recordingEnded: false, afterConnect: false, now: now))
     }
 

@@ -70,18 +70,6 @@ struct ChargeMemory {
     }
 }
 
-enum BatteryPollPolicy {
-    static let interval: TimeInterval = 300
-
-    /// Poll the device battery every 5 minutes only while the silent-audio keep-alive is what keeps the app running
-    /// (otherwise the app isn't awake to do it), the alerts are on, the link is open and nothing else uses it.
-    static func shouldPoll(callRecording: Bool, method: CallDetectionMethod, alertsOn: Bool, linkOpen: Bool, leaseFree: Bool,
-                           firmwareBusy: Bool, limited: Bool, callActive: Bool) -> Bool {
-        return callRecording && method == .backgroundAudio && alertsOn && linkOpen && leaseFree
-            && !firmwareBusy && !limited && !callActive
-    }
-}
-
 /// "Charging" / "On USB" next to the battery. It comes from the last 24 read; a heartbeat carries no charging flag, so the
 /// value is shown only while it is recent (the same 15-minute rule as the low-battery logic).
 struct ChargeIndicator: Equatable {

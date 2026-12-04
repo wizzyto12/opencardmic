@@ -366,10 +366,9 @@ extension SyncController {
         defaults.set(value, forKey: "battery.alerts")
         // Asks only while the permission is undetermined; the same flow as the call-recording notices.
         if value { Notifier.requestPermission() }
-        updateBatteryPolling()
     }
 
-    /// Every battery reading the app gets (the 24 read on connect/sync/poll, the heartbeat byte) ends here.
+    /// Every battery reading the app gets (the card's E1 and B5 pushes, the 24 read on connect) ends here.
     func feedBattery(serial: String?, level: Int, charging: Bool, usb: Bool) {
         guard lowBatteryAlerts, let serial = serial else { return }
         let old = batteryAlertStore.state(serial)
@@ -383,39 +382,6 @@ extension SyncController {
         Notifier.post(title: LowBatteryPolicy.title(alert), body: LowBatteryPolicy.body(alert))
     }
 
-    var batteryPollWanted: Bool {
-        return callSettings.enabled && callSettings.method == .backgroundAudio && lowBatteryAlerts
-    }
-
-    /// Starts or stops the 5-minute battery poll (background-audio mode only).
-    func updateBatteryPolling() {
-        guard batteryPollWanted else {
-            batteryPollTask?.cancel()
-            batteryPollTask = nil
-            return
-        }
-        guard batteryPollTask == nil else { return }
-        batteryPollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(BatteryPollPolicy.interval * 1_000_000_000))
-                guard let self = self, !Task.isCancelled else { return }
-                await self.pollBatteryOnce()
-            }
-        }
-    }
-
-    private func pollBatteryOnce() async {
-        let s = cachedSession
-        guard BatteryPollPolicy.shouldPoll(callRecording: callSettings.enabled, method: callSettings.method,
-                                           alertsOn: lowBatteryAlerts, linkOpen: s?.isOpen == true,
-                                           leaseFree: deviceLease.isFree, firmwareBusy: firmwareBusy,
-                                           limited: accessLimited, callActive: callMonitor.activeCallCount > 0),
-              let session = s, let token = deviceLease.tryAcquire(.diagnostics) else { return }
-        defer { deviceLease.release(token) }
-        // The 24 read reports battery, charging and USB; it lands in recordMeta, which feeds the alert logic.
-        _ = try? await session.deviceInfo()
-    }
-
     // MARK: wakes and telemetry
 
     /// Any characteristic update wakes a suspended app. With the heartbeat method every wake reconciles the calls
@@ -425,6 +391,7 @@ extension SyncController {
         let now = Date()
         let active = UIApplication.shared.applicationState == .active
         let elapsed = backgroundBeats.beat(seq: frame.seq, at: now)
+        guard beatSummary.detailWanted(at: now) || callMonitor.activeCallCount > 0 else { return }
         if !active {
             log(WakeLines.heartbeatWake(elapsed: elapsed, seq: frame.seq))
         }
@@ -442,7 +409,8 @@ extension SyncController {
         // The throttle and the cheap "is a call counted at all" check come first; the CallKit snapshot is only built when
         // a line may actually be written.
         let nowForSnapshot = Date()
-        if (heartbeat || callMonitor.activeCallCount > 0), SnapshotLogPolicy.due(last: lastSnapshotLine, now: nowForSnapshot) {
+        let detail = beatSummary.detailWanted(at: nowForSnapshot) || callMonitor.activeCallCount > 0
+        if detail, (heartbeat || callMonitor.activeCallCount > 0), SnapshotLogPolicy.due(last: lastSnapshotLine, now: nowForSnapshot) {
             let snapshot = callMonitor.snapshotLines
             if SnapshotLogPolicy.shouldLog(heartbeat: heartbeat, callsEmpty: snapshot.isEmpty, last: lastSnapshotLine, now: nowForSnapshot) {
                 lastSnapshotLine = nowForSnapshot
@@ -451,6 +419,8 @@ extension SyncController {
         }
         wakeDiagnostics.wake(source: heartbeat ? "B5" : "ble")
         deadManTouch()
+        meter.noteWake(at: nowForSnapshot, background: !active, keepAlive: silentAudio.isRunning, beat: heartbeat)
+        meterTick()
         guard callSettings.enabled else { return }
         let now = Date()
         telemetry.woke(at: now)
@@ -519,6 +489,10 @@ extension SyncController {
     /// Feeds the counted calls to the tracker and keeps the app-started recording's call info current.
     func trackCalls() {
         let counted = callMonitor.countedCalls
+        if counted.count != lastCallCount {
+            lastCallCount = counted.count
+            beatSummary.noteCallEvent(at: Date())
+        }
         if counted.isEmpty {
             telemetry.callEnded()
         } else {
@@ -549,7 +523,6 @@ extension SyncController {
     /// Re-applies everything that depends on settings, selection, release and Bluetooth state.
     func refreshFeatures() {
         if UIFixture.active { return }
-        updateBatteryPolling()
         if callSettings.keepAlive {
             silentAudio.start()
         } else {
@@ -723,6 +696,7 @@ extension SyncController {
                 failures = 0
                 log("Device connected and kept open")
                 statusReadSoon()
+                linkConnected()
                 evaluateCallSoon()
             } catch {
                 if Task.isCancelled || isCancellationError(error) { break }

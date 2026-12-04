@@ -53,14 +53,16 @@ extension SyncController {
 
     // MARK: status reads
 
-    /// While the app is in the foreground: connect to the selected device when no link is open, and read 24 about every
-    /// 15 s. Stops in the background (a link that nothing else wants is dropped then).
+    /// While the app is in the foreground: connect to the selected device when no link is open, read 24 + E8 once on open
+    /// or return, then only a slow safety read of 24 every 5 minutes (the card pushes the rest). Stops in the background
+    /// (a link that nothing else wants is dropped then).
     func startStatusLoop() {
         guard !UIFixture.active, statusTask == nil, appPhase != .background else { return }
         statusTask = Task { [weak self] in
+            var openRead = true
             while !Task.isCancelled {
                 guard let me = self else { return }
-                await me.statusTick(force: false, afterConnect: false)
+                if await me.statusTick(force: openRead, afterConnect: openRead) { openRead = false }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -101,9 +103,10 @@ extension SyncController {
                                    busy: busy, linkOpen: linkOpen, persistentWanted: persistentWanted, stuck: deviceStuck)
     }
 
-    func statusTick(force: Bool, afterConnect: Bool) async {
-        if UIFixture.active || statusOpTask != nil { return }
-        guard let card = selectedCard else { return }
+    @discardableResult
+    func statusTick(force: Bool, afterConnect: Bool) async -> Bool {
+        if UIFixture.active || statusOpTask != nil { return false }
+        guard let card = selectedCard else { return false }
         let now = Date()
         let s = cachedSession
         let linkOpen = s?.isOpen == true && s?.openPeripheralID == card.peripheralUUID
@@ -111,14 +114,14 @@ extension SyncController {
         let action = StatusPolicy.decide(statusInputs(card, linkOpen: linkOpen), lastConnectAttempt: lastStatusConnectAttempt,
                                          failures: statusConnectFailures, now: now)
         switch action {
-        case .none: return
-        case .read: guard force || StatusPolicy.readDue(last: lastStatusRead, now: now) else { return }
+        case .none: return false
+        case .read: guard force || StatusPolicy.readDue(last: lastStatusRead, now: now) else { return false }
         case .connectThenRead: break
         }
         guard let token = deviceLease.tryAcquire(.status, onPreempt: { [weak self] _ in
             self?.statusOpTask?.cancel()
             self?.cachedSession?.cancelPendingWaits()
-        }) else { return }
+        }) else { return false }
         let connect = action == .connectThenRead
         let op = Task { [weak self] in
             guard let me = self else { return }
@@ -128,6 +131,7 @@ extension SyncController {
         await op.value
         statusOpTask = nil
         deviceLease.release(token)
+        return true
     }
 
     private func statusOperation(card: PairedCard, connect: Bool, afterConnect: Bool) async {
@@ -141,6 +145,7 @@ extension SyncController {
                 statusConnectFailures = 0
                 connected = true
                 log("Device connected for status")
+                linkConnected()
             } catch {
                 linkProblem = savedProblem
                 if !isCancellationError(error) {

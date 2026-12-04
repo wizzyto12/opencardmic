@@ -116,8 +116,8 @@ struct LiveRecording: Equatable {
 
 /// When the app talks to the card for a status read, without a sync.
 enum StatusPolicy {
-    static let interval: TimeInterval = 15
-    static let storageInterval: TimeInterval = 300
+    /// A slow safety read; the card's pushes carry the changes in between.
+    static let interval: TimeInterval = 300
     /// After a failed connect: 15 s, 30 s, 1 min, 2 min, then every 5 min.
     static func connectBackoff(failures: Int) -> TimeInterval {
         let steps: [TimeInterval] = [0, 15, 30, 60, 120, 300]
@@ -159,10 +159,8 @@ enum StatusPolicy {
         return now.timeIntervalSince(last) >= interval
     }
 
-    /// E8 after a connection, after a recording ended and then every few minutes; never on every 15 s tick.
+    /// E8 is not pushed: read after a connection, after a recording ended, after cleanup, and once when nothing is known.
     static func shouldReadStorage(lastStorage: Date?, recordingEnded: Bool, afterConnect: Bool, now: Date) -> Bool {
-        if recordingEnded || afterConnect { return true }
-        guard let last = lastStorage else { return true }
-        return now.timeIntervalSince(last) >= storageInterval
+        return recordingEnded || afterConnect || lastStorage == nil
     }
 }

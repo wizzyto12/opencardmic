@@ -155,7 +155,7 @@ final class CallStartRaceTests: XCTestCase {
     func testCallPathReadsDoNotTriggerAFirmwareCheck() throws {
         let dir = try sourceDir()
         let controller = try String(contentsOf: dir.appendingPathComponent("SyncController.swift"), encoding: .utf8)
-        XCTAssertTrue(controller.contains("guard !firmwareBusy, !callEvaluating else { return }"))
+        XCTAssertTrue(controller.contains("guard !firmwareBusy, !callEvaluating, versionChanged else { return }"))
         let features = try String(contentsOf: dir.appendingPathComponent("SyncController+Features.swift"), encoding: .utf8)
         let r = try XCTUnwrap(features.range(of: "private func evaluateCallOnce() async {"))
         XCTAssertTrue(String(features[r.lowerBound...].prefix(200)).contains("callEvaluating = true"))

@@ -17,6 +17,7 @@ final class LogShipper {
     var config: () -> ServerConfig? = { nil }
     var entries: () -> [LogEntry] = { [] }
     var onLog: (String) -> Void = { _ in }
+    var isBackground: () -> Bool = { false }
     /// Disk-backed source: the next block after a cursor (flushes pending lines first), and the persisted cursor.
     var fileChunk: ((_ after: LogCursor?, _ maxBytes: Int) async -> LogChunk?)?
     var loadCursor: () -> LogCursor? = { nil }
@@ -43,7 +44,8 @@ final class LogShipper {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.ship(force: false)
-                try? await Task.sleep(nanoseconds: UInt64(LogShipping.interval * 1_000_000_000))
+                let wait = LogShipping.loopInterval(background: self?.isBackground() ?? false)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 if self?.generation != gen { return }
             }
         }
@@ -94,7 +96,7 @@ final class LogShipper {
         guard let cfg = config() else { return "No server connected" }
         let now = Date()
         guard LogShipping.shouldAttempt(enabled: enabled, configured: true, lastAttempt: lastAttempt, lastFailed: lastFailed,
-                                        now: now, force: force) else { return "Waiting" }
+                                        now: now, force: force, spacing: LogShipping.spacing(background: isBackground())) else { return "Waiting" }
         let gen = generation
         inFlight = true
         lastAttempt = now

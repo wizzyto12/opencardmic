@@ -63,6 +63,13 @@ final class SyncController: ObservableObject {
     var lastStatusConnectAttempt: Date?
     var statusStorageDue = false
     var deadMan = DeadManSwitch()
+    var beatSummary = BeatSummary()
+    var meter = EnergyMeter()
+    var lastCallCount = 0
+    var runUploader: Uploader?
+    var runServerChecked = false
+    var networkRetry = NetworkRetryPolicy()
+    var networkWatcher: NetworkWatcher?
     var deadManTask: Task<Void, Never>?
     var statusOpTask: Task<Void, Never>?
     var lastStatusRead: Date?
@@ -142,7 +149,6 @@ final class SyncController: ObservableObject {
     var liveModeDeferred = false
     var batteryAlertStore = BatteryAlertStore()
     var chargeMemory = ChargeMemory()
-    var batteryPollTask: Task<Void, Never>?
     var lastBatterySample: Date?
     var lastWakeHandled = Date.distantPast
     /// Short text when the device stayed silent through the whole retry budget; Home offers Retry.
@@ -328,8 +334,9 @@ final class SyncController: ObservableObject {
         }
         s.onHeartbeat = { [weak self] frame in
             guard let me = self else { return }
-            me.logBeat(frame)
             let missed = me.heartbeatTracker.observe(frame)
+            me.beatSummary.noteBeat(missed: missed, at: Date())
+            me.logBeat(frame)
             if missed > 0 {
                 me.log("Heartbeat: \(missed) beat(s) missed before #\(frame.seq)")
                 me.readCardDiagnostics(reason: "heartbeat gap")
@@ -435,7 +442,9 @@ final class SyncController: ObservableObject {
             logShipper.loadCursor = { [weak self] in LogCursor.decode(self?.defaults.string(forKey: LogShipping.fileCursorKey)) }
             logShipper.saveCursor = { [weak self] c in self?.defaults.set(c.encoded, forKey: LogShipping.fileCursorKey) }
         }
+        logShipper.isBackground = { [weak self] in self?.appPhase == .background }
         logShipper.send = { [weak self] text, cfg in
+            self?.meter.noteRequest(.logs)
             let serials = self?.selectedSerial.map { [$0] } ?? []
             try await LogUploadTransport.send(text: text, cfg: cfg, serials: serials)
         }
@@ -526,16 +535,25 @@ final class SyncController: ObservableObject {
         let old = appPhase
         appPhase = new
         if old != new { log(WakeLines.scene(from: "\(old)", to: "\(new)")) }
-        if new == .background, old != .background { backgroundBeats.enteredBackground(at: Date()); logStore.flushNow() }
+        if new == .background, old != .background {
+            backgroundBeats.enteredBackground(at: Date())
+            meter.tick(at: Date(), background: false, keepAlive: silentAudio.isRunning)
+            logStore.flushNow()
+        }
         if new == .active, old != .active,
            let line = backgroundBeats.foreground(at: Date(), linkOpen: cachedSession?.isOpen == true) {
             log(line)
-            readCardDiagnostics(reason: "foreground")
+            if HeartbeatHealth.shouldReadDiagnostics(heartbeatMethod: callSettings.enabled && callSettings.method == .deviceHeartbeat,
+                                                     declined: heartbeatDeclined, intervalSeconds: callSettings.heartbeatSeconds,
+                                                     lastBeat: backgroundBeats.lastBeatAt, now: Date()) {
+                readCardDiagnostics(reason: "foreground")
+            }
         }
         applyIdleTimer()
         updateTimer()
         deadManTouch(force: true)
         if new == .active {
+            if old == .background { meterTick(foregroundReturn: true) }
             startStatusLoop()
             startListPoll()
         } else if new == .background {
@@ -565,9 +583,9 @@ final class SyncController: ObservableObject {
         timer?.invalidate()
         timer = nil
         guard autoSync else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: SyncSchedule.safetyNetInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.autoSyncNow()
+                self?.safetyNetTick()
             }
         }
     }
@@ -723,6 +741,24 @@ final class SyncController: ObservableObject {
     /// Throws only `CancellationError`. A cancelled check restores the previous status instead of leaving
     /// "Checking…" on screen.
     @discardableResult
+    /// The server check and the upload worker, started once per run, when the run first needs the server.
+    private func startUploaderIfServerReady() async throws -> Uploader? {
+        if let up = runUploader { return up }
+        if runServerChecked { return nil }
+        runServerChecked = true
+        status = "Checking server…"
+        let serverState = try await checkServer()
+        guard serverState.isOK, let cfg = serverConfig else {
+            log("Upload skipped: server isn't ready")
+            return nil
+        }
+        let up = Uploader(config: cfg)
+        runUploader = up
+        startUploads(up)
+        for f in inventory.all { enqueue(f.id) }
+        return up
+    }
+
     private func checkServer() async throws -> ServerStatus {
         guard let cfg = serverConfig else {
             serverStatus = .notConfigured
@@ -730,6 +766,7 @@ final class SyncController: ObservableObject {
         }
         serverCheckToken += 1
         let token = serverCheckToken
+        meter.noteRequest(.sync)
         let previous = serverStatus
         serverStatus = .checking
         let up = Uploader(config: cfg)
@@ -1159,6 +1196,7 @@ final class SyncController: ObservableObject {
                                         pending: pending, resolve: !firmwareBusy,
                                         lock: serial == selectedSerial ? cardLock : .unlocked,
                                         release: nil, releaseServer: nil, currentServer: nil, lastCheckOK: false)
+        let versionChanged = cardMeta[serial]?.firmware != r.meta.firmware
         cardMeta[serial] = r.meta
         saveMeta()
         chargeMemory.note(charging: info.isCharging, at: Date())
@@ -1174,7 +1212,7 @@ final class SyncController: ObservableObject {
         }
         if let o = r.outcome { applyInstallOutcome(o, version: info.version.flatMap { FirmwareVersion($0) }) }
         updateFirmwareStatus()
-        guard !firmwareBusy, !callEvaluating else { return }
+        guard !firmwareBusy, !callEvaluating, versionChanged else { return }
         checkFirmware(.appeared)
     }
 
@@ -1405,25 +1443,23 @@ final class SyncController: ObservableObject {
         uploadsAborted = false
 
         var outcome = SyncOutcome()
-        var uploader: Uploader? = nil
+        runUploader = nil
+        runServerChecked = false
+        meter.noteSyncRun()
         await pausePersistentLoop()
         do {
             await inventoryTask?.value
             try checkRun(gen)
-            status = "Checking server…"
-            let serverState = try await checkServer()
-            try checkRun(gen)
-            if serverState.isOK, let cfg = serverConfig {
-                let up = Uploader(config: cfg)
-                uploader = up
-                startUploads(up)
-                for f in inventory.all { enqueue(f.id) }
+            if ServerContactPolicy.checkUpFront(uploadsOnly: mode == .uploadsOnly, foreground: appPhase != .background,
+                                                localFilesWaiting: !inventory.all.isEmpty) {
+                _ = try await startUploaderIfServerReady()
+                try checkRun(gen)
             } else {
-                log("Upload skipped: server isn't ready")
+                log("Server not contacted: nothing is waiting to upload")
             }
 
             if mode == .sync, let card = selectedCard, !releasedSerials.contains(card.serial) {
-                outcome = await bleStage(card: card, uploader: uploader, gen: gen)
+                outcome = await bleStage(card: card, gen: gen)
             }
             try checkRun(gen)
             status = "Uploading to server"
@@ -1433,7 +1469,7 @@ final class SyncController: ObservableObject {
         }
         await finishUploads(cancel: control.stopState == .stopping)
 
-        if outcome.linkHeld, let card = selectedCard, let up = uploader, control.isCurrent(gen) {
+        if outcome.linkHeld, let card = selectedCard, let up = runUploader, control.isCurrent(gen) {
             await runCleanup(card: card, uploader: up, gen: gen)
         }
         if outcome.linkHeld, control.stopState != .stopping, mode == .sync,
@@ -1490,7 +1526,9 @@ final class SyncController: ObservableObject {
         runMode = nil
         runTask = nil
         endBackgroundCleanup()
-        refreshServerList()
+        if ServerContactPolicy.refreshListAfterRun(foreground: appPhase != .background, downloaded: outcome.downloaded, uploaded: uploadOK) {
+            refreshServerList()
+        }
         if reason == .release { autoSyncNow() }
         refreshFeatures()
         servePairingRequest()
@@ -1498,7 +1536,7 @@ final class SyncController: ObservableObject {
 
     // MARK: BLE stage
 
-    private func bleStage(card: PairedCard, uploader: Uploader?, gen: Int) async -> SyncOutcome {
+    private func bleStage(card: PairedCard, gen: Int) async -> SyncOutcome {
         var o = SyncOutcome()
         startBluetooth()
         if bluetoothUnavailable {
@@ -1567,7 +1605,7 @@ final class SyncController: ObservableObject {
             try await s.selectBleChannel()
             try checkRun(gen)
 
-            try await transferFiles(files: files, card: card, uploader: uploader, gen: gen, outcome: &o)
+            try await transferFiles(files: files, card: card, gen: gen, outcome: &o)
         } catch {
             if !isCancellationError(error) {
                 o.bleError = error.localizedDescription
@@ -1586,7 +1624,6 @@ final class SyncController: ObservableObject {
 
     private func transferFiles(files: [FileEntry],
                                card: PairedCard,
-                               uploader: Uploader?,
                                gen: Int,
                                outcome o: inout SyncOutcome) async throws {
         let serial = card.serial
@@ -1608,7 +1645,17 @@ final class SyncController: ObservableObject {
         recordDeviceListing(serial: serial, files: files)
 
         var neededNames: Set<String>? = nil
-        if let up = uploader, !uploadsAborted {
+        let provenKeys = serverKeys()
+        let provenCount = valid.filter { receipts.contains(servers: provenKeys, serial: serial, name: $0.name, size: $0.size ?? $0.estimatedSize) }.count
+        if runUploader == nil, !uploadsAborted, serverConfig != nil,
+           ServerContactPolicy.needsServer(cardFiles: valid.count, provenFiles: provenCount) {
+            _ = try await startUploaderIfServerReady()
+            try checkRun(gen)
+        } else if runUploader == nil, !uploadsAborted, !valid.isEmpty {
+            log("Server not asked: all \(valid.count) recordings on the device are already confirmed")
+        }
+        if let up = runUploader, !uploadsAborted {
+            meter.noteRequest(.sync)
             status = "Checking recordings…"
             do {
                 let list = valid.map { (name: $0.name, size: $0.size ?? $0.estimatedSize) }
@@ -1809,6 +1856,7 @@ final class SyncController: ObservableObject {
             log("Couldn't hash \(id.name); the file stays on this phone")
             return
         }
+        meter.noteRequest(.upload)
         do {
             let result = try await uploader.upload(fileURL: job.url, name: id.name, size: job.size, sha256: sha,
                                                    call: callMeta.info(for: id.key))

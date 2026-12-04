@@ -58,12 +58,13 @@ enum LogShipping {
         return out
     }
 
-    static func shouldAttempt(enabled: Bool, configured: Bool, lastAttempt: Date?, lastFailed: Bool, now: Date, force: Bool) -> Bool {
+    static func shouldAttempt(enabled: Bool, configured: Bool, lastAttempt: Date?, lastFailed: Bool, now: Date, force: Bool,
+                              spacing: TimeInterval = 60) -> Bool {
         guard enabled || force, configured else { return false }
         if force { return true }
         guard let last = lastAttempt else { return true }
         if now < last { return true }
-        return now.timeIntervalSince(last) >= (lastFailed ? retryAfterFailure : 60)
+        return now.timeIntervalSince(last) >= (lastFailed ? max(retryAfterFailure, spacing) : spacing)
     }
 
     static func headers(install: String, appVersion: String, serials: [String], token: String) -> [String: String] {

@@ -204,6 +204,7 @@ extension SyncController {
             cursor = cache.nextCursor
         }
         var result: ServerListResult?
+        meter.noteRequest(.list)
         do {
             result = try await Uploader(config: cfg).phoneRecordings(limit: SyncController.serverPageSize, cursor: cursor)
         } catch {

@@ -91,6 +91,7 @@ extension SyncController {
     /// read made by the call handling never triggers it.
     func checkFirmware(_ trigger: FirmwarePolicy.CheckTrigger) {
         if UIFixture.active { return }
+        guard FirmwarePolicy.mayCheck(trigger: trigger, background: appPhase == .background) else { return }
         guard firmwareCheckTask == nil, !firmwareBusy,
               let card = selectedCard, let version = firmwareVersion, let cfg = serverConfig else { return }
         let attempt = defaults.object(forKey: attemptKey(card.serial)) as? Date
@@ -98,6 +99,7 @@ extension SyncController {
         let otherServer = defaults.string(forKey: checkedServerKey(card.serial)) != serverKey
         guard FirmwarePolicy.shouldCheck(lastAttempt: attempt, now: Date(), trigger: otherServer ? .explicit : trigger) else { return }
         let serial = card.serial
+        meter.noteRequest(.firmware)
         firmwareChecking = true
         firmwareCheckFailed = false
         defaults.set(Date(), forKey: attemptKey(serial))

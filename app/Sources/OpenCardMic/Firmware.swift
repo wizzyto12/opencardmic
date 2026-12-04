@@ -221,6 +221,8 @@ enum FirmwarePolicy {
         case appeared
         /// Pull to refresh, "Check for Updates", opening the update sheet, a changed server.
         case explicit
+        /// The once-a-day check while the app runs in the background.
+        case daily
     }
 
     static func shouldCheck(lastAttempt: Date?, now: Date, trigger: CheckTrigger) -> Bool {
@@ -230,6 +232,9 @@ enum FirmwarePolicy {
         case .appeared:
             guard let last = lastAttempt else { return true }
             return now.timeIntervalSince(last) >= checkDebounce || now < last
+        case .daily:
+            guard let last = lastAttempt else { return true }
+            return now.timeIntervalSince(last) >= dailyInterval || now < last
         }
     }
 }

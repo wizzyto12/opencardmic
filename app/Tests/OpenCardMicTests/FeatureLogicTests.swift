@@ -1118,25 +1118,6 @@ final class LowBatteryTests: XCTestCase {
         XCTAssertFalse(m.chargingNow(at: t.addingTimeInterval(10)))
     }
 
-    func testPollingOnlyInBackgroundAudioModeAndOnlyWhenIdle() {
-        func poll(rec: Bool = true, _ method: CallDetectionMethod = .backgroundAudio, alerts: Bool = true, open: Bool = true,
-                  free: Bool = true, fw: Bool = false, limited: Bool = false, call: Bool = false) -> Bool {
-            return BatteryPollPolicy.shouldPoll(callRecording: rec, method: method, alertsOn: alerts, linkOpen: open, leaseFree: free,
-                                                firmwareBusy: fw, limited: limited, callActive: call)
-        }
-        XCTAssertTrue(poll())
-        XCTAssertFalse(poll(.deviceHeartbeat), "the heartbeat carries the battery already")
-        XCTAssertFalse(poll(.ancs))
-        XCTAssertFalse(poll(rec: false))
-        XCTAssertFalse(poll(alerts: false))
-        XCTAssertFalse(poll(open: false))
-        XCTAssertFalse(poll(free: false), "never interrupts a sync, a call or a transfer")
-        XCTAssertFalse(poll(fw: true), "never during an update")
-        XCTAssertFalse(poll(limited: true))
-        XCTAssertFalse(poll(call: true))
-        XCTAssertEqual(BatteryPollPolicy.interval, 300)
-    }
-
     func testCopy() {
         XCTAssertEqual(Copy.LowBattery.toggle, "Low battery alerts")
     }

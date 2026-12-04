@@ -83,6 +83,7 @@ struct ContentView: View {
             controller.recheckFirmwareOnForeground()
             controller.autoSyncNow()
             controller.startStatusLoop()
+            controller.startNetworkWatcher()
         }
     }
 
