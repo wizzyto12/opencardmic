@@ -1,0 +1,1 @@
+../../../app/Tests/OpenCardMicTests/RecordStopSyncTests.swift

@@ -29,8 +29,9 @@ struct HomeView: View {
         }
         .background(HomeSurface.page.ignoresSafeArea())
         .tint(BoardColor.link)
-        .modifier(RecordingsRefresh(enabled: controller.serverConfig != nil && !controller.accessLimited) {
+        .modifier(RecordingsRefresh(enabled: !controller.accessLimited) {
             controller.checkFirmware(.explicit)
+            controller.refreshCardOnPull()
             await controller.refreshServerListAndWait()
         })
         .onAppear { player.keepAliveRunning = { controller.silentAudio.isRunning } }

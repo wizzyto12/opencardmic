@@ -99,6 +99,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     var onLockKnowledge: (@MainActor (String?, LockKnowledge) -> Void)?
     var onRestore: (@MainActor () -> Void)?
     var onDeviceStoppedRecording: (@MainActor (StartRecordReply) -> Void)?
+    /// A stop completion the card pushed on its own (`02 00 <status> <dur> <filename>`, e.g. after a button stop).
+    var onRecordingStopCompleted: (@MainActor (StoppedRecording) -> Void)?
     var openPeripheralID: UUID? { return isOpen ? peripheral?.identifier : nil }
 
     private let stepWaiter = OneShotWaiter<Void>()
@@ -1682,6 +1684,13 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             } else {
                 log("<- unexpected 01 frame \(CardProtocol.hex(Array(bytes.prefix(40))))")
             }
+            return
+        }
+        if op == CardProtocol.opRecordControl,
+           let stopped = RecordStopClassifier.fromControlFrame(payload: payload, inFlight: requestsInFlight.isInFlight(op),
+                                                               waiterPending: opWaiter(op).isPending) {
+            log("<- device stop completion \(stopped.filename ?? "?") \(stopped.durationS.map { "\($0) s" } ?? "")")
+            onRecordingStopCompleted?(stopped)
             return
         }
         if op == CardProtocol.opRecordState {

@@ -58,6 +58,7 @@ extension SyncController {
         }
         publishServerListStatus()
         rebuildListRows()
+        startListPoll()
     }
 
     func saveDeviceListings() {
@@ -177,7 +178,10 @@ extension SyncController {
         serverListSeq += 1
         let seq = serverListSeq
         serverListLoad = kind
-        if kind == .first { serverLoadMoreFailed = false }
+        if kind == .first {
+            serverLoadMoreFailed = false
+            listPoll.noteRefresh(at: Date())
+        }
         publishServerListStatus()
         serverListTask = Task { [weak self] in
             await self?.performServerListLoad(kind, seq: seq)

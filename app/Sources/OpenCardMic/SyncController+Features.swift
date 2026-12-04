@@ -587,7 +587,8 @@ extension SyncController {
         liveStreamer.noteCardFilename(reply.filename)
         let snapshot = callMachine.app
         guard callMachine.deviceStopped(filename: reply.filename) else {
-            log("Device stopped a recording that this app didn't start; leaving it alone")
+            log("Device stopped a recording that this app didn't start")
+            noteRecordingStopped(StoppedRecording(filename: reply.filename, durationS: nil))
             return
         }
         archiveCall(snapshot)
@@ -598,6 +599,69 @@ extension SyncController {
         if control.canStart && addTask == nil && addPhase == nil, !accessLimited, let card = selectedCard, !releasedSerials.contains(card.serial) {
             startRun(.sync)
         }
+    }
+
+    /// A recording ended that this app did not stop through its own transaction (button, 5 h cap): sync it after a short
+    /// debounce, held back while a call, a run, an update, a lock or pairing is active.
+    func noteRecordingStopped(_ stopped: StoppedRecording) {
+        if UIFixture.active { return }
+        log("Recording stopped on the device\(stopped.filename.map { ": \($0)" } ?? "")")
+        guard autoSync else { return }
+        stopPlan.noteStop(at: Date())
+        scheduleStopSync()
+    }
+
+    private func scheduleStopSync() {
+        guard stopSyncTask == nil else { return }
+        stopSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let me = self, let wait = me.stopPlan.nextLook(at: Date()) else { break }
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                if Task.isCancelled { break }
+                self?.stopSyncTick()
+            }
+            self?.stopSyncTask = nil
+        }
+    }
+
+    private func stopSyncTick() {
+        let blockers = StopSyncBlockers(autoSyncOn: autoSync,
+                                        callActive: callMachine.app != nil || callMonitor.activeCallCount > 0,
+                                        runActive: control.running || addTask != nil || addPhase != nil,
+                                        firmwareBusy: firmwareBusy || FirmwarePolicy.syncPaused(firmwareStatus),
+                                        lockedOrPairing: cardLock.isLocked || pairBusy || accessLimited,
+                                        background: appPhase == .background)
+        guard stopPlan.evaluate(at: Date(), blockers: blockers) == .fire else { return }
+        log("Syncing after the recording stopped")
+        autoSyncNow()
+        if control.running { stopPlan.started() }
+    }
+
+    /// Pull-to-refresh on Home: also reads the card's status when the link is open and idle.
+    func refreshCardOnPull() {
+        statusReadSoon()
+    }
+
+    func startListPoll() {
+        if UIFixture.active || listPollTask != nil || appPhase != .active { return }
+        listPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let me = self else { return }
+                let delay = me.listPoll.nextDelay(at: Date(), foreground: me.appPhase == .active,
+                                                  hasServer: me.serverConfig != nil && !me.accessLimited)
+                if let d = delay, d <= 0, me.serverListLoad == nil {
+                    me.refreshServerList()
+                    continue
+                }
+                let wait = delay.map { $0 > 0 ? $0 : 5 } ?? 5
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+    }
+
+    func stopListPoll() {
+        listPollTask?.cancel()
+        listPollTask = nil
     }
 
     func linkLost() {
