@@ -955,11 +955,10 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                 try await send([CardProtocol.opCapability])
                 return try await wait(CardProtocol.opCapability, timeout: w)
             }.reply
-            let caps = DeviceCaps.parse(reply)
+            var caps = DeviceCaps.parse(reply)
             if let f = firmware { cachedCaps = (f, caps?.bits ?? 0); onCapabilities?(targetSerial, f, caps?.bits ?? 0) }
             else { cachedCaps = ("", caps?.bits ?? 0) }
             cachedFlagMask = (firmware ?? "", caps?.flagMask)
-            var caps = caps
             if caps != nil, caps?.cueMask == nil { caps?.cueMask = 0 }
             cachedCueMask = (firmware ?? "", caps?.cueMask)
             return caps
@@ -1318,8 +1317,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         guard let payload = got.reply else { return .noReply }
         switch FirmwareReply.parse(payload) {
         case .ready:
-            if let serial = targetSerial,
-               OtaCleanupPolicy.shouldMarkTransfer(knowledge: lockKnowledge, caps: await cueCaps()) {
+            let caps = await cueCaps()
+            if let serial = targetSerial, OtaCleanupPolicy.shouldMarkTransfer(knowledge: lockKnowledge, caps: caps) {
                 otaCleanupFlags.set(serial: serial)
             }
             return .ready
@@ -1401,20 +1400,29 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// package. Returns once the link dropped, or after 10 s without a drop; either way the link is then cut.
     /// A card with the OTA gate (s9w) may answer `e6 <sel> 00`: refused, nothing applied, the link stays up.
     func otaTrigger(target: OtaTarget) async throws -> OtaTriggerOutcome {
-        let gated = lockKnowledge == .lockCapable && (await cueCaps())?.otaGate == true
-        drain(CardProtocol.opOtaTrigger)
-        do {
-            try await send(CardProtocol.encodeOtaTrigger(target: target), scope: .firmware)
-        } catch {
-            guard disconnected, !isCancellationError(error) else { throw error }
-            log("Link dropped while sending E6 (expected)")
+        var gated = false
+        if lockKnowledge == .lockCapable {
+            let caps = await cueCaps()
+            gated = caps?.otaGate == true
         }
-        if gated, !disconnected {
+        let sends = gated ? OtaRefusalPolicy.triggerSends : 1
+        for sendNumber in 1...sends {
+            drain(CardProtocol.opOtaTrigger)
+            do {
+                try await send(CardProtocol.encodeOtaTrigger(target: target), scope: .firmware)
+            } catch {
+                guard disconnected, !isCancellationError(error) else { throw error }
+                log("Link dropped while sending E6 (expected)")
+            }
+            if !gated || disconnected { break }
             let reply = try await wait(CardProtocol.opOtaTrigger, timeout: OtaTriggerReply.refusalWindow)
-            if OtaTriggerReply.isRefusal(payload: reply, selector: target.triggerSelector) {
-                log("E6 \(String(format: "%02x", Int(target.triggerSelector))) was refused by the device: update not applied")
+            guard OtaTriggerReply.isRefusal(payload: reply, selector: target.triggerSelector) else { break }
+            if sendNumber == sends {
+                log("E6 \(String(format: "%02x", Int(target.triggerSelector))) was refused twice: update not applied")
                 return .refused
             }
+            log("E6 was refused: asking once more after a short pause")
+            try await pause(OtaRefusalPolicy.resendPause)
         }
         await waitForLinkDrop(timeout: 10)
         await disconnect()

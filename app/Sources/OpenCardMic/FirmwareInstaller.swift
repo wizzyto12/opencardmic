@@ -89,7 +89,7 @@ actor FirmwareInstaller {
                 await say("\(part.target.rawValue): E6 \(String(format: "%02x", Int(part.target.triggerSelector)))")
                 let outcome = try await hooks.session.otaTrigger(target: part.target)
                 if outcome == .refused {
-                    // E6 is never sent again blindly: the part is transferred anew (F6 01, data, F6 02, E6), once.
+                    // The session already asked twice (the second after a short pause): the part is transferred anew (F6 01, data, F6 02, E6), once.
                     redos += 1
                     guard OtaRefusalPolicy.decide(redosDone: redos - 1) == .redoTransfer else {
                         await say("\(part.target.rawValue): E6 refused again, update not applied")

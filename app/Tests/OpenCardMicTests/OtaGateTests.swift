@@ -30,6 +30,11 @@ final class OtaGateTests: XCTestCase {
         XCTAssertEqual(OtaRefusalPolicy.decide(redosDone: 5), .fail)
     }
 
+    func testE6IsAskedTwiceWithAShortPauseBeforeAPartIsRedone() {
+        XCTAssertEqual(OtaRefusalPolicy.triggerSends, 2)
+        XCTAssertEqual(OtaRefusalPolicy.resendPause, 0.3, accuracy: 0.001)
+    }
+
     func testInstallerNeverResendsE6WithoutAFreshTransfer() throws {
         let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let candidates = [here.appendingPathComponent("../../Sources/OpenCardMic"), here.appendingPathComponent("../../../app/Sources/OpenCardMic")]

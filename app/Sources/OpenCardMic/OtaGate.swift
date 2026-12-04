@@ -28,6 +28,10 @@ enum OtaTriggerReply {
 /// A refused E6 is never repeated. The part is transferred again (F6 01, data, F6 02, E6) once; a second refusal fails.
 enum OtaRefusalPolicy {
     static let maxRedos = 1
+    /// E6 may be refused in a window of a few ms right after F6 02: it is sent a second time after a short pause, and only
+    /// a second refusal sends the part through the transfer again.
+    static let triggerSends = 2
+    static let resendPause: Double = 0.3
     static let failureText = "The update was not applied"
 
     enum Decision: Equatable { case redoTransfer, fail }
