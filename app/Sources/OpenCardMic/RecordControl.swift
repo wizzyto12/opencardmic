@@ -132,3 +132,30 @@ extension CardProtocol {
         return payload.first == 1
     }
 }
+
+/// Which request/response pairs have a request in flight. A reply for one is that request's reply, whatever the order of
+/// the write acknowledgement and the notification.
+struct RequestTracker {
+    private var counts: [UInt8: Int] = [:]
+
+    mutating func begin(_ op: UInt8) { counts[op, default: 0] += 1 }
+    mutating func end(_ op: UInt8) {
+        guard let n = counts[op] else { return }
+        counts[op] = n > 1 ? n - 1 : nil
+    }
+    func isInFlight(_ op: UInt8) -> Bool { return (counts[op] ?? 0) > 0 }
+}
+
+enum RecordFrameClassifier {
+    enum Kind: Equatable {
+        /// The reply to our own start.
+        case reply
+        /// The card announcing that it stopped recording by itself.
+        case deviceNotice
+    }
+
+    /// An inbound `01` is a device-stop notice only when no start of ours is in flight or waiting.
+    static func classify(inFlight: Bool, waiterPending: Bool) -> Kind {
+        return inFlight || waiterPending ? .reply : .deviceNotice
+    }
+}

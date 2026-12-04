@@ -88,7 +88,26 @@ extension SyncController {
     func setHeartbeatSeconds(_ value: Int) {
         callSettings.heartbeatSeconds = HeartbeatInterval.clamp(value)
         defaults.set(callSettings.heartbeatSeconds, forKey: "call.heartbeatSeconds")
-        pushHeartbeat()
+        scheduleHeartbeatPush()
+    }
+
+    /// The Stepper changes the shown and stored value at once; the device gets the latest value one second after the last
+    /// tap, once.
+    private func scheduleHeartbeatPush() {
+        heartbeatDebounce.change(heartbeatWanted, at: Date())
+        guard heartbeatDebounceTask == nil else { return }
+        heartbeatDebounceTask = Task { [weak self] in
+            while let me = self, let wait = me.heartbeatDebounce.remaining(at: Date()) {
+                if let v = me.heartbeatDebounce.takeIfDue(at: Date()) {
+                    _ = v
+                    me.heartbeatDebounceTask = nil
+                    me.pushHeartbeat()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: UInt64(max(0.05, wait) * 1_000_000_000))
+            }
+            self?.heartbeatDebounceTask = nil
+        }
     }
 
     /// "Device heartbeat" is offered only when the connected device reported the capability.
@@ -132,11 +151,23 @@ extension SyncController {
 
     /// The setting changed while connected: give the device its new interval now if the link is idle, otherwise at the
     /// next unlock (every connection sends it).
-    func pushHeartbeat() {
+    func pushHeartbeat(attempt: Int = 0) {
         let s = cachedSession
         s?.heartbeatSeconds = heartbeatWanted
         heartbeatTracker.reset()
-        guard let s = s, s.isOpen, !accessLimited, let token = deviceLease.tryAcquire(.diagnostics) else { return }
+        guard let s = s, s.isOpen, !accessLimited else { return }
+        guard let token = deviceLease.tryAcquire(.diagnostics) else {
+            // The link is busy: the latest value is tried again shortly (and every connection sends it anyway).
+            guard PushRetry.shouldRetry(attempt: attempt) else { return }
+            heartbeatRetryTask?.cancel()
+            heartbeatRetryTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(PushRetry.spacing * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.pushHeartbeat(attempt: attempt + 1)
+            }
+            return
+        }
+        heartbeatRetryTask?.cancel()
         let firmware = selectedSerial.flatMap { cardMeta[$0]?.firmware }
         Task { [weak self] in
             await s.applyHeartbeat(firmware: firmware)
@@ -764,6 +795,8 @@ extension SyncController {
     }
 
     private func evaluateCallOnce() async {
+        callEvaluating = true
+        defer { callEvaluating = false }
         if firmwareBusy || accessLimited || pairBusy { return }
         let settings = callSettings
         let serial = callMachine.app?.serial ?? selectedSerial
@@ -824,6 +857,21 @@ extension SyncController {
             s.resetForNewOperation(keepLink: true)
             let info = try await s.deviceInfo()
             let state = RecordState(code: info.recState)
+            if let uncertain = callMachine.uncertainStart {
+                let name = s.recordFilename(since: uncertain.startedAt)
+                let verdict = callMachine.resolveUncertain(device: state, filename: name, serial: card.serial, limitSec: settings.limitSec)
+                switch verdict {
+                case .adopted:
+                    log("Call recording: the card is recording from our uncertain start (\(name ?? "name unknown")); treating it as ours")
+                    callMachine.attachCall(callTracker.current)
+                    saveCallApp()
+                    updateLimitWatchdog()
+                case .cleared:
+                    log("Call recording: the uncertain start left nothing to stop")
+                case .none:
+                    break
+                }
+            }
             let action = callMachine.decide(enabled: settings.enabled, released: released,
                                             activeCalls: callMonitor.activeCallCount, device: state,
                                             limitExpired: expired)
@@ -840,8 +888,10 @@ extension SyncController {
                     if let line = telemetry.recordingStarted(at: Date()) { log(line) }
                     if settings.notify { Notifier.post(title: CallNotice.startedTitle, body: CallNotice.startedBody) }
                 } else {
-                    callMachine.startFailed()
-                    log("Call recording: the device did not accept the start command")
+                    // An explicit refusal is clean; no reply at all may still have started the card.
+                    callMachine.startFailed(ambiguous: reply == nil)
+                    log(reply == nil ? "Call recording: no reply to the start command; checking the card at the next read"
+                                     : "Call recording: the device did not accept the start command")
                 }
                 callDirty = true
             case .stop:
@@ -888,7 +938,7 @@ extension SyncController {
             }
             if !persistentWanted { await s.disconnect() }
         } catch {
-            callMachine.startFailed()
+            callMachine.startFailed(ambiguous: true)
             if !isCancellationError(error) { log("Call recording: \(error.localizedDescription)") }
             await session.disconnect()
         }

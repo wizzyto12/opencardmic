@@ -114,6 +114,10 @@ final class SyncController: ObservableObject {
     var lastPairPresses: Int?
     var runUserInitiated = false
     var syncProgressSentAt: Date?
+    var callEvaluating = false
+    var heartbeatDebounce = SettingDebounce<UInt8>()
+    var heartbeatDebounceTask: Task<Void, Never>?
+    var heartbeatRetryTask: Task<Void, Never>?
     var telemetry = CallTelemetry()
     var heartbeatTracker = HeartbeatTracker()
     var backgroundBeats = BackgroundBeatCounter()
@@ -1141,7 +1145,7 @@ final class SyncController: ObservableObject {
         }
         if let o = r.outcome { applyInstallOutcome(o, version: info.version.flatMap { FirmwareVersion($0) }) }
         updateFirmwareStatus()
-        guard !firmwareBusy else { return }
+        guard !firmwareBusy, !callEvaluating else { return }
         checkFirmware(.appeared)
     }
 

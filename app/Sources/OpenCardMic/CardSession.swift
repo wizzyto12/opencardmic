@@ -121,6 +121,8 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
                                                 CardLock.opPairStatus]
     private static let maxQueuedPerOp = 16
     private var queues: [UInt8: [[UInt8]]] = [:]
+    private var requestsInFlight = RequestTracker()
+    private(set) var lastRecordStateAt: Date?
 
     private var fileSink: ((Data) -> Void)?
 
@@ -840,6 +842,12 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         return DeviceCaps(version: 0, bits: c.bits, maxVib: 0, maxLedDur: 0, cueMask: cue)
     }
 
+    /// The recording name of the last record-state frame, only when it arrived after `date` (an older one is another recording's).
+    func recordFilename(since date: Date) -> String? {
+        guard let at = lastRecordStateAt, at >= date, lastRecordState?.state == .recording else { return nil }
+        return lastRecordState?.filename
+    }
+
     var isRecordingKnown: Bool { return lastRecordState?.state == .recording }
 
     /// A cue to play once the link is open and unlocked (a verdict that arrives during the handshake).
@@ -1109,12 +1117,21 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
     }
 
+    /// Send-then-wait with the transaction registered first: a reply that arrives while the write is still being
+    /// acknowledged is delivered to this request (queued for the wait), never treated as an unsolicited frame.
+    func request(_ frame: [UInt8], reply: UInt8, scope: CommandScope, timeout: Double) async throws -> [UInt8]? {
+        drain(reply)
+        requestsInFlight.begin(reply)
+        defer { requestsInFlight.end(reply) }
+        try await send(frame, scope: scope)
+        return try await wait(reply, timeout: timeout)
+    }
+
     /// Opcode 01 (start recording). Only the call recorder and the Diagnostics button use this.
     func startRecording() async throws -> StartRecordReply? {
         let frame = CardProtocol.encodeStartRecord()
-        drain(CardProtocol.opStartRecord)
-        try await send(frame, scope: .recording)
-        guard let payload = try await wait(CardProtocol.opStartRecord, timeout: LinkTimeouts.command) else {
+        guard let payload = try await request(frame, reply: CardProtocol.opStartRecord, scope: .recording,
+                                              timeout: LinkTimeouts.command) else {
             log("No response to 01 (start recording)")
             return nil
         }
@@ -1126,10 +1143,9 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
     /// sends no reply on success and `02 <cmd> 00` on refusal, so the outcome is decided by `RecordStopJudge`
     /// from the reply (if any) and a fresh record-state read.
     func stopRecording() async throws -> StopJudgement {
-        drain(CardProtocol.opRecordControl)
-        try await send(CardProtocol.encodeStopRecord(), scope: .recording)
         var reply: StopRecordReply? = nil
-        if let payload = try await wait(CardProtocol.opRecordControl, timeout: 2) {
+        if let payload = try await request(CardProtocol.encodeStopRecord(), reply: CardProtocol.opRecordControl,
+                                           scope: .recording, timeout: 2) {
             log("Stop recording reply: \(CardProtocol.hex(Array(payload.prefix(40))))")
             reply = CardProtocol.parseStopReply(payload)
         } else {
@@ -1650,10 +1666,16 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
             }
             return
         }
-        if op == CardProtocol.opStartRecord, !opWaiter(op).isPending {
+        if op == CardProtocol.opStartRecord || op == CardProtocol.opRecordControl {
+            log("<- raw \(CardProtocol.hex(Array(bytes.prefix(40)))) (\(op == CardProtocol.opStartRecord ? "01" : "02"): "
+                + "transaction \(requestsInFlight.isInFlight(op) ? "in flight" : "none"), waiter \(opWaiter(op).isPending ? "pending" : "none"))")
+        }
+        if op == CardProtocol.opStartRecord,
+           RecordFrameClassifier.classify(inFlight: requestsInFlight.isInFlight(op), waiterPending: opWaiter(op).isPending) == .deviceNotice {
             if let notice = CardProtocol.parseRecordingStoppedNotice(payload) {
                 log("<- device stopped recording \(notice.filename ?? "?")")
                 lastRecordState = RecordStateReport(state: notice.state ?? .idle, durationS: nil, filename: nil)
+                lastRecordStateAt = Date()
                 onDeviceStoppedRecording?(notice)
             } else {
                 log("<- unexpected 01 frame \(CardProtocol.hex(Array(bytes.prefix(40))))")
@@ -1662,6 +1684,7 @@ final class CardSession: NSObject, @preconcurrency CBCentralManagerDelegate, @pr
         }
         if op == CardProtocol.opRecordState {
             lastRecordState = CardProtocol.parseRecordState(payload)
+            lastRecordStateAt = Date()
             log("<- record-state \(CardProtocol.hex(bytes))")
             if let st = lastRecordState { onRecordStateFrame?(st) }
             return

@@ -117,11 +117,56 @@ enum CallPreemptionPolicy {
     static func countsAsFailure(_ reason: StopReason) -> Bool { return false }
 }
 
+/// A start (`01 00 00`) whose outcome is unknown: no reply, or an error after the command may have gone out. The card was
+/// idle right before it (the machine only starts then), so a recording found afterwards may be ours.
+struct UncertainStart: Equatable {
+    var startedAt: Date
+}
+
+enum UncertainResolution: Equatable {
+    case none
+    case adopted
+    case cleared
+}
+
+enum UncertainStartEvidence {
+    static let nameTolerance: TimeInterval = 15
+    /// The card clock is the phone's local time, or on older firmware shifted back 8 hours.
+    private static let legacyShift: TimeInterval = 8 * 3600
+
+    /// Seconds of a `YYYYMMDD_HHMMSS.asr` stamp as if it were UTC; nil for any other name.
+    static func stampSeconds(_ filename: String) -> TimeInterval? {
+        let name = (filename as NSString).lastPathComponent
+        guard RecordingFilename.isValid(name) else { return nil }
+        let d = Array(name.utf8).map { Int($0) - 0x30 }
+        func n(_ a: Int, _ b: Int) -> Int { return d[a..<b].reduce(0) { $0 * 10 + $1 } }
+        var c = DateComponents()
+        c.year = n(0, 4); c.month = n(4, 6); c.day = n(6, 8); c.hour = n(9, 11); c.minute = n(11, 13); c.second = n(13, 15)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+        return cal.date(from: c)?.timeIntervalSinceReferenceDate
+    }
+
+    /// The same clock reading for a moment in the phone's time zone.
+    static func localSeconds(_ date: Date, timeZone: TimeZone) -> TimeInterval {
+        return date.timeIntervalSinceReferenceDate + TimeInterval(timeZone.secondsFromGMT(for: date))
+    }
+
+    /// True when a known recording name does not contradict the start. An unknown name proves nothing against it.
+    static func nameMatches(filename: String?, startedAt: Date, timeZone: TimeZone) -> Bool {
+        guard let f = filename, let stamp = stampSeconds(f) else { return true }
+        let mine = localSeconds(startedAt, timeZone: timeZone)
+        return [0, -legacyShift].contains { abs(stamp - (mine + $0)) <= nameTolerance }
+    }
+}
+
 /// Decides what to do about the device for the current call state. It never acts on a recording the user
 /// started: only `app` (set by `started`) can be stopped.
 struct CallRecordingMachine {
     private(set) var app: AppRecording?
     private(set) var starting = false
+    private var startIssuedAt: Date?
+    private(set) var uncertainStart: UncertainStart?
 
     init(app: AppRecording? = nil) {
         self.app = app
@@ -134,6 +179,7 @@ struct CallRecordingMachine {
     /// True when `decide` needs the device's record state (so the caller must be connected to ask).
     func needsDeviceState(enabled: Bool, released: Bool, activeCalls: Int, limitExpired: Bool = false) -> Bool {
         if starting { return false }
+        if uncertainStart != nil && app == nil { return !released }
         if limitExpired && app != nil { return !released }
         if callActive(enabled: enabled, released: released, activeCalls: activeCalls) { return app == nil }
         return app != nil && !released
@@ -151,6 +197,7 @@ struct CallRecordingMachine {
             if app != nil { return .none }
             guard let d = device, d.isIdle else { return .none }
             starting = true
+            startIssuedAt = Date()
             return .start
         }
         guard app != nil else { return .none }
@@ -161,6 +208,7 @@ struct CallRecordingMachine {
 
     mutating func started(serial: String, filename: String?, at: Date, limitSec: Int? = nil) {
         starting = false
+        uncertainStart = nil
         app = AppRecording(serial: serial, filename: filename, startedAt: at, limitSec: limitSec)
     }
 
@@ -183,12 +231,30 @@ struct CallRecordingMachine {
         app = a
     }
 
-    mutating func startFailed() {
+    /// `ambiguous`: the command may have reached the card (no reply, or an error after sending). The start is then
+    /// remembered as uncertain until the next device read settles it.
+    mutating func startFailed(ambiguous: Bool = false) {
+        if ambiguous, starting, let at = startIssuedAt { uncertainStart = UncertainStart(startedAt: at) }
         starting = false
+        startIssuedAt = nil
+    }
+
+    /// Settles an uncertain start from a fresh device read. An idle card clears it. A recording is adopted as the app's own
+    /// (so the call end stops it) only when the card was idle right before our start (the machine only starts then) and
+    /// a known recording name does not contradict our start time; a recording that started earlier is never touched.
+    mutating func resolveUncertain(device: RecordState?, filename: String?, serial: String, limitSec: Int?,
+                                   timeZone: TimeZone = .current) -> UncertainResolution {
+        guard let u = uncertainStart, app == nil, !starting, let d = device else { return .none }
+        uncertainStart = nil
+        if d.isIdle { return .cleared }
+        guard UncertainStartEvidence.nameMatches(filename: filename, startedAt: u.startedAt, timeZone: timeZone) else { return .cleared }
+        app = AppRecording(serial: serial, filename: filename, startedAt: u.startedAt, limitSec: limitSec)
+        return .adopted
     }
 
     mutating func finished() {
         starting = false
+        uncertainStart = nil
         app = nil
     }
 }

@@ -86,7 +86,9 @@ extension SyncController {
 
     // MARK: server check
 
-    /// Asks the server for the release that fits the selected device: at most every 6 hours unless forced.
+    /// Asks the server for the release that fits the selected device. Automatic triggers (app open, foreground, Home, the
+    /// device screens) are skipped when the last attempt was under a minute ago; an explicit request always runs. A device
+    /// read made by the call handling never triggers it.
     func checkFirmware(_ trigger: FirmwarePolicy.CheckTrigger) {
         if UIFixture.active { return }
         guard firmwareCheckTask == nil, !firmwareBusy,
