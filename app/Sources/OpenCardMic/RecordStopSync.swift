@@ -55,11 +55,8 @@ struct StopSyncPlan: Equatable {
         dueAt = now.addingTimeInterval(StopSyncPlan.debounce)
     }
 
-    /// The sync could not start (lease busy): try again shortly.
-    mutating func retry(at now: Date) {
-        guard firstAt != nil else { return }
-        dueAt = now.addingTimeInterval(StopSyncPlan.retrySpacing)
-    }
+    /// The sync started: the stop is served.
+    mutating func started() { clear() }
 
     mutating func clear() {
         firstAt = nil
@@ -74,7 +71,8 @@ struct StopSyncPlan: Equatable {
         }
         if now < due { return .wait }
         if blockers.callActive || blockers.runActive || blockers.firmwareBusy || blockers.lockedOrPairing || blockers.background { return .wait }
-        clear()
+        // Stays armed (looked at again in `retrySpacing`) until the caller reports that a run really started.
+        dueAt = now.addingTimeInterval(StopSyncPlan.retrySpacing)
         return .fire
     }
 

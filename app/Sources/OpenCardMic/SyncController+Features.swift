@@ -634,7 +634,7 @@ extension SyncController {
         guard stopPlan.evaluate(at: Date(), blockers: blockers) == .fire else { return }
         log("Syncing after the recording stopped")
         autoSyncNow()
-        if !control.running { stopPlan.retry(at: Date()) }
+        if control.running { stopPlan.started() }
     }
 
     /// Pull-to-refresh on Home: also reads the card's status when the link is open and idle.

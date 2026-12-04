@@ -40,11 +40,12 @@ final class RecordStopSyncTests: XCTestCase {
         XCTAssertNil(p.nextLook(at: at(0)))
     }
 
-    func testAStopFiresOnceAfterTheDebounce() {
+    func testAStopFiresAfterTheDebounce() {
         var p = StopSyncPlan()
         p.noteStop(at: at(0))
         XCTAssertEqual(p.evaluate(at: at(2), blockers: StopSyncBlockers()), .wait)
         XCTAssertEqual(p.evaluate(at: at(3), blockers: StopSyncBlockers()), .fire)
+        p.started()
         XCTAssertEqual(p.evaluate(at: at(4), blockers: StopSyncBlockers()), .idle)
     }
 
@@ -94,17 +95,33 @@ final class RecordStopSyncTests: XCTestCase {
         XCTAssertFalse(p.isPending)
     }
 
-    func testARetryKeepsThePlanAndRespacesIt() {
+    func testAFireThatStartedNoRunStaysArmedAndRetriesEvery5Seconds() {
         var p = StopSyncPlan()
         p.noteStop(at: at(0))
         XCTAssertEqual(p.evaluate(at: at(3), blockers: StopSyncBlockers()), .fire)
-        p.retry(at: at(3))
-        XCTAssertFalse(p.isPending, "a cleared plan has no first stop to retry")
-        p.noteStop(at: at(10))
-        _ = p.evaluate(at: at(5), blockers: StopSyncBlockers())
-        p.retry(at: at(14))
-        XCTAssertEqual(p.evaluate(at: at(18), blockers: StopSyncBlockers()), .wait)
-        XCTAssertEqual(p.evaluate(at: at(19), blockers: StopSyncBlockers()), .fire)
+        XCTAssertTrue(p.isPending, "no run started yet, so the stop stays armed")
+        XCTAssertEqual(p.evaluate(at: at(5), blockers: StopSyncBlockers()), .wait)
+        XCTAssertEqual(p.evaluate(at: at(8), blockers: StopSyncBlockers()), .fire)
+        XCTAssertEqual(p.evaluate(at: at(13), blockers: StopSyncBlockers()), .fire)
+        XCTAssertEqual(p.nextLook(at: at(13)), 5)
+    }
+
+    func testARunThatStartedServesTheStop() {
+        var p = StopSyncPlan()
+        p.noteStop(at: at(0))
+        XCTAssertEqual(p.evaluate(at: at(3), blockers: StopSyncBlockers()), .fire)
+        p.started()
+        XCTAssertFalse(p.isPending)
+        XCTAssertEqual(p.evaluate(at: at(8), blockers: StopSyncBlockers()), .idle)
+    }
+
+    func testRetriesStopAtTheTenMinuteWindow() {
+        var p = StopSyncPlan()
+        p.noteStop(at: at(0))
+        var t: TimeInterval = 3
+        while p.evaluate(at: at(t), blockers: StopSyncBlockers()) == .fire { t += 5 }
+        XCTAssertGreaterThan(t, StopSyncPlan.giveUpAfter)
+        XCTAssertFalse(p.isPending)
     }
 
     // MARK: list poll
