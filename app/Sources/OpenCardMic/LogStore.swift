@@ -7,6 +7,8 @@ import UIKit
 @MainActor
 final class LogStore: ObservableObject {
     @Published private(set) var entries: [LogEntry] = []
+    /// True while `copy` exports the log in the background.
+    @Published private(set) var isCopying = false
 
     private var buffer = LogBuffer()
     /// On-disk rotating log (~20 MiB); all its IO runs on `ioQueue`, never on the main actor.
@@ -109,8 +111,25 @@ final class LogStore: ObservableObject {
         }
     }
 
-    func copy() {
-        UIPasteboard.general.string = exportText()
+    /// Exports on `ioQueue` (flush + up to ~5 MiB read) and sets the pasteboard on the main actor when done, so the
+    /// UI never waits for the disk. `isCopying` is true meanwhile; a second call while copying is ignored.
+    func copy(completion: (() -> Void)? = nil) {
+        guard !isCopying else { return }
+        guard let persistent = persistent else {
+            UIPasteboard.general.string = buffer.joined
+            completion?()
+            return
+        }
+        isCopying = true
+        ioQueue.async { [weak self] in
+            persistent.flush()
+            let text = persistent.exportText()
+            DispatchQueue.main.async {
+                UIPasteboard.general.string = text
+                self?.isCopying = false
+                completion?()
+            }
+        }
     }
 
     private func schedulePublish() {

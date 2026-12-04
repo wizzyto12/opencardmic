@@ -815,7 +815,16 @@ struct RecordingRowView: View {
 
     /// In the row's layout (it reserves its own space), not an overlay on the separator.
     private var progressLine: some View {
-        ProgressView(value: min(1, max(0, player.state.fraction(for: row.id))))
+        PlaybackProgressLine(progress: player.progress)
+    }
+}
+
+/// The only view that observes the 250 ms progress; it exists just for the row that is playing or paused.
+private struct PlaybackProgressLine: View {
+    @ObservedObject var progress: PlaybackProgressModel
+
+    var body: some View {
+        ProgressView(value: min(1, max(0, progress.fraction)))
             .progressViewStyle(.linear)
             .accessibilityHidden(true)
     }

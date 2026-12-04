@@ -102,8 +102,13 @@ enum InlinePlaybackRules {
 
     /// `YYYYMMDD_HHMMSS.asr` only, matching the server's upload names; the cache name swaps the extension.
     static func cacheFileName(for name: String) -> String? {
+        return cacheFileName(for: name, date: RecordingName.date(from: name))
+    }
+
+    /// Same as `cacheFileName(for:)` with the name's date already parsed (`RecordingName.date(from:)`).
+    static func cacheFileName(for name: String, date: Date?) -> String? {
         let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts[1] == "asr", RecordingName.date(from: name) != nil else { return nil }
+        guard parts.count == 2, parts[1] == "asr", date != nil else { return nil }
         return String(parts[0]) + ".caf"
     }
 

@@ -138,9 +138,14 @@ struct ServerListCache: Codable, Equatable {
     /// True when the loaded list can say a recording is absent from the server: a successful fetch happened and
     /// the name falls inside the loaded window (or the whole list is loaded).
     func isAuthoritative(for name: String) -> Bool {
+        return isAuthoritative(for: name, oldest: hasMore ? oldestLoadedName : nil)
+    }
+
+    /// Same answer with `oldest` (`oldestLoadedName`) computed by the caller once for many names; only read when `hasMore`.
+    func isAuthoritative(for name: String, oldest: String?) -> Bool {
         guard fetchedAt != nil else { return false }
         if !hasMore { return true }
-        guard let oldest = oldestLoadedName else { return false }
+        guard let oldest = oldest else { return false }
         return name >= oldest
     }
 
@@ -292,6 +297,8 @@ enum UnifiedList {
                       receipt: (_ serial: String, _ name: String, _ size: Int) -> Bool) -> [UnifiedRow] {
         var locals: [String: Local] = [:]
         var order: [String] = []
+        let oldestLoaded = (server?.hasMore ?? false) ? server?.oldestLoadedName : nil
+        var dates = NameDateCache()
 
         func entry(_ serial: String, _ name: String) -> String {
             let key = serial + "/" + name
@@ -369,7 +376,7 @@ enum UnifiedList {
             case .some(.onServer), .some(.uploaded): stateOnServer = true
             default: stateOnServer = false
             }
-            let authoritative = server?.isAuthoritative(for: l.name) ?? false
+            let authoritative = server?.isAuthoritative(for: l.name, oldest: oldestLoaded) ?? false
             let onServer = item != nil || confirmed.contains(key) || (!authoritative && stateOnServer)
             var transfer = Transfer.none
             var failure: String?
@@ -385,7 +392,7 @@ enum UnifiedList {
             let duration = l.durationS > 0 ? l.durationS : (item?.durationS ?? 0)
             out.append(UnifiedRow(id: key,
                                   name: l.name,
-                                  date: RecordingName.date(from: l.name),
+                                  date: dates.date(l.name),
                                   durationS: duration,
                                   size: size,
                                   onDevice: l.onDevice,
@@ -395,14 +402,14 @@ enum UnifiedList {
                                   transfer: transfer,
                                   failure: failure,
                                   playable: onServer
-                                      && InlinePlaybackRules.cacheFileName(for: l.name) != nil
+                                      && InlinePlaybackRules.cacheFileName(for: l.name, date: dates.date(l.name)) != nil
                                       && (item?.audioReady ?? true),
                                   fromSelectedDevice: l.serial == selectedSerial))
         }
         for item in serverOnly {
             out.append(UnifiedRow(id: item.id,
                                   name: item.name,
-                                  date: RecordingName.date(from: item.name),
+                                  date: dates.date(item.name),
                                   durationS: item.durationS ?? item.size / 4000,
                                   size: item.size,
                                   onDevice: false,
@@ -426,5 +433,20 @@ enum UnifiedList {
             return a.id < b.id
         }
         return out
+    }
+}
+
+/// Parses recording-name dates once per name (and builds the calendar once) during a merge.
+struct NameDateCache {
+    private let calendar = RecordingName.deviceCalendar
+    private var cache: [String: Date?] = [:]
+    private(set) var parses = 0
+
+    mutating func date(_ name: String) -> Date? {
+        if let hit = cache[name] { return hit }
+        parses += 1
+        let d = RecordingName.date(from: name, calendar: calendar)
+        cache[name] = .some(d)
+        return d
     }
 }
